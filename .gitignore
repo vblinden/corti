@@ -1,5 +1,4 @@
 .build/
 .blood/
 engine/target/
-ui/target/
 .DS_Store
