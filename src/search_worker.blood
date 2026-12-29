@@ -54,6 +54,8 @@ pub struct SearchOutcome {
     pub liked_error: Option<spotify.Error> = .None
     /// Playlist metadata (description, owner, followers) for playlist tracks outcomes.
     pub playlist_info: Option<spotify.Playlist> = .None
+    /// Playlist whose metadata was fetched (kind 5 outcomes).
+    pub playlist_id: str = ""
 }
 
 /// Background search/art control for the app.
@@ -68,6 +70,8 @@ pub service SearchWorker {
     fn fetch_playlists(token: str) -> ()
     /// Loads one playlist's tracks with an access token.
     fn fetch_playlist_tracks(token: str, playlist_id: str) -> ()
+    /// Loads just one playlist's metadata (description, owner, followers, track total).
+    fn fetch_playlist_metadata(token: str, playlist_id: str) -> ()
     /// Loads one catalogue playlist's tracks with app credentials (client credentials flow).
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> ()
     /// Refreshes an expired/revoked user access token from its refresh token.
@@ -177,6 +181,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 3, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), playlist_id: playlist_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn fetch_playlist_metadata(token: str, playlist_id: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 7, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), playlist_id: playlist_id.clone() })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -461,6 +478,13 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let outcome = match code_result {
                     .Ok(tok) => library_outcome(4u64, cmd.generation, tok),
                     .Err(err) => SearchOutcome { kind: 4, generation: cmd.generation, error: .Some(err) },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 7u64 {
+                let meta_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(cmd.token, cmd.playlist_id)
+                let outcome = match meta_res {
+                    .Ok(meta) => SearchOutcome { kind: 5, generation: cmd.generation, playlist_info: .Some(meta), playlist_id: cmd.playlist_id.clone() },
+                    .Err(err) => SearchOutcome { kind: 5, generation: cmd.generation, error: .Some(err), playlist_id: cmd.playlist_id.clone() },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 6u64 {

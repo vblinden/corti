@@ -36,6 +36,7 @@ priv struct Recorder {
     pub oauth_completions: u64 = 0
     pub playlist_fetches: u64 = 0
     pub playlist_track_fetches: u64 = 0
+    pub playlist_meta_fetches: u64 = 0
     pub playlists_ready: bool = false
     /// One-shot arbitrary worker outcome for library/OAuth tests (polled first).
     pub one_outcome: Option<SearchOutcome> = .None
@@ -196,6 +197,10 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
 
     fn fetch_playlist_tracks(token: str, playlist_id: str) -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_track_fetches += 1 })
+    }
+
+    fn fetch_playlist_metadata(token: str, playlist_id: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_meta_fetches += 1 })
     }
 
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> () {
@@ -1069,6 +1074,42 @@ test "titlebar tabs shrink and truncate titles to fit the window width" {
         let wide = tab_widths(st)
         assert wide[0] > widths[0]
         assert fit_tab_title(st.tabs[0].title, wide[0]) == st.tabs[0].title
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "playlist descriptions are cleaned of Spotify HTML markup and entities" {
+    let raw = r#"Just chill &amp; relax... (Follow us on <a href="https://www.instagram.com/electropose/">Instagram @electropose</a>)"#
+    assert clean_playlist_description(raw) == "Just chill & relax... (Follow us on Instagram @electropose)"
+    assert clean_playlist_description("") == ""
+    assert clean_playlist_description("Rock &#39;n&#39; roll &lt;3") == "Rock 'n' roll <3"
+}
+
+test "restored playlist tabs refresh missing description, owner and followers" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "Focus", tracks: [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }] }]
+        request_tab_meta(mut st, 0u64)
+        assert st.pending_meta == 1u64
+        let r1 = recorded(rec)
+        assert r1.playlist_meta_fetches == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 5
+                playlist_id: "p1"
+                playlist_info: .Some(spotify.Playlist { id: "p1", name: "Focus", track_count: 42, owner: "Emma", description: "Deep work", followers: 4321 })
+            })
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.pending_meta == 0u64
+        assert st.tabs[0].description == "Deep work"
+        assert st.tabs[0].owner == "Emma"
+        assert st.tabs[0].track_count == 42u64
+        assert st.tabs[0].followers == 4321u64
+        assert st.tabs[0].meta_loaded
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

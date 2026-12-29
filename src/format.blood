@@ -32,3 +32,37 @@ pub fn hash_text(text: str) -> u64 {
     }
     h
 }
+
+/// Turns Spotify's playlist description HTML snippet into plain display text: strips tags and
+/// decodes the entities Spotify sends (`&amp;`, `&#39;`, ...).
+pub fn clean_playlist_description(raw: str) -> str {
+    let decoded = raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+    let out: str = ""
+    let i = 0u64
+    let chunk = 0u64
+    while i < decoded.len() {
+        if decoded.byte(i) == 60u8 {
+            let j = i + 1u64
+            let closed = false
+            while j < decoded.len() {
+                if decoded.byte(j) == 62u8 {
+                    closed = true
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            if closed {
+                if i > chunk { out.push(decoded[chunk..i].clone()) }
+                i = j
+                chunk = j
+            } else {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if chunk < decoded.len() { out.push(decoded[chunk..decoded.len()].clone()) }
+    out.trim()
+}
