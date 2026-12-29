@@ -4594,32 +4594,32 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                             v.text("provider", "OpenCode API", value_st)
                         }
                         v.rect("sep_provider", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                        v.row("keyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                        v.col("keyrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "API key", row_label_st)
                                 v.text_box("detail", "OpenCode Console API key (oc_sk_…). Used only to curate your For You mixes.", .Fill, .Hug, row_desc_st)
                             }
-                            v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                            v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                                 v.field("ai_oc_key", "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeKeyChanged(move text) })
                             }
                         }
                         v.rect("sep_key", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                        v.row("ocmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                        v.col("ocmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Model", row_label_st)
                                 v.text_box("detail", "Default: gpt-6-luna (cheap OpenCode API model).", .Fill, .Hug, row_desc_st)
                             }
-                            v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                            v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                                 v.field("ai_oc_model", "Model (blank = gpt-6-luna)", s.config.ai_opencode_model, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeModelChanged(move text) })
                             }
                         }
                         v.rect("sep_ocmodel", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                        v.row("ocbaserow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                        v.col("ocbaserow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Base URL", row_label_st)
                                 v.text_box("detail", "Blank uses pay-as-you-go. For Go, set https://opencode.ai/inference/go/openai/v1.", .Fill, .Hug, row_desc_st)
                             }
-                            v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                            v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                                 v.field("ai_oc_base", "Base URL (blank = pay-as-you-go)", s.config.ai_opencode_base_url, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeBaseChanged(move text) })
                             }
                         }
