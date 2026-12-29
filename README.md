@@ -5,6 +5,8 @@
 
 A Spotify client rewritten in [Blood](https://blood-lang.org).
 
-![Corti screenshot](assets/screenshot.png)
+<p align="center">
+  <img src="assets/screenshot.png" width="720" alt="Corti screenshot">
+</p>
 
 **Super pre-alpha.**
