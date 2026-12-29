@@ -1,0 +1,263 @@
+/// Optional AI curation for Corti's For You mixes. Supports Cloudflare AI Gateway
+/// (default, with Workers AI models) and generic OpenAI-compatible chat completions.
+namespace corti.ai
+
+pub const PROVIDER_CLOUDFLARE: str = "cloudflare"
+pub const PROVIDER_OPENCODE: str = "opencode"
+pub const PROVIDER_OPENAI: str = "openai"
+pub const DEFAULT_CLOUDFLARE_MODEL: str = "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
+pub const DEFAULT_GATEWAY_ID: str = "default"
+pub const DEFAULT_OPENCODE_BASE_URL: str = "https://opencode.ai/inference/openai/v1"
+pub const DEFAULT_OPENCODE_MODEL: str = "gpt-6-luna"
+pub const DEFAULT_OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+pub const DEFAULT_OPENAI_MODEL: str = "gpt-4.1-nano"
+
+/// User-configured AI provider connection (stored in ~/.config/corti/config).
+pub struct Config {
+    pub provider: str = ""
+    pub api_key: str = ""
+    pub account_id: str = ""
+    pub gateway_id: str = ""
+    pub base_url: str = ""
+    pub model: str = ""
+}
+
+/// One mix proposed by the model, with Spotify track ids chosen from the candidate list.
+pub struct Mix {
+    pub name: str = ""
+    pub description: str = ""
+    pub track_ids: Vec<str> = []
+}
+
+pub enum Error {
+    MissingKey
+    MissingAccount
+    Network
+    Request
+    Api { status: u16, message: str }
+    Decode
+    Empty
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .MissingKey => "Add an AI provider API key in Settings to use AI curation."
+        .MissingAccount => "Add your Cloudflare account ID in Settings to use AI curation."
+        .Network => "Could not reach the AI provider. Check your connection."
+        .Request => "Corti could not build the AI request."
+        .Api { status, message } => if message.len() > 0 {
+            "AI provider answered $status: $message"
+        } else {
+            "AI provider answered with error $status."
+        }
+        .Decode => "The AI provider returned a response Corti could not read."
+        .Empty => "The AI provider returned no mixes."
+    }
+}
+
+@derive(std.Json)
+priv struct ChatMessage {
+    role: str = ""
+    content: str = ""
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    model: str = ""
+    messages: Vec<ChatMessage> = []
+}
+
+@derive(std.Json)
+priv struct ResponseMessage {
+    content: str = ""
+}
+
+@derive(std.Json)
+priv struct ResponseChoice {
+    message: ResponseMessage = ResponseMessage {}
+}
+
+@derive(std.Json)
+priv struct ChatResponse {
+    choices: Vec<ResponseChoice> = []
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct ErrorEnvelope {
+    error: ErrorDetail = ErrorDetail {}
+}
+
+@derive(std.Json)
+priv struct CloudflareError {
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct CloudflareErrorEnvelope {
+    errors: Vec<CloudflareError> = []
+}
+
+@derive(std.Json)
+priv struct RawMix {
+    name: str = ""
+    description: str = ""
+    track_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct RawMixList {
+    mixes: Vec<RawMix> = []
+}
+
+const SYSTEM_PROMPT: str = "You are Corti's music curator. Create personalized playlist mixes from the listener's Spotify top tracks, recently played tracks and recent Corti play history. Return ONLY valid JSON with this exact shape: {\"mixes\":[{\"name\":\"...\",\"description\":\"...\",\"track_ids\":[\"...\"]}]}. Use only track ids from the candidate list. Create up to 4 distinct mixes of 10-25 tracks each. Names should be 1-4 words; descriptions at most 70 characters. Prefer themed mixes (mood, energy, era, focus, rediscovery) and avoid duplicate tracks within a mix."
+
+pub fn Config.normalized(c: Config) -> Config {
+    let raw_provider = c.provider.trim().clone()
+    let provider = if raw_provider.len() > 0u64 { raw_provider.clone() } else { PROVIDER_CLOUDFLARE.clone() }
+    let key = c.api_key.trim().clone()
+    let account = c.account_id.trim().clone()
+    let raw_gateway = c.gateway_id.trim().clone()
+    let gateway = if raw_gateway.len() > 0u64 { raw_gateway.clone() } else { DEFAULT_GATEWAY_ID.clone() }
+    let raw_base = c.base_url.trim().clone()
+    let raw_model = c.model.trim().clone()
+    let is_cf = provider == PROVIDER_CLOUDFLARE
+    let is_oc = provider == PROVIDER_OPENCODE
+    let base = if raw_base.len() > 0u64 {
+        raw_base.clone()
+    } else if is_cf {
+        ""
+    } else if is_oc {
+        DEFAULT_OPENCODE_BASE_URL.clone()
+    } else {
+        DEFAULT_OPENAI_BASE_URL.clone()
+    }
+    let trimmed = base.clone()
+    while trimmed.len() > 1u64 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1u64].clone()
+    }
+    let model = if raw_model.len() > 0u64 {
+        raw_model.clone()
+    } else if is_cf {
+        DEFAULT_CLOUDFLARE_MODEL.clone()
+    } else if is_oc {
+        DEFAULT_OPENCODE_MODEL.clone()
+    } else {
+        DEFAULT_OPENAI_MODEL.clone()
+    }
+    Config {
+        provider: provider.clone(),
+        api_key: key,
+        account_id: account,
+        gateway_id: gateway.clone(),
+        base_url: trimmed.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn Config.is_configured(c: Config) -> bool {
+    let n = Config.normalized(c)
+    if n.api_key.len() == 0u64 { return false }
+    if n.provider == PROVIDER_CLOUDFLARE { n.account_id.len() > 0u64 } else { true }
+}
+
+pub fn Config.endpoint(c: Config) -> str {
+    let n = Config.normalized(c)
+    if n.provider == PROVIDER_CLOUDFLARE {
+        return "https://gateway.ai.cloudflare.com/v1/${n.account_id}/${n.gateway_id}/compat/chat/completions"
+    }
+    "${n.base_url}/chat/completions"
+}
+
+priv fn timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 4_000, headers_ms: 8_000, total_ms: 30_000, idle_ms: 10_000 }
+}
+
+priv fn api_error_message(resp: http.ClientResponse) -> str {
+    let env: ErrorEnvelope = std.json.decode_bytes<ErrorEnvelope>(resp.body.view_of()) catch {
+        std.json.Bad { .. } => ErrorEnvelope {}
+    }
+    if env.error.message.len() > 0u64 { return env.error.message.clone() }
+    let cf: CloudflareErrorEnvelope = std.json.decode_bytes<CloudflareErrorEnvelope>(resp.body.view_of()) catch {
+        std.json.Bad { .. } => CloudflareErrorEnvelope {}
+    }
+    if cf.errors.len() > 0u64 { return cf.errors[0].message.clone() }
+    ""
+}
+
+/// Finds the JSON object inside a model answer, tolerating ``` fences or brief prose.
+pub fn extract_json(text: str) -> str {
+    let start = try { text.find("{")? } catch { std.NotFound { .. } => return "" }
+    let stop = start
+    let i = text.len()
+    let found = false
+    while i > start {
+        i -= 1u64
+        if text.byte(i) == 125u8 {
+            stop = i
+            found = true
+            break
+        }
+    }
+    if !found || stop <= start { return "" }
+    text[start..stop + 1u64].clone()
+}
+
+/// Asks the model to curate mixes from `prompt`; returns validated non-empty mixes.
+pub fn curate(cfg_in: Config, prompt: str) -> Vec<Mix> needs { http.Client } fails { Error } {
+    let cfg = Config.normalized(cfg_in)
+    if cfg.api_key.len() == 0u64 { fail .MissingKey }
+    let is_cf = cfg.provider == PROVIDER_CLOUDFLARE
+    let is_oc = cfg.provider == PROVIDER_OPENCODE
+    if is_cf && cfg.account_id.len() == 0u64 { fail .MissingAccount }
+    let messages: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: SYSTEM_PROMPT }
+        ChatMessage { role: "user", content: prompt.clone() }
+    ]
+    let payload = std.json.encode(ChatRequest { model: cfg.model.clone(), messages })
+    let req = http.ClientRequest.post(Config.endpoint(cfg))
+    if is_cf {
+        req = req.with_header("cf-aig-authorization", "Bearer ${cfg.api_key}") ?? fail .Request
+    } else {
+        req = req.with_bearer(cfg.api_key) ?? fail .Request
+        if is_oc { req = req.with_header("x-opencode-session", "ses_corti_curator") ?? fail .Request }
+    }
+    req = req.with_header("Accept", "application/json") ?? fail .Request
+    req = req.with_json_body(payload)
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(2_000_000u64)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 {
+        fail .Api { status: resp.status, message: api_error_message(resp) }
+    }
+    let decoded: ChatResponse = std.json.decode_bytes<ChatResponse>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    if decoded.choices.len() == 0u64 { fail .Empty }
+    let content = decoded.choices[0].message.content
+    let json = extract_json(content)
+    if json.len() == 0u64 { fail .Decode }
+    let raw: RawMixList = std.json.decode<RawMixList>(json) catch { err => { let _ = err; fail .Decode } }
+    let out: Vec<Mix> = []
+    for m in raw.mixes {
+        if out.len() >= 4u64 { break }
+        let name = m.name.trim()
+        if name.len() == 0u64 { continue }
+        let ids: Vec<str> = []
+        for id in m.track_ids {
+            let tid = id.trim()
+            if tid.len() == 0u64 { continue }
+            let dup: bool = for seen in ids { if seen == tid { break true } } else { false }
+            if !dup { ids.push(tid.clone()) }
+            if ids.len() >= 30u64 { break }
+        }
+        if ids.len() == 0u64 { continue }
+        let desc_raw = m.description.trim()
+        let desc = if desc_raw.len() > 0u64 { desc_raw } else { "Curated by AI from your listening." }
+        out.push(Mix { name: name.clone(), description: desc.clone(), track_ids: ids })
+    }
+    if out.len() == 0u64 { fail .Empty }
+    move out
+}

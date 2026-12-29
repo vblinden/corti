@@ -298,7 +298,7 @@ priv struct DevicesBody {
 
 const AUTHORIZE_URL: str = "https://accounts.spotify.com/authorize"
 const ME_PLAYLISTS_URL: str = "https://api.spotify.com/v1/me/playlists?limit=50&offset="
-const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read user-read-playback-state user-modify-playback-state"
+const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read user-read-playback-state user-modify-playback-state user-top-read user-read-recently-played"
 
 /// A fresh PKCE code verifier (86 chars, base64url of 64 random bytes).
 pub fn pkce_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -504,6 +504,70 @@ pub fn fetch_playlist_details(token: str, playlist_id: str) -> Playlist needs { 
     let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
     Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers }
+}
+
+@derive(std.Json)
+priv struct RecentlyPlayedEntry {
+    track: Option<ApiTrack> = Option.None
+    played_at: str = ""
+}
+
+@derive(std.Json)
+priv struct RecentlyPlayedBody {
+    items: Vec<Option<RecentlyPlayedEntry>> = []
+}
+
+/// Fetches the signed-in user's top tracks for `time_range` (`short_term` ~4 weeks,
+/// `medium_term` ~6 months, `long_term` ~1 year), capped at Spotify's 50-item limit.
+pub fn fetch_top_tracks(token: str, time_range: str, limit: u64) -> Vec<Track> needs { http.Client } fails { Error } {
+    let cap = if limit > 50u64 || limit == 0u64 { 50u64 } else { limit }
+    let url = "https://api.spotify.com/v1/me/top/tracks?time_range=${time_range}&limit=${cap}"
+    let req = http.ClientRequest.get(url)
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let body: TracksPage = std.json.decode_bytes<TracksPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    let out: Vec<Track> = []
+    for t in move body.items {
+        if t.uri.len() > 0u64 && !t.uri.starts_with("spotify:track:") { continue }
+        out.push(track_from_api(t, ""))
+    }
+    out
+}
+
+/// Fetches the signed-in user's recently played tracks (newest first, deduped by URI).
+pub fn fetch_recently_played(token: str) -> Vec<Track> needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.get("https://api.spotify.com/v1/me/player/recently-played?limit=50")
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let body: RecentlyPlayedBody = std.json.decode_bytes<RecentlyPlayedBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    let out: Vec<Track> = []
+    let seen: Vec<str> = []
+    for entry in move body.items {
+        match entry {
+            .Some(e) => {
+                match e.track {
+                    .Some(t) => {
+                        if t.uri.len() == 0u64 || !t.uri.starts_with("spotify:track:") { continue }
+                        let dup: bool = for u in seen { if u == t.uri { break true } } else { false }
+                        if dup { continue }
+                        seen.push(t.uri.clone())
+                        out.push(track_from_api(t, ""))
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    move out
 }
 
 /// Lists the account's available Spotify Connect devices.

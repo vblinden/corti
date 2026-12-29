@@ -42,6 +42,9 @@ priv struct Recorder {
     pub auth_refresh: str = ""
     pub device_fetches: u64 = 0
     pub device_transfers: u64 = 0
+    pub for_you_fetches: u64 = 0
+    pub ai_curations: u64 = 0
+    pub ai_prompt: str = ""
     pub device_target: str = ""
     pub playlists_ready: bool = false
     /// One-shot arbitrary worker outcome for library/OAuth tests (polled first).
@@ -225,6 +228,17 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.auth_sets += 1
             r.auth_refresh = refresh_token.clone()
+        })
+    }
+
+    fn fetch_for_you(token: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.for_you_fetches += 1 })
+    }
+
+    fn curate_for_you(cfg: ai.Config, prompt: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.ai_curations += 1
+            r.ai_prompt = prompt.clone()
         })
     }
 
@@ -1454,10 +1468,12 @@ test "settings shows version, update status and manual check controls" {
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
-        let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsbody")
+        let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody")
         assert w.slab.v.decl.find(base.child("versioncard").child("version")) is .Some(_)
         assert w.slab.v.decl.find(base.child("updatecard").child("status")) is .Some(_)
         assert w.slab.v.decl.find(base.child("updatecard").child("actions").child("installupdate").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("aicard").child("ai_token")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("aicard").child("actions").child("saveai").child("hit")) is .Some(_)
         // Manual check via the explicit message increments the worker request count.
         st.update_version = ""
         let cmds = ui.Cmds.new<Msg>()
@@ -1487,6 +1503,159 @@ test "adopting a refreshed user token saves it and updates worker auth" {
         let r = recorded(rec)
         assert r.auth_sets == 1u64
         assert r.auth_refresh == "old-refresh"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "settings switches AI curator between Cloudflare AI Gateway and OpenCode API" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.tab = Tab.Settings
+        st.config.ai_provider = "cloudflare"
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
+        assert w.slab.v.decl.find(base.child("providers").child("prov_cf").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("providers").child("prov_oc").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("ai_token")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("ai_oc_key")) is .None
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.AiProviderChanged("opencode"), mut cmds)
+        assert st.config.ai_provider == "opencode"
+        update(mut st, move Msg.AiOpencodeKeyChanged("oc_sk_test"), mut cmds)
+        update(mut st, move Msg.AiOpencodeModelChanged("gpt-6-luna"), mut cmds)
+        update(mut st, move Msg.SaveAiSettings, mut cmds)
+        assert st.ai_save_msg.contains("OpenCode API")
+        let w2 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        let base2 = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
+        assert w2.slab.v.decl.find(base2.child("ai_oc_key")) is .Some(_)
+        assert w2.slab.v.decl.find(base2.child("ai_token")) is .None
+        let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
+        assert saved.contains("ai_provider=opencode")
+        assert saved.contains("ai_opencode_api_key=oc_sk_test")
+        assert saved.contains("ai_opencode_model=gpt-6-luna")
+        assert st.config.to_ai_config().endpoint() == "https://opencode.ai/inference/openai/v1/chat/completions"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "For You mixes load from listening data and open as local playlist tabs" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        st.history = [HistoryEntry { uri: "spotify:track:h1", name: "History One", artists: "H", album: "HA", duration_ms: 1000 }]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TabPlaylists, mut cmds)
+        assert st.for_you_loading
+        assert recorded(rec).for_you_fetches == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 9
+                for_you_top_short: [spotify.Track { id: "t1", name: "One", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t1" }]
+                for_you_top_medium: [spotify.Track { id: "t2", name: "Two", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t2" }]
+                for_you_top_long: [spotify.Track { id: "t3", name: "Three", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t3" }]
+                for_you_recent: [spotify.Track { id: "t4", name: "Four", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t4" }]
+            })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.for_you_loading
+        assert st.for_you_loaded
+        assert st.for_you.len() == 5u64
+        assert !st.for_you[0].ai
+        assert st.for_you[0].name == "On Repeat"
+        assert st.for_you[4].key == "for-you:history"
+        assert st.for_you_candidates.len() == 5u64
+        assert recorded(rec).ai_curations == 0u64
+        // Playlists view draws the For You section above the library list.
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let list = ui.key("root").child("shellwrap").child("shell").child("plists")
+        assert w.slab.v.decl.find(list.child("foryouhead")) is .Some(_)
+        assert w.slab.v.decl.find(list.child("plsection")) is .Some(_)
+        update(mut st, move Msg.OpenForYou(0u64), mut cmds)
+        assert st.tabs.len() == 1u64
+        assert st.active_tab is .Some(0u64)
+        assert st.tabs[0].key == "for-you:on-repeat"
+        assert st.tabs[0].title == "On Repeat"
+        assert st.tabs[0].owner == "Corti"
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].meta_loaded
+        // Local mixes never ask Spotify for playlist metadata/tracks.
+        let before = recorded(rec)
+        request_tab_tracks_refresh(mut st, 0u64)
+        assert recorded(rec).playlist_track_fetches == before.playlist_track_fetches
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "AI curator uses Cloudflare config, Corti history and keeps local fallback" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        st.config = Config { client_id: "id", client_secret: "secret", ai_api_key: "cf-token", ai_account_id: "acct", ai_gateway_id: "gw" }
+        st.history = [HistoryEntry { uri: "spotify:track:h1", name: "Warm History Track", artists: "H", album: "HA", duration_ms: 1000 }]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TabPlaylists, mut cmds)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 9
+                for_you_top_short: [
+                    spotify.Track { id: "t1", name: "One", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t1" }
+                    spotify.Track { id: "t2", name: "Two", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t2" }
+                ]
+            })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert recorded(rec).ai_curations == 1u64
+        let prompt = recorded(rec).ai_prompt
+        assert prompt.contains("RECENTLY PLAYED IN CORTI")
+        assert prompt.contains("Warm History Track")
+        assert st.for_you_ai_loading
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 10
+                ai_mixes: [ai.Mix { name: "Night Drive", description: "Late-night picks", track_ids: ["t1", "missing", "t2"] }]
+            })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.for_you_ai_loading
+        assert st.for_you_ai_error == ""
+        assert st.for_you.len() == 3u64
+        assert st.for_you[0].ai
+        assert st.for_you[0].name == "Night Drive"
+        assert st.for_you[0].tracks.len() == 2u64
+        assert !st.for_you[1].ai
+        // A provider error keeps the local mixes visible.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 10, ai_error: "AI provider answered 401: bad token" })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.for_you_ai_error.contains("401")
+        assert st.for_you.len() == 2u64
+        assert st.for_you[0].key == "for-you:on-repeat"
+        // Saving AI settings writes config keys and triggers curation once configured.
+        update(mut st, move Msg.SaveAiSettings, mut cmds)
+        let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
+        assert saved.contains("ai_api_key=cf-token")
+        assert saved.contains("ai_account_id=acct")
+        assert saved.contains("ai_gateway_id=gw")
+        assert st.ai_save_msg.contains("Saved")
+        assert recorded(rec).ai_curations == 2u64
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
