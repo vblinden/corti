@@ -149,6 +149,12 @@ pub struct OpenTab {
     pub sort: u64 = 0
     pub loading: bool = false
     pub error: str = ""
+    /// Virtual-list scroll state + sorted-track cache (not persisted).
+    pub vlist: Option<ui.VList> = Option.None
+    pub vlist_len: u64 = 0
+    pub sorted_cache: Vec<spotify.Track> = []
+    pub sorted_sort: u64 = 0
+    pub sorted_len: u64 = 0
 }
 
 /// One locally built or AI-curated For You mix shown on the Playlists view.
@@ -182,6 +188,7 @@ pub enum Msg {
     DragTab(u64, f32)
     CloseTab(u64)
     PlayTabTrack(u64, u64)
+    ScrollTrackList(f32)
     OpenTabPlaylist(u64, u64)
     QueryChanged(str)
     Search
@@ -408,6 +415,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
         return s
     }
     apply_ai_cache(mut s)
+    ensure_active_track_list(mut s)
     refresh_from_player(mut s)
     queue_restored_tab_art(mut s)
     // A stored user token lets the Playlists tab load right away.
@@ -759,6 +767,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
+        .ScrollTrackList(dy) => scroll_track_list(mut s, dy)
         .OpenTabPlaylist(tab, idx) => {
             if tab < s.tabs.len() && idx < s.tabs[tab].playlists.len() {
                 let pl = s.tabs[tab].playlists[idx].clone()
@@ -864,6 +873,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             cmds.quit()
         }
     }
+    ensure_active_track_list(mut s)
+    queue_visible_active_art(mut s)
 }
 
 priv fn set_account_error(mut s: State, move message: str) {
@@ -1010,20 +1021,88 @@ priv fn queue_tab_art(mut s: State, index: u64) needs { SearchWorker } {
     }
 }
 
-/// Restores album art for every saved track in the open tabs, play queue and now-playing row
-/// (active tab first). Disk-cached covers are decoded in the background without network calls.
-priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
-    if s.demo { return }
+/// Rebuilds the active playlist's virtual list when its track count changes, and keeps a
+/// sorted copy cached when a non-default sort is active.
+priv fn ensure_active_track_list(mut s: State) {
     match s.active_tab {
-        .Some(ti) => queue_tab_art(mut s, ti),
+        .Some(ti) => {
+            if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
+            let n = s.tabs[ti].tracks.len()
+            if s.tabs[ti].sort != 0u64 && (s.tabs[ti].sorted_sort != s.tabs[ti].sort || s.tabs[ti].sorted_len != n || s.tabs[ti].sorted_cache.len() != n) {
+                s.tabs[ti].sorted_cache = sorted_tracks(clone_tracks(s.tabs[ti].tracks), s.tabs[ti].sort)
+                s.tabs[ti].sorted_sort = s.tabs[ti].sort
+                s.tabs[ti].sorted_len = n
+            }
+            let need_list = match s.tabs[ti].vlist {
+                .Some(_) => s.tabs[ti].vlist_len != n,
+                .None => true,
+            }
+            if need_list {
+                let heights: Vec<i64> = []
+                let heads: Vec<bool> = []
+                for _i in 0..n {
+                    heights.push(ui.engine.units(62.0))
+                    heads.push(false)
+                }
+                s.tabs[ti].vlist = .Some(ui.VList.from(n, 0, heights, heads, 1200.0, 600.0))
+                s.tabs[ti].vlist_len = n
+            }
+        }
         .None => {}
     }
-    for i in 0..s.tabs.len() {
-        queue_tab_art(mut s, i)
+}
+
+priv fn scroll_track_list(mut s: State, dy: f32) {
+    match s.active_tab {
+        .Some(ti) => {
+            if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
+            let vl_opt = std.mem.take(mut s.tabs[ti].vlist)
+            match vl_opt {
+                .Some(vl) => {
+                    let updated = vl
+                    let _changed = updated.scroll_by(dy)
+                    s.tabs[ti].vlist = .Some(updated)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
     }
-    for t in s.queue {
-        queue_art_job(mut s, t.uri.clone(), t.art_url.clone())
+}
+
+/// Queues artwork only for the rows currently realized in a playlist's virtual window.
+priv fn queue_visible_tab_art(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() { return }
+    if s.tabs[index].kind != 1u8 {
+        queue_tab_art(mut s, index)
+        return
     }
+    let at = match s.tabs[index].vlist {
+        .Some(vl) => vl.shown(),
+        .None => return,
+    }
+    let n = s.tabs[index].tracks.len()
+    let end = if at.end < n { at.end } else { n }
+    let use_sorted = s.tabs[index].sort != 0u64 && s.tabs[index].sorted_cache.len() == n
+    let i = at.first
+    while i < end {
+        let tr = if use_sorted { s.tabs[index].sorted_cache[i] } else { s.tabs[index].tracks[i] }
+        queue_art_job(mut s, tr.uri.clone(), tr.art_url.clone())
+        i += 1u64
+    }
+}
+
+priv fn queue_visible_active_art(mut s: State) needs { SearchWorker } {
+    match s.active_tab {
+        .Some(ti) => queue_visible_tab_art(mut s, ti),
+        .None => {}
+    }
+}
+
+/// Restores album art lazily for the active tab's visible tracks and now-playing only.
+priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
+    if s.demo { return }
+    queue_visible_active_art(mut s)
     queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
 }
 
@@ -1795,6 +1874,11 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         .None => {
                             s.tabs[ti].error = ""
                             s.tabs[ti].tracks = outcome.tracks
+                            s.tabs[ti].vlist = .None
+                            s.tabs[ti].vlist_len = 0
+                            s.tabs[ti].sorted_cache = []
+                            s.tabs[ti].sorted_sort = 0
+                            s.tabs[ti].sorted_len = 0
                             if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.tabs[ti].tracks.len() }
                             if outcome.playlist_info is .Some(info) {
                                 if info.owner.len() > 0 { s.tabs[ti].owner = info.owner.clone() }
@@ -1803,16 +1887,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                                 if info.followers > 0 { s.tabs[ti].followers = info.followers }
                                 s.tabs[ti].meta_loaded = true
                             }
-                            for k in 0..s.tabs[ti].tracks.len() {
-                                let t = s.tabs[ti].tracks[k]
-                                if t.art_url.len() == 0 { continue }
-                                if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
-                                let queued = false
-                                for job in s.art_outbox {
-                                    if job.uri == t.uri { queued = true }
-                                }
-                                if !queued { s.art_pending.push(s.tabs[ti].tracks[k].uri.clone()) }
-                            }
+
                         }
                     }
                 }
@@ -2759,7 +2834,7 @@ priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWo
     }
 }
 
-priv fn open_for_you_mix(mut s: State, i: u64) needs { SearchWorker } {
+priv fn open_for_you_mix(mut s: State, i: u64) {
     if i >= s.for_you.len() { return }
     let mix = clone_for_you_mix(s.for_you[i])
     if mix.tracks.len() == 0u64 || mix.key.len() == 0u64 { return }
@@ -2801,7 +2876,7 @@ priv fn open_for_you_mix(mut s: State, i: u64) needs { SearchWorker } {
             s.active_tab = .Some(ti)
         }
     }
-    queue_tab_art(mut s, ti)
+    let _ = ti
 }
 
 priv fn clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
@@ -3586,7 +3661,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         return
     }
     let playing = s.now.state is .Playing
-    let shown_tracks = sorted_tracks(clone_tracks(t.tracks), t.sort)
+    let shown_tracks: Vec<spotify.Track> = if t.kind == 1u8 { [] } else { sorted_tracks(clone_tracks(t.tracks), t.sort) }
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
@@ -3616,30 +3691,52 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             }
         }
     }
-    v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-        if t.playlists.len() > 0 {
-            let pl_lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 6.0, bottom: 2.0 } })
-            v.text("pllabel", "PLAYLISTS", pl_lab_st)
-            for i in 0..t.playlists.len() {
-                let pl = t.playlists[i]
-                let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
-                v.row_ix(1000u64 + i, ui.Box { style: pl_row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
-                    v.on_click(move Msg.OpenTabPlaylist(tab_idx, i))
-                    v.row("ic", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: pl_badge_st }) { mut v =>
-                        v.decorative()
-                        lucide_playlist(p.muted, 20.0, "i", mut v)
-                    }
-                    v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), pl_title_st)
-                        v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
+    if t.kind == 1u8 {
+        let total = t.tracks.len()
+        let fallback_end = if total < 20u64 { total } else { 20u64 }
+        let at = match t.vlist {
+            .Some(vl) => vl.shown(),
+            .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
+        }
+        let cache_ready = t.sort != 0u64 && s.tabs[tab_idx].sorted_cache.len() == total
+        v.list("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
+            for i in at.first..at.end {
+                if i >= total { break }
+                let tr = if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
+                let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
+            .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollTrackList(dy)),
+            _ => ui.Reply.Pass,
+        })
+    } else {
+        v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+            if t.playlists.len() > 0 {
+                let pl_lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 6.0, bottom: 2.0 } })
+                v.text("pllabel", "PLAYLISTS", pl_lab_st)
+                for i in 0..t.playlists.len() {
+                    let pl = t.playlists[i]
+                    let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
+                    v.row_ix(1000u64 + i, ui.Box { style: pl_row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabPlaylist(tab_idx, i))
+                        v.row("ic", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: pl_badge_st }) { mut v =>
+                            v.decorative()
+                            lucide_playlist(p.muted, 20.0, "i", mut v)
+                        }
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), pl_title_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
+                        }
                     }
                 }
             }
-        }
-        for i in 0..shown_tracks.len() {
-            let tr = shown_tracks[i]
-            let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-            draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+            for i in 0..shown_tracks.len() {
+                let tr = shown_tracks[i]
+                let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+            }
         }
     }
 }

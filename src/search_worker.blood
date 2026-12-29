@@ -821,18 +821,7 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                     .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
                     .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
                 }
-                let jobs: Vec<(str, str)> = []
-                for t in outcome.tracks {
-                    if t.art_url.len() > 0 { jobs.push((t.uri.clone(), t.art_url.clone())) }
-                }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
-                for (uri, url) in move jobs {
-                    let now_gen = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
-                    if now_gen != cmd.generation { break }
-                    let px = fetch_art_pixels(url, art_cache_path(art_cache_dir, uri, url))
-                    let art_outcome = SearchOutcome { generation: cmd.generation, art_uri: uri, art: px }
-                    std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move art_outcome) })
-                }
             } else if cmd.kind == 3u64 {
                 let access = cmd.token.clone()
                 let refreshed: Option<spotify.UserToken> = .None
@@ -865,18 +854,7 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                     .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), user_token: refreshed },
                     .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), user_token: refreshed },
                 }
-                let jobs: Vec<(str, str)> = []
-                for t in outcome.tracks {
-                    if t.art_url.len() > 0 { jobs.push((t.uri.clone(), t.art_url.clone())) }
-                }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
-                for (uri, url) in move jobs {
-                    let now_gen = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
-                    if now_gen != cmd.generation { break }
-                    let px = fetch_art_pixels(url, art_cache_path(art_cache_dir, uri, url))
-                    let art_outcome = SearchOutcome { generation: cmd.generation, art_uri: uri, art: px }
-                    std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move art_outcome) })
-                }
             } else {
                 let current = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
                 if cmd.generation == current {

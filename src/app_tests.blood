@@ -1352,7 +1352,7 @@ test "date sorting refreshes restored tracks that lack added-at timestamps" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
-test "session restore requests cached art for every saved track, queue item and now-playing cover" {
+test "session restore loads art lazily for visible playlist rows and now-playing" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
@@ -1366,19 +1366,70 @@ test "session restore requests cached art for every saved track, queue item and 
                 spotify.Track { id: "t3", name: "Three", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t3", art_url: "https://img.example/3.jpg" }
             ] }
         ]
+        st.active_tab = .Some(0u64)
         st.queue = [spotify.Track { id: "t4", name: "Four", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t4", art_url: "https://img.example/4.jpg" }]
         st.now.uri = "spotify:track:t5"
         st.now.art_url = "https://img.example/5.jpg"
+        ensure_active_track_list(mut st)
         queue_restored_tab_art(mut st)
-        assert st.art_pending.len() == 5u64
+        assert st.art_pending.len() == 3u64
         assert str_in(st.art_pending, "spotify:track:t1")
         assert str_in(st.art_pending, "spotify:track:t2")
-        assert str_in(st.art_pending, "spotify:track:t3")
-        assert str_in(st.art_pending, "spotify:track:t4")
+        assert !str_in(st.art_pending, "spotify:track:t3")
+        assert !str_in(st.art_pending, "spotify:track:t4")
         assert str_in(st.art_pending, "spotify:track:t5")
     }
     let r = recorded(rec)
-    assert r.art_fetches == 5u64
+    assert r.art_fetches == 3u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "large playlist virtualizes rendered rows and loads art only for the visible window" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let tracks: Vec<spotify.Track> = []
+        for i in 0..1000u64 {
+            tracks.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "Artist", album: "Album", duration_ms: 180000, uri: "spotify:track:t${i}", art_url: "https://img.example/${i}.jpg" })
+        }
+        st.tabs = [OpenTab { kind: 1, key: "big", title: "Big playlist", tracks }]
+        st.active_tab = .Some(0u64)
+        ensure_active_track_list(mut st)
+        queue_visible_active_art(mut st)
+        assert str_in(st.art_pending, "spotify:track:t0")
+        assert st.art_pending.len() > 0u64
+        assert st.art_pending.len() < 60u64
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let results = ui.key("root").child("shellwrap").child("shell").child("results")
+        assert w.slab.v.decl.find(results.index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(results.index(500u64)) is .None
+        assert w.slab.v.decl.len() < 500u64
+        let before_nodes = w.slab.v.decl.len()
+        assert before_nodes < 500u64
+        // A wheel event over the list scrolls the virtual window.
+        let .Some(rix) = w.slab.shown.find(results) else { assert false; return }
+        let rr = w.slab.shown.presented[rix]
+        w.input_with(mut st, .Wheel { x: rr.x + rr.w * 0.5, y: rr.y + rr.h * 0.5, dy: 62.0 * 500.0 }, draw, on_cmds)
+        let wheel_first = match st.tabs[0].vlist {
+            .Some(vl) => vl.shown().first,
+            .None => 0u64,
+        }
+        assert wheel_first > 400u64
+        assert str_in(st.art_pending, "spotify:track:t${wheel_first}")
+        assert st.art_pending.len() < 120u64
+        let w2 = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        let results2 = ui.key("root").child("shellwrap").child("shell").child("results")
+        assert w2.slab.v.decl.find(results2.index(wheel_first)) is .Some(_)
+        assert w2.slab.v.decl.find(results2.index(0u64)) is .None
+    }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
