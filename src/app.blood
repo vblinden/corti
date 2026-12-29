@@ -61,6 +61,7 @@ pub struct SessionData {
     pub now_album: str = ""
     pub now_duration_ms: u64 = 0
     pub now_position_ms: u64 = 0
+    pub now_art_url: str = ""
     pub volume: u64 = 40
     /// 0 stopped, 1 playing, 2 paused.
     pub playback: u8 = 0
@@ -237,6 +238,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, player.Player, SearchWor
         return s
     }
     refresh_from_player(mut s)
+    queue_restored_tab_art(mut s)
     // A stored user token lets the Playlists tab load right away.
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0 {
@@ -605,6 +607,19 @@ priv fn without_str(list: Vec<str>, needle: str) -> Vec<str> {
         if x != needle { out.push(x.clone()) }
     }
     out
+}
+
+/// Loads album art for the first track of each restored tab so tab icons show real covers.
+priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
+    if s.demo { return }
+    for tab in s.tabs {
+        if tab.tracks.len() == 0 { continue }
+        let tr = tab.tracks[0]
+        if tr.art_url.len() == 0 { continue }
+        if s.art.contains(tr.uri) || str_in(s.art_pending, tr.uri) { continue }
+        SearchWorker.fetch_art(tr.uri, tr.art_url)
+        s.art_pending.push(tr.uri.clone())
+    }
 }
 
 /// Kicks off a background artwork fetch for the now-playing track when its art is not
@@ -1131,6 +1146,7 @@ priv fn session_snapshot(s: State) -> SessionData {
         now_album: s.now.album.clone()
         now_duration_ms: s.now.duration_ms
         now_position_ms: s.now.position_ms
+        now_art_url: s.now.art_url.clone()
         volume: s.now.volume
         playback
     }
@@ -1184,6 +1200,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         s.now.album = data.now_album.clone()
         s.now.duration_ms = data.now_duration_ms
         s.now.position_ms = data.now_position_ms
+        s.now.art_url = data.now_art_url.clone()
         if data.playback == 1u8 {
             s.now.state = .Playing
             if s.queue.len() > 0 {
@@ -2209,7 +2226,10 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
         v.stack("t", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.button_box("hit", title, .Fill, .Fill, tab_st, move Msg.ActivateTab(i))
             v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 5.0, top: 0.0, bottom: 0.0 } }) { mut v =>
-                if active {
+                if tb.tracks.len() > 0 {
+                    let tr = tb.tracks[0]
+                    cover_art("art", tr.uri, tr.id, 18.0, s.art, mut v)
+                } else if active {
                     brand_badge(p, 17.0, "brand", mut v)
                 } else {
                     v.row("kic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
@@ -2271,7 +2291,17 @@ priv fn draw_breadcrumb(s: State, p: Palette, mut v: ui.View<Msg>) {
     let more_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
     v.row("crumbs", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 4.0, bottom: 2.0 } }) { mut v =>
         v.decorative()
-        brand_badge(p, 19.0, "crumbmark", mut v)
+        let mut_crumb_art = false
+        if s.active_tab is .Some(tab_idx) && tab_idx < s.tabs.len() {
+            if s.tabs[tab_idx].tracks.len() > 0 {
+                let tr = s.tabs[tab_idx].tracks[0]
+                cover_art("crumbart", tr.uri, tr.id, 20.0, s.art, mut v)
+                mut_crumb_art = true
+            }
+        }
+        if !mut_crumb_art {
+            brand_badge(p, 19.0, "crumbmark", mut v)
+        }
         v.text("root", "corti", root_st)
         v.text("slash", "/", slash_st)
         v.text_box("title", title, .Hug, .Fixed(21.0), title_st)
