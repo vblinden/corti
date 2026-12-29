@@ -869,9 +869,10 @@ test "session remembers open tabs, queue, now playing and volume" {
                     duration_ms: 320_000
                     uri: "spotify:track:t1"
                     art_url: "https://img.example/64.jpg"
+                    added_at: "2024-01-02T03:04:05Z"
                 }]
             }
-            OpenTab { kind: 1, key: "p1", title: "Focus", description: "Deep work", owner: "Emma", followers: 4321, track_count: 42, tracks: [spotify.Track { id: "t2", name: "Two", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:t2" }] }
+            OpenTab { kind: 1, key: "p1", title: "Focus", description: "Deep work", owner: "Emma", followers: 4321, track_count: 42, sort: 3, tracks: [spotify.Track { id: "t2", name: "Two", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:t2" }] }
         ]
         st.active_tab = .Some(1u64)
         st.queue = [
@@ -899,7 +900,9 @@ test "session remembers open tabs, queue, now playing and volume" {
         assert restored.tabs[0].tracks.len() == 1u64
         assert restored.tabs[0].tracks[0].name == "One More Time"
         assert restored.tabs[0].tracks[0].art_url == "https://img.example/64.jpg"
+        assert restored.tabs[0].tracks[0].added_at == "2024-01-02T03:04:05Z"
         assert restored.tabs[1].kind == 1u8 && restored.tabs[1].key == "p1"
+        assert restored.tabs[1].sort == 3u64
         assert restored.tabs[1].description == "Deep work"
         assert restored.tabs[1].owner == "Emma"
         assert restored.tabs[1].followers == 4321u64
@@ -1110,6 +1113,113 @@ test "restored playlist tabs refresh missing description, owner and followers" {
         assert st.tabs[0].track_count == 42u64
         assert st.tabs[0].followers == 4321u64
         assert st.tabs[0].meta_loaded
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "playlist sorting handles custom, title, artist, album, added date and duration orders" {
+    let tracks: Vec<spotify.Track> = [
+        spotify.Track { id: "a", name: "Bravo", artists: "Zed", album: "Two", duration_ms: 3000, uri: "spotify:track:a", added_at: "2024-01-02T00:00:00Z" }
+        spotify.Track { id: "b", name: "alpha", artists: "Amy", album: "Three", duration_ms: 1000, uri: "spotify:track:b", added_at: "2025-01-02T00:00:00Z" }
+        spotify.Track { id: "c", name: "Charlie", artists: "Bob", album: "One", duration_ms: 2000, uri: "spotify:track:c", added_at: "2023-01-02T00:00:00Z" }
+    ]
+    let custom = sorted_tracks(clone_tracks(tracks), 0u64)
+    assert custom[0].id == "a" && custom[1].id == "b" && custom[2].id == "c"
+    let title_az = sorted_tracks(clone_tracks(tracks), 1u64)
+    assert title_az[0].id == "b" && title_az[1].id == "a" && title_az[2].id == "c"
+    let title_za = sorted_tracks(clone_tracks(tracks), 2u64)
+    assert title_za[0].id == "c" && title_za[2].id == "b"
+    let artist_az = sorted_tracks(clone_tracks(tracks), 3u64)
+    assert artist_az[0].id == "b" && artist_az[1].id == "c" && artist_az[2].id == "a"
+    let artist_za = sorted_tracks(clone_tracks(tracks), 4u64)
+    assert artist_za[0].id == "a" && artist_za[2].id == "b"
+    let album_az = sorted_tracks(clone_tracks(tracks), 5u64)
+    assert album_az[0].id == "c" && album_az[1].id == "b" && album_az[2].id == "a"
+    let album_za = sorted_tracks(clone_tracks(tracks), 6u64)
+    assert album_za[0].id == "a" && album_za[1].id == "b" && album_za[2].id == "c"
+    let newest = sorted_tracks(clone_tracks(tracks), 7u64)
+    assert newest[0].id == "b" && newest[1].id == "a" && newest[2].id == "c"
+    let oldest = sorted_tracks(clone_tracks(tracks), 8u64)
+    assert oldest[0].id == "c" && oldest[1].id == "a" && oldest[2].id == "b"
+    let shortest = sorted_tracks(clone_tracks(tracks), 9u64)
+    assert shortest[0].id == "b" && shortest[1].id == "c" && shortest[2].id == "a"
+    let longest = sorted_tracks(clone_tracks(tracks), 10u64)
+    assert longest[0].id == "a" && longest[1].id == "c" && longest[2].id == "b"
+    assert sort_mode_label(0u64) == "Custom order"
+    assert sort_mode_label(7u64) == "Recently added"
+}
+
+test "playlist sort menu applies the chosen order and plays tracks in that order" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.tabs = [OpenTab {
+            kind: 1
+            key: "p1"
+            title: "Mix"
+            tracks: [
+                spotify.Track { id: "a", name: "Bravo", artists: "Zed", album: "Two", duration_ms: 3000, uri: "spotify:track:a" }
+                spotify.Track { id: "b", name: "alpha", artists: "Amy", album: "Three", duration_ms: 1000, uri: "spotify:track:b" }
+            ]
+        }]
+        st.active_tab = .Some(0u64)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ToggleSortMenu, mut cmds)
+        assert st.sort_menu_open
+        let w = ui.Scene.open<Msg>(1024u64, 700.0, 480.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(ui.key("root").child("shellwrap").child("shell").child("tabhead").child("headright").child("sortbtn").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(ui.key("root").child("shellwrap").child("sortmenu")) is .Some(_)
+        update(mut st, move Msg.SetTabSort(1u64), mut cmds)
+        assert !st.sort_menu_open
+        assert st.tabs[0].sort == 1u64
+        update(mut st, move Msg.PlayTabTrack(0u64, 0u64), mut cmds)
+    }
+    let r = recorded(rec)
+    assert r.queued.len() == 2u64
+    assert r.queued[0] == "spotify:track:b"
+    assert r.queued[1] == "spotify:track:a"
+    assert r.start == 0u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "date sorting refreshes restored tracks that lack added-at timestamps" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        st.tabs = [OpenTab {
+            kind: 1
+            key: "p1"
+            title: "Mix"
+            meta_loaded: true
+            tracks: [spotify.Track { id: "a", name: "Older", artists: "A", album: "X", duration_ms: 1000, uri: "spotify:track:a" }]
+        }]
+        st.active_tab = .Some(0u64)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SetTabSort(7u64), mut cmds)
+        assert st.tabs[0].sort == 7u64
+        assert st.pending_tracks == 1u64
+        let r1 = recorded(rec)
+        assert r1.playlist_track_fetches == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 3
+                playlist_id: "p1"
+                tracks: [
+                    spotify.Track { id: "a", name: "Older", artists: "A", album: "X", duration_ms: 1000, uri: "spotify:track:a", added_at: "2020-01-01T00:00:00Z" }
+                    spotify.Track { id: "b", name: "Newer", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:b", added_at: "2025-01-01T00:00:00Z" }
+                ]
+            })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.pending_tracks == 0u64
+        assert st.tabs[0].tracks.len() == 2u64
+        let sorted = sorted_tracks(clone_tracks(st.tabs[0].tracks), st.tabs[0].sort)
+        assert sorted[0].name == "Newer"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

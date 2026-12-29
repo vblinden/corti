@@ -30,6 +30,8 @@ pub struct Track {
     pub uri: str
     /// Smallest album image at least 64px wide (bandwidth-friendly for tiles), "" if none.
     pub art_url: str = ""
+    /// ISO timestamp when the track was added to a playlist / Liked Songs ("" for searches).
+    pub added_at: str = ""
 }
 
 pub enum Error {
@@ -201,14 +203,14 @@ priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { h
     }
     let out: Vec<Track> = []
     for t in move body.tracks.items {
-        out.push(track_from_api(t))
+        out.push(track_from_api(t, ""))
     }
     move out
 }
 
 /// Maps one Web API track object into the app's Track (artist join, smallest album art
 /// at least 64px wide, falling back to the largest available when none reach 64px).
-priv fn track_from_api(move t: ApiTrack) -> Track {
+priv fn track_from_api(move t: ApiTrack, added_at: str) -> Track {
     let artists: str = ""
     let first = true
     for a in t.artists {
@@ -241,6 +243,7 @@ priv fn track_from_api(move t: ApiTrack) -> Track {
         duration_ms: t.duration_ms
         uri: t.uri
         art_url
+        added_at: added_at.clone()
     }
 }
 
@@ -487,6 +490,7 @@ pub fn fetch_playlist_details(token: str, playlist_id: str) -> Playlist needs { 
 priv struct PlaylistEntry {
     track: Option<ApiTrack> = .None
     item: Option<ApiTrack> = .None
+    added_at: str = ""
 }
 
 @derive(std.Json)
@@ -536,9 +540,9 @@ pub fn fetch_liked_tracks(token: str) -> Vec<Track> needs { http.Client } fails 
         let count = page.items.len()
         for entry in move page.items {
             match entry.track {
-                .Some(t) => { out.push(track_from_api(t)) }
+                .Some(t) => { out.push(track_from_api(t, entry.added_at.clone())) }
                 .None => match entry.item {
-                    .Some(t) => { out.push(track_from_api(t)) }
+                    .Some(t) => { out.push(track_from_api(t, entry.added_at.clone())) }
                     .None => {}
                 }
             }
@@ -583,9 +587,9 @@ pub fn fetch_playlist_tracks(token: str, playlist_id: str) -> Vec<Track> needs {
         let count = page.items.len()
         for entry in move page.items {
             match entry.item {
-                .Some(t) => { out.push(track_from_api(t)) }
+                .Some(t) => { out.push(track_from_api(t, entry.added_at.clone())) }
                 .None => match entry.track {
-                    .Some(t) => { out.push(track_from_api(t)) }
+                    .Some(t) => { out.push(track_from_api(t, entry.added_at.clone())) }
                     .None => {}
                 }
             }

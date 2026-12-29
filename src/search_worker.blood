@@ -491,8 +491,8 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let (result, meta_opt, new_cached) = worker_catalog_tracks(cmd.creds, cmd.playlist_id, cached)
                 cached = new_cached
                 let outcome = match result {
-                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt },
-                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt },
+                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
+                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
                 }
                 let jobs: Vec<(str, str)> = []
                 for t in outcome.tracks {
@@ -518,8 +518,8 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 }
                 let tracks_result: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_playlist_tracks(cmd.token, cmd.playlist_id)
                 let outcome = match tracks_result {
-                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt },
-                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt },
+                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
+                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
                 }
                 let jobs: Vec<(str, str)> = []
                 for t in outcome.tracks {

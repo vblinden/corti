@@ -34,6 +34,7 @@ pub struct SessionTrack {
     pub duration_ms: u64 = 0
     pub uri: str = ""
     pub art_url: str = ""
+    pub added_at: str = ""
 }
 
 /// Persisted playlist shape for session restore.
@@ -61,6 +62,7 @@ pub struct SessionTab {
     pub followers: u64 = 0
     pub track_count: u64 = 0
     pub meta_loaded: bool = false
+    pub sort: u64 = 0
 }
 
 /// Persisted user session: open tabs, selected view, queue, last playing track, volume.
@@ -99,6 +101,8 @@ pub struct OpenTab {
     pub followers: u64 = 0
     pub track_count: u64 = 0
     pub meta_loaded: bool = false
+    /// Playlist view sort mode (0 = custom playlist order).
+    pub sort: u64 = 0
     pub loading: bool = false
     pub error: str = ""
 }
@@ -151,6 +155,9 @@ pub enum Msg {
     ZoomOut
     ZoomReset
     WindowResized(f32)
+    ToggleSortMenu
+    CloseSortMenu
+    SetTabSort(u64)
     Tick
     Quit
 }
@@ -258,6 +265,10 @@ pub struct State {
     pub window_w: f32 = 0.0
     /// Number of in-flight playlist metadata refreshes.
     pub pending_meta: u64 = 0
+    /// Number of in-flight playlist track refreshes (sorting by added date).
+    pub pending_tracks: u64 = 0
+    /// Playlist sort dropdown visibility.
+    pub sort_menu_open: bool = false
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
@@ -464,11 +475,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
         .TabSearch => {
+            s.sort_menu_open = false
             s.tab = .Search
             s.active_tab = .None
             session_save(s)
         }
         .TabPlaylists => {
+            s.sort_menu_open = false
             if s.tab is .Playlists && s.active_tab is .None {
                 s.tab = .Search
             } else {
@@ -479,6 +492,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .TabHistory => {
+            s.sort_menu_open = false
             if s.tab is .History && s.active_tab is .None {
                 s.tab = .Search
             } else {
@@ -499,6 +513,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .ActivateTab(i) => {
+            s.sort_menu_open = false
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
@@ -506,6 +521,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .SelectTab(i) => {
+            s.sort_menu_open = false
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
@@ -542,6 +558,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .CloseTab(i) => {
+            s.sort_menu_open = false
             close_tab(mut s, i)
             session_save(s)
         }
@@ -569,13 +586,40 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .WindowResized(w) => s.window_w = w
+        .ToggleSortMenu => {
+            if s.sort_menu_open {
+                s.sort_menu_open = false
+            } else {
+                match s.active_tab {
+                    .Some(ti) => if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 { s.sort_menu_open = true },
+                    .None => {}
+                }
+            }
+        }
+        .CloseSortMenu => s.sort_menu_open = false
+        .SetTabSort(mode) => {
+            match s.active_tab {
+                .Some(ti) => {
+                    if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 {
+                        let chosen = if mode <= 10u64 { mode } else { 0u64 }
+                        s.tabs[ti].sort = chosen
+                        if (chosen == 7u64 || chosen == 8u64) && tracks_need_added_dates(s.tabs[ti].tracks) {
+                            request_tab_tracks_refresh(mut s, ti)
+                        }
+                        session_save(s)
+                    }
+                }
+                .None => {}
+            }
+            s.sort_menu_open = false
+        }
         .Tick => {
             reload_config(mut s)
             refresh_from_player(mut s)
             maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 { poll_search(mut s, mut cmds) }
-            if s.pending_meta > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 { poll_search(mut s, mut cmds) }
+            if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             session_save(s)
         }
         .Quit => {
@@ -986,7 +1030,8 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                 return
             }
             if outcome.kind == 3u64 {
-                let pid = s.pending_playlist_id.clone()
+                if s.pending_tracks > 0 { s.pending_tracks -= 1u64 }
+                let pid = if outcome.playlist_id.len() > 0 { outcome.playlist_id.clone() } else { s.pending_playlist_id.clone() }
                 let tab_idx: Option<u64> = .None
                 for j in 0..s.tabs.len() {
                     if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
@@ -1019,7 +1064,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         }
                     }
                 }
-                if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+                if art_active(s) || s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
                 return
             }
             if outcome.generation != s.search_generation {
@@ -1103,7 +1148,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
         }
         .None => {
             if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
-            if s.pending_meta > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+            if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
         }
     }
 }
@@ -1160,7 +1205,7 @@ priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.
 
 priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
     if tab >= s.tabs.len() { return }
-    let list = clone_tracks(s.tabs[tab].tracks.clone())
+    let list = sorted_tracks(clone_tracks(s.tabs[tab].tracks), s.tabs[tab].sort)
     play_track_list(mut s, list, i, mut cmds)
 }
 
@@ -1231,6 +1276,7 @@ priv fn session_tracks(list: Vec<spotify.Track>) -> Vec<SessionTrack> {
             duration_ms: t.duration_ms
             uri: t.uri.clone()
             art_url: t.art_url.clone()
+            added_at: t.added_at.clone()
         })
     }
     out
@@ -1247,6 +1293,7 @@ priv fn from_session_tracks(list: Vec<SessionTrack>) -> Vec<spotify.Track> {
             duration_ms: t.duration_ms
             uri: t.uri.clone()
             art_url: t.art_url.clone()
+            added_at: t.added_at.clone()
         })
     }
     out
@@ -1271,7 +1318,7 @@ priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playli
 priv fn session_snapshot(s: State) -> SessionData {
     let tabs: Vec<SessionTab> = []
     for t in s.tabs {
-        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded })
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
     }
     let tab_kind: u8 = match s.tab {
         .Search => 0u8
@@ -1343,7 +1390,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
-        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded })
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
     }
     s.tabs = move tabs
     if data.has_active_tab && data.active_tab < s.tabs.len() {
@@ -1505,8 +1552,50 @@ priv fn maybe_refresh_playlists(mut s: State) needs { SearchWorker } {
 priv fn clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
     let out: Vec<spotify.Track> = []
     for t in list {
-        out.push(spotify.Track { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone() })
+        out.push(spotify.Track { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone() })
     }
+    out
+}
+
+/// Human label for a playlist sort mode.
+pub fn sort_mode_label(mode: u64) -> str {
+    match mode {
+        1u64 => "Title A-Z"
+        2u64 => "Title Z-A"
+        3u64 => "Artist A-Z"
+        4u64 => "Artist Z-A"
+        5u64 => "Album A-Z"
+        6u64 => "Album Z-A"
+        7u64 => "Recently added"
+        8u64 => "Oldest added"
+        9u64 => "Duration: short first"
+        10u64 => "Duration: long first"
+        _ => "Custom order"
+    }
+}
+
+/// Comparator for playlist sort modes. Mode 0 keeps the original order.
+priv fn sort_order(mode: u64, a: spotify.Track, b: spotify.Track) -> std.Ordering {
+    match mode {
+        1u64 => std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+        2u64 => std.text.cmp(std.text.lower(b.name), std.text.lower(a.name))
+        3u64 => std.text.cmp(std.text.lower(a.artists), std.text.lower(b.artists))
+        4u64 => std.text.cmp(std.text.lower(b.artists), std.text.lower(a.artists))
+        5u64 => std.text.cmp(std.text.lower(a.album), std.text.lower(b.album))
+        6u64 => std.text.cmp(std.text.lower(b.album), std.text.lower(a.album))
+        7u64 => std.text.cmp(b.added_at, a.added_at)
+        8u64 => std.text.cmp(a.added_at, b.added_at)
+        9u64 => if a.duration_ms < b.duration_ms { .Less } else if a.duration_ms > b.duration_ms { .Greater } else { .Equal }
+        10u64 => if a.duration_ms > b.duration_ms { .Less } else if a.duration_ms < b.duration_ms { .Greater } else { .Equal }
+        _ => .Equal
+    }
+}
+
+/// Returns a stable sorted copy of `list` for a playlist sort mode. Mode 0 keeps custom order.
+pub fn sorted_tracks(list: Vec<spotify.Track>, mode: u64) -> Vec<spotify.Track> {
+    let out = clone_tracks(list)
+    if mode == 0u64 { return out }
+    out.sort_by { a, b => sort_order(mode, a, b) }
     out
 }
 
@@ -1587,6 +1676,26 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
     }
 }
 
+/// True when at least one track lacks Spotify's added-at timestamp (e.g. tabs restored from
+/// sessions saved before date sorting existed).
+priv fn tracks_need_added_dates(list: Vec<spotify.Track>) -> bool {
+    for t in list {
+        if t.added_at.len() == 0 { return true }
+    }
+    false
+}
+
+/// Re-fetches a playlist tab's tracks so date sorting has `added_at` timestamps.
+priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorker } {
+    if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].key.len() == 0 { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0 {
+            s.pending_tracks += 1u64
+            SearchWorker.fetch_playlist_tracks(tok.access_token, s.tabs[index].key.clone())
+        }
+    }
+}
+
 /// Asks the worker for playlist metadata when a tab was restored without it (old sessions,
 /// or a catalogue result whose description/search metadata was incomplete).
 priv fn request_tab_meta(mut s: State, index: u64) needs { SearchWorker } {
@@ -1611,7 +1720,12 @@ priv fn request_tab_meta(mut s: State, index: u64) needs { SearchWorker } {
 /// Refreshes metadata for restored playlist tabs saved before descriptions/followers existed.
 priv fn refresh_restored_playlist_meta(mut s: State) needs { SearchWorker } {
     for i in 0..s.tabs.len() {
-        if s.tabs[i].kind == 1u8 { request_tab_meta(mut s, i) }
+        if s.tabs[i].kind == 1u8 {
+            request_tab_meta(mut s, i)
+            if (s.tabs[i].sort == 7u64 || s.tabs[i].sort == 8u64) && s.tabs[i].tracks.len() > 0 && tracks_need_added_dates(s.tabs[i].tracks) {
+                request_tab_tracks_refresh(mut s, i)
+            }
+        }
     }
 }
 
@@ -1679,6 +1793,7 @@ priv struct PaletteAction {
 }
 
 priv fn open_palette(mut s: State) {
+    s.sort_menu_open = false
     s.palette_open = true
     s.palette_query = ""
     s.palette_results = []
@@ -2103,6 +2218,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(.Up, ui.Mods {}, Msg.PaletteUp)
             v.key(.Down, ui.Mods {}, Msg.PaletteDown)
         }
+        if s.sort_menu_open {
+            v.key(.Escape, ui.Mods {}, Msg.CloseSortMenu)
+        }
         draw_top(s, p, mut v)
         // OpenCode-style shell in a shell: the gray titlebar sits over an inset rounded black
         // content frame (the command palette overlays this frame when open).
@@ -2130,6 +2248,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 }
                 if !(s.phase is .Loading) { draw_now_playing(s, p, mut v) }
             }
+            if s.sort_menu_open { draw_sort_menu(s, p, mut v) }
             if s.palette_open { draw_palette(s, p, mut v) }
         }
     }
@@ -2195,17 +2314,35 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         return
     }
     let playing = s.now.state is .Playing
+    let shown_tracks = sorted_tracks(clone_tracks(t.tracks), t.sort)
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
-    let head_count = if t.playlists.len() > 0 { "${t.tracks.len()} tracks - ${t.playlists.len()} playlists" } else { "${t.tracks.len()} results" }
+    let head_count = if t.kind == 1u8 {
+        if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }
+    } else if t.playlists.len() > 0 { "${t.tracks.len()} tracks - ${t.playlists.len()} playlists" } else { "${t.tracks.len()} results" }
+    let sort_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let sort_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
     let pl_row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(9.0, 7.0) })
     let pl_title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let pl_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let pl_badge_st = v.style(ui.Style { bg: .Some(p.elevated), corners: .Rounded, radius: 8.0 })
     v.row("tabhead", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 8.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("label", head_label, lab_st)
-        v.text("count", head_count, count_st)
+        v.row("headright", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("count", head_count, count_st)
+            if t.kind == 1u8 {
+                v.stack("sortbtn", ui.Box { w: .Hug, h: .Fixed(28.0) }) { mut v =>
+                    v.button_box("hit", "Sort playlist", .Fill, .Fill, sort_st, Msg.ToggleSortMenu)
+                    v.row("vis", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 9.0, right: 7.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.decorative()
+                        lucide_arrow_up_down(p.muted, 14.0, "i", mut v)
+                        v.text("label", sort_mode_label(t.sort), sort_tx)
+                        lucide_chevron_down(p.muted, 13.0, "chev", mut v)
+                    }
+                }
+            }
+        }
     }
     v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
         if t.playlists.len() > 0 {
@@ -2227,10 +2364,52 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                 }
             }
         }
-        for i in 0..t.tracks.len() {
-            let tr = t.tracks[i]
+        for i in 0..shown_tracks.len() {
+            let tr = shown_tracks[i]
             let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
             draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+        }
+    }
+}
+
+/// Playlist sort dropdown overlay (anchored top-right below the track-list header).
+priv fn draw_sort_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let active_sort = match s.active_tab {
+        .Some(ti) => if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 { s.tabs[ti].sort } else { 0u64 },
+        .None => 0u64
+    }
+    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 10.0, pad: ui.Insets.all(6.0), overlay: true, blocks_input: true })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero() })
+    let sel_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.elevated), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero() })
+    let row_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let sel_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 8.0, right: 8.0, top: 2.0, bottom: 2.0 } })
+    v.stack("sortmenu", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseSortMenu)
+        v.decorative()
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 0.0, right: 18.0, top: 92.0, bottom: 0.0 } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(232.0), h: .Hug, style: card_st, gap: 1.0 }) { mut v =>
+                v.text("title", "SORT PLAYLIST", head_st)
+                for m in 0..11u64 {
+                    let selected = m == active_sort
+                    let rs = if selected { sel_st } else { row_st }
+                    let ts = if selected { sel_tx } else { row_tx }
+                    v.row_ix(1000u64 + m, ui.Box { w: .Fill, h: .Fixed(25.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 7.0, right: 8.0, top: 0.0, bottom: 0.0 }, style: rs }) { mut v =>
+                        v.on_click(move Msg.SetTabSort(m))
+                        if selected {
+                            lucide_circle_check(p.accent, 14.0, "chk", mut v)
+                        } else {
+                            v.row("sp", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v =>
+                                v.decorative()
+                            }
+                        }
+                        v.text_box("label", sort_mode_label(m), .Fill, .Fixed(17.0), ts)
+                    }
+                }
+            }
         }
     }
 }
@@ -2274,6 +2453,30 @@ priv fn cover_tile(key: str, seed_text: str, side: f32, mut v: ui.View<Msg>) {
 priv fn icon_stroke(tint: ui.Color, size: f32) -> ui.canvas.StrokeStyle {
     let w = if size >= 24.0 { 1.7 } else if size >= 15.0 { 1.35 } else { 1.2 }
     ui.canvas.StrokeStyle { width: w, ink: tint, caps: ui.CAP_ROUND }
+}
+
+/// Lucide `arrow-up-down` icon (sort): paired up/down arrows.
+priv fn lucide_arrow_up_down(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(8.0, 4.0, s), icon_pt(8.0, 20.0, s), st)
+        c.line(icon_pt(4.0, 8.0, s), icon_pt(8.0, 4.0, s), st)
+        c.line(icon_pt(12.0, 8.0, s), icon_pt(8.0, 4.0, s), st)
+        c.line(icon_pt(16.0, 20.0, s), icon_pt(16.0, 4.0, s), st)
+        c.line(icon_pt(12.0, 16.0, s), icon_pt(16.0, 20.0, s), st)
+        c.line(icon_pt(20.0, 16.0, s), icon_pt(16.0, 20.0, s), st)
+    })
+}
+
+/// Lucide `chevron-down` icon: small downward caret.
+priv fn lucide_chevron_down(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(6.0, 9.0, s), icon_pt(12.0, 15.0, s), st)
+        c.line(icon_pt(12.0, 15.0, s), icon_pt(18.0, 9.0, s), st)
+    })
 }
 
 /// Lucide `search` icon (lucide.dev, ISC): circle cx=11 cy=11 r=8 and the handle (21,21)-(16.7,16.7).
