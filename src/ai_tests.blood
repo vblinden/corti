@@ -73,11 +73,12 @@ test "AI curation is optional and surfaces provider errors" {
 
 test "OpenCode Go allowance is read from usage" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
-        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Go Mix\",\"description\":\"From Go\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"cost":0,"opencode":{"billing_source":"go","allowance":0.00004}}}"#)
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Go Mix\",\"description\":\"From Go\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"cost":0,"opencode":{"billing_source":"go","list_cost":0.00004,"allowance":0.00004}}}"#)
         let cur = ai.curate(ai.Config { api_key: "oc_sk_go", base_url: "https://opencode.ai/inference/go/openai/v1" }, "prompt")?
         assert cur.billing_source == "go"
         assert cur.allowance_available
         assert cur.allowance_usd > 0.0
+        assert cur.list_cost_available && cur.list_cost_usd > 0.0
         assert cur.cost_available && cur.cost_usd == 0.0
         let sent = http.ClientStubCtrl.requests()
         assert sent[0].url == "https://opencode.ai/inference/go/openai/v1/chat/completions"

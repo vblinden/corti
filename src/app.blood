@@ -1577,7 +1577,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 let pt = outcome.ai_prompt_tokens
                 let ct = outcome.ai_completion_tokens
                 let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
-                let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated)
+                let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_list_cost_available, outcome.ai_list_cost_usd, outcome.ai_allowance_available, outcome.ai_allowance_usd)
                 if outcome.ai_error.len() > 0u64 {
                     let err = outcome.ai_error.clone()
                     s.for_you_ai_error = err.clone()
@@ -2262,10 +2262,28 @@ pub fn format_usd(v: f64) -> str {
     out
 }
 
-priv fn format_ai_cost(cost_available: bool, cost: f64, estimated: bool) -> str {
-    if !cost_available { return "" }
-    let usd = format_usd(cost)
-    if estimated { return "~${usd}" }
+priv fn format_ai_cost(cost_available: bool, cost: f64, estimated: bool, list_available: bool, list_cost: f64, allowance_available: bool, allowance: f64) -> str {
+    let shown = 0.0
+    let shown_available = false
+    let used_estimated = false
+    if cost_available && cost > 0.0 {
+        shown = cost
+        shown_available = true
+        used_estimated = estimated
+    } else if list_available {
+        shown = list_cost
+        shown_available = true
+    } else if allowance_available && allowance > 0.0 {
+        shown = allowance
+        shown_available = true
+    } else if cost_available {
+        shown = cost
+        shown_available = true
+        used_estimated = estimated
+    }
+    if !shown_available { return "" }
+    let usd = format_usd(shown)
+    if used_estimated { return "~${usd}" }
     usd
 }
 

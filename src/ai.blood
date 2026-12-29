@@ -30,6 +30,8 @@ pub struct Curation {
     pub cost_usd: f64 = 0.0
     pub cost_estimated: bool = false
     pub billing_source: str = ""
+    pub list_cost_available: bool = false
+    pub list_cost_usd: f64 = 0.0
     pub allowance_available: bool = false
     pub allowance_usd: f64 = 0.0
 }
@@ -234,6 +236,8 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.
     let cost_usd = 0.0
     let cost_estimated = false
     let billing_source = ""
+    let list_cost_available = false
+    let list_cost_usd = 0.0
     let allowance_available = false
     let allowance_usd = 0.0
     match decoded.usage.cost {
@@ -244,6 +248,10 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.
         .Some(oc) => {
             billing_source = oc.billing_source.clone()
             if oc.estimated { cost_estimated = true }
+            match oc.list_cost {
+                .Some(v) => { list_cost_available = true; list_cost_usd = v }
+                .None => {}
+            }
             match oc.allowance {
                 .Some(v) => { allowance_available = true; allowance_usd = v }
                 .None => {}
@@ -284,5 +292,5 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.
         out.push(Mix { name: name.clone(), description: desc.clone(), track_ids: ids })
     }
     if out.len() == 0u64 { fail .Empty }
-    Curation { mixes: out, prompt_tokens, completion_tokens, total_tokens, cost_available, cost_usd, cost_estimated, billing_source, allowance_available, allowance_usd }
+    Curation { mixes: out, prompt_tokens, completion_tokens, total_tokens, cost_available, cost_usd, cost_estimated, billing_source, list_cost_available, list_cost_usd, allowance_available, allowance_usd }
 }

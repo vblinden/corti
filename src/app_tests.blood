@@ -1615,10 +1615,12 @@ test "AI cost formatting shows only the dollar cost" {
     assert format_usd(0.00012) == "$0.00012"
     assert format_usd(0.0) == "$0.00"
     assert format_usd(1.5) == "$1.50"
-    assert format_ai_cost(true, 0.00012, false) == "$0.00012"
-    assert format_ai_cost(true, 0.00012, true) == "~$0.00012"
-    assert format_ai_cost(true, 0.0, false) == "$0.00"
-    assert format_ai_cost(false, 0.0, false) == ""
+    assert format_ai_cost(true, 0.00012, false, false, 0.0, false, 0.0) == "$0.00012"
+    assert format_ai_cost(true, 0.00012, true, false, 0.0, false, 0.0) == "~$0.00012"
+    assert format_ai_cost(true, 0.0, false, false, 0.0, false, 0.0) == "$0.00"
+    assert format_ai_cost(true, 0.0, false, true, 0.00004, true, 0.00004) == "$0.00004"
+    assert format_ai_cost(true, 0.0, false, false, 0.0, true, 0.00004) == "$0.00004"
+    assert format_ai_cost(false, 0.0, false, false, 0.0, false, 0.0) == ""
 }
 
 test "OpenCode AI curator uses config, Corti history and keeps local fallback" {
