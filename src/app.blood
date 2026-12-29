@@ -285,6 +285,8 @@ pub struct State {
     pub art: Map<str, ui.ImageId> = Map.new()
     /// Decoded artwork waiting for texture upload (drained by `main` via `drain_art_uploads`).
     pub art_outbox: Vec<ArtJob> = []
+    /// Upload order of live textures, used to evict old ones before the host's 256-image cap.
+    pub art_order: Vec<str> = []
     /// Track URIs with an artwork fetch queued or in flight.
     pub art_pending: Vec<str> = []
     /// Queued artwork requests not yet sent to the worker.
@@ -1106,13 +1108,9 @@ priv fn take_art_inflight(mut s: State, uri: str) -> Option<ArtRequest> {
     found
 }
 
-/// Caps the queued (not yet sent) artwork backlog. Requests for rows that scrolled away are
-/// kept while the queue has room so fast scrolling still finishes their art; only when the
-/// backlog exceeds 128 entries do we drop the oldest off-screen requests.
-priv fn trim_art_queue(mut s: State) {
-    if s.art_queue.len() <= 128u64 { return }
-    let drop_n = s.art_queue.len() - 128u64
-    let dropped = 0u64
+/// Track URIs currently visible in the active tab (plus now-playing) whose textures should
+/// not be evicted or have queued art dropped.
+priv fn active_art_keep(s: State) -> Vec<str> {
     let keep: Vec<str> = []
     match s.active_tab {
         .Some(ti) => {
@@ -1141,6 +1139,17 @@ priv fn trim_art_queue(mut s: State) {
         .None => {}
     }
     if s.now.uri.len() > 0u64 { keep.push(s.now.uri.clone()) }
+    move keep
+}
+
+/// Caps the queued (not yet sent) artwork backlog. Requests for rows that scrolled away are
+/// kept while the queue has room so fast scrolling still finishes their art; only when the
+/// backlog exceeds 128 entries do we drop the oldest off-screen requests.
+priv fn trim_art_queue(mut s: State) {
+    if s.art_queue.len() <= 128u64 { return }
+    let drop_n = s.art_queue.len() - 128u64
+    let dropped = 0u64
+    let keep = active_art_keep(s)
     let kept: Vec<ArtRequest> = []
     for req in s.art_queue {
         let visible = str_in(keep, req.uri)
@@ -2189,6 +2198,39 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
     }
 }
 
+/// The Metal host keeps only 256 image textures alive. Keep a little headroom and evict the
+/// oldest textures that are not currently visible (releasing their GPU slots) so long
+/// scrolling sessions never run out of texture slots and get stuck on fallback tiles.
+priv fn evict_old_art(mut s: State, host: u64) needs { ui.WindowHost } {
+    if s.art_order.len() <= 220u64 { return }
+    let keep = active_art_keep(s)
+    while s.art_order.len() > 220u64 {
+        let pick: Option<u64> = .None
+        for i in 0..s.art_order.len() {
+            if !str_in(keep, s.art_order[i]) {
+                pick = .Some(i)
+                break
+            }
+        }
+        let idx = match pick {
+            .Some(i) => i,
+            .None => break,
+        }
+        let evicted = match s.art_order.try_remove(idx) {
+            .Some(uri) => uri,
+            .None => break,
+        }
+        match s.art.remove(evicted) {
+            .Some(id) => {
+                if !id.is_none() {
+                    let _ = ui.WindowHost.release_image(host, id.raw.to_u64())
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
 /// Uploads decoded artwork queued by `poll_search` into textures for `host` (called by
 /// `main` between runner turns, where the window handle is reachable). Returns true when at
 /// least one texture was uploaded so `main` can invalidate the window and redraw immediately.
@@ -2204,7 +2246,14 @@ pub fn drain_art_uploads(mut s: State, host: u64) -> bool needs { ui.WindowHost 
             s.art_outbox.push(move job)
             return uploaded
         }
-        s.art.insert(job.uri.clone(), id)
+        if s.art.contains(job.uri) {
+            // Duplicate outcome for an already-uploaded track: drop the extra texture.
+            let _ = ui.WindowHost.release_image(host, raw)
+        } else {
+            s.art.insert(job.uri.clone(), id)
+            s.art_order.push(job.uri.clone())
+            evict_old_art(mut s, host)
+        }
         uploaded = true
     }
     uploaded

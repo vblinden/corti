@@ -700,6 +700,27 @@ test "artwork outcomes queue pixels for upload and clear pending" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "texture cache evicts oldest artwork and protects now-playing" {
+    provide { ui.WindowHost } {
+        let st = ready_state()
+        st.now.uri = "spotify:track:old5"
+        for i in 0..230u64 {
+            let uri = "spotify:track:old${i}"
+            st.art.insert(uri.clone(), ui.ImageId { raw: (i + 1u64).to_u32() })
+            st.art_order.push(uri)
+        }
+        evict_old_art(mut st, 0u64)
+        assert st.art_order.len() == 220u64
+        assert st.art.len() == 220u64
+        assert st.art.contains("spotify:track:old0") == false
+        assert st.art.contains("spotify:track:old4") == false
+        assert st.art.contains("spotify:track:old5") == true
+        assert st.art.contains("spotify:track:old10") == false
+        assert st.art.contains("spotify:track:old11") == true
+        assert st.art.contains("spotify:track:old229") == true
+    }
+}
+
 test "failed artwork fetch retries with backoff while keeping its loader" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
