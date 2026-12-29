@@ -322,6 +322,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     // A stored user token lets the Playlists tab load right away.
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0 {
+            SearchWorker.set_user_auth(s.config.client_id.clone(), tok.refresh_token.clone())
             s.playlists_loading = true
             SearchWorker.fetch_playlists(tok.access_token)
             refresh_restored_playlist_meta(mut s)
@@ -1351,6 +1352,9 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 s.art_pending = without_str(s.art_pending, uri)
                 return true
             }
+            if outcome.user_token is .Some(tok) {
+                adopt_user_token(mut s, tok)
+            }
             if outcome.kind == 6u64 {
                 s.update_checking = false
                 let manual = s.update_manual
@@ -1419,13 +1423,6 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                             list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers })
                         }
                         s.playlists = move list
-                        match outcome.user_token {
-                            .Some(tok) => {
-                                user_token_save(tok)
-                                s.user_token = .Some(tok)
-                            }
-                            .None => {}
-                        }
                     }
                 }
                 return true
@@ -1653,6 +1650,19 @@ priv fn user_token_save(tok: spotify.UserToken) needs { std.sys.Env, std.sys.Fs 
     let dir = std.path.parent(path) ?? ""
     if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
     std.sys.write_text(path, std.json.encode(tok)) catch { err => { let _ = err } }
+}
+
+/// Persists a fresh/refreshed user token and keeps the worker's refresh credentials in sync.
+priv fn adopt_user_token(mut s: State, tok: spotify.UserToken) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let old_rt = match s.user_token {
+        .Some(old) => old.refresh_token.clone(),
+        .None => "",
+    }
+    let rt = if tok.refresh_token.len() > 0u64 { tok.refresh_token.clone() } else { old_rt }
+    let fixed = spotify.UserToken { access_token: tok.access_token.clone(), refresh_token: rt.clone(), expires_at_ns: tok.expires_at_ns }
+    user_token_save(fixed)
+    s.user_token = .Some(fixed)
+    SearchWorker.set_user_auth(s.config.client_id, rt)
 }
 
 /// ~/.cache/corti/session.json

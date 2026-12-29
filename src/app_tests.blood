@@ -38,6 +38,8 @@ priv struct Recorder {
     pub playlist_track_fetches: u64 = 0
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
+    pub auth_sets: u64 = 0
+    pub auth_refresh: str = ""
     pub playlists_ready: bool = false
     /// One-shot arbitrary worker outcome for library/OAuth tests (polled first).
     pub one_outcome: Option<SearchOutcome> = .None
@@ -214,6 +216,13 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
 
     fn refresh_token(client_id: str, refresh_token: str) -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.oauth_completions += 0u64 })
+    }
+
+    fn set_user_auth(client_id: str, refresh_token: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.auth_sets += 1
+            r.auth_refresh = refresh_token.clone()
+        })
     }
 
     fn is_running() -> bool {
@@ -1441,6 +1450,29 @@ test "settings shows version, update status and manual check controls" {
         update(mut st, move Msg.CheckUpdates, mut cmds)
         assert st.update_checking
         assert recorded(rec).update_checks == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "adopting a refreshed user token saves it and updates worker auth" {
+    let rec = new_recorder()
+    provide { std.sys.Env.Test, std.sys.MemFs, RecordingSearchWorker(rec) } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "old", refresh_token: "old-refresh", expires_at_ns: 1u64 })
+        // Spotify omitted refresh_token in the response; the old one must be preserved.
+        adopt_user_token(mut st, spotify.UserToken { access_token: "new-access", refresh_token: "", expires_at_ns: 9_999u64 })
+        match st.user_token {
+            .Some(tok) => {
+                assert tok.access_token == "new-access"
+                assert tok.refresh_token == "old-refresh"
+            }
+            .None => assert false,
+        }
+        assert std.sys.Fs.exists(user_token_path()) ?? false
+        let r = recorded(rec)
+        assert r.auth_sets == 1u64
+        assert r.auth_refresh == "old-refresh"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

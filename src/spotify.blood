@@ -359,7 +359,9 @@ pub fn refresh_user_token(client_id: str, refresh_token: str) -> UserToken needs
     if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
     let decoded: UserTokenBody = std.json.decode_bytes<UserTokenBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     if decoded.access_token.len() == 0 { fail .Decode }
-    user_token_from_body(decoded)
+    let out = user_token_from_body(decoded)
+    if out.refresh_token.len() == 0u64 { out.refresh_token = refresh_token.clone() }
+    out
 }
 
 @derive(std.Json)

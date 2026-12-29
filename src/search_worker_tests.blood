@@ -54,6 +54,19 @@ test "live search worker fetches a token and searches in the background" {
     }
 }
 
+test "worker refresh keeps the previous refresh token when Spotify omits it" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/token", 200u16, r#"{"access_token":"fresh","expires_in":3600}"#)
+        match refresh_worker_user("cid", "old-refresh") {
+            .Some(tok) => {
+                assert tok.access_token == "fresh"
+                assert tok.refresh_token == "old-refresh"
+            }
+            .None => assert false,
+        }
+    }
+}
+
 test "art cache paths are stable, url-sensitive and filesystem-safe" {
     let a = art_cache_path("/cache/art", "spotify:track:abc123", "https://img.example/64.jpg")
     let b = art_cache_path("/cache/art", "spotify:track:abc123", "https://img.example/64.jpg")
