@@ -34,6 +34,7 @@ pub struct AiCall {
     pub model: str = ""
     pub ok: bool = false
     pub summary: str = ""
+    pub cost_text: str = ""
     pub mix_count: u64 = 0
     pub track_count: u64 = 0
     pub prompt_tokens: u64 = 0
@@ -1589,6 +1590,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 let pt = outcome.ai_prompt_tokens
                 let ct = outcome.ai_completion_tokens
                 let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
+                let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_billing_source, outcome.ai_allowance_available, outcome.ai_allowance_usd)
                 if outcome.ai_error.len() > 0u64 {
                     let err = outcome.ai_error.clone()
                     s.for_you_ai_error = err.clone()
@@ -1599,6 +1601,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         model
                         ok: false
                         summary: truncate(err, 140)
+                        cost_text
                         prompt_tokens: pt
                         completion_tokens: ct
                         total_tokens: tt
@@ -1616,6 +1619,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         model
                         ok: true
                         summary
+                        cost_text
                         mix_count
                         track_count
                         prompt_tokens: pt
@@ -2240,6 +2244,7 @@ priv fn clone_ai_call(c: AiCall) -> AiCall {
         model: c.model.clone()
         ok: c.ok
         summary: c.summary.clone()
+        cost_text: c.cost_text.clone()
         mix_count: c.mix_count
         track_count: c.track_count
         prompt_tokens: c.prompt_tokens
@@ -2250,6 +2255,39 @@ priv fn clone_ai_call(c: AiCall) -> AiCall {
 
 priv fn pad2_int(v: u64) -> str {
     if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+/// Formats a USD amount compactly, keeping up to six decimals for tiny AI calls.
+pub fn format_usd(v: f64) -> str {
+    if v <= 0.0 { return "$0.00" }
+    let micros = (v * 1_000_000.0 + 0.5).to_u64()
+    if micros == 0u64 { return "<$0.000001" }
+    let whole = micros / 1_000_000u64
+    let frac = micros % 1_000_000u64
+    let padded = "000000${frac}"
+    let n = padded.len()
+    let frac_s = padded[n - 6u64..n].clone()
+    while frac_s.len() > 2u64 && frac_s.ends_with("0") {
+        frac_s = frac_s[0..frac_s.len() - 1u64].clone()
+    }
+    let out: str = "$"
+    out.push("${whole}.${frac_s}")
+    out
+}
+
+priv fn format_ai_cost(cost_available: bool, cost: f64, estimated: bool, billing_source: str, allowance_available: bool, allowance: f64) -> str {
+    if billing_source == "free" { return "Free" }
+    if billing_source == "go" || billing_source == "go-plus" {
+        if allowance_available { return "Go allowance ${format_usd(allowance)}" }
+        if cost_available { return "$0.00 Go" }
+        return ""
+    }
+    if cost_available {
+        let usd = format_usd(cost)
+        if estimated { return "~${usd}" }
+        return usd
+    }
+    ""
 }
 
 pub fn format_ai_time(ns: i64) -> str needs { std.sys.Clock } {
@@ -2273,6 +2311,7 @@ priv fn record_ai_call(mut s: State, call: AiCall) needs { std.sys.Env, std.sys.
         model: call.model.clone()
         ok: call.ok
         summary: call.summary.clone()
+        cost_text: call.cost_text.clone()
         mix_count: call.mix_count
         track_count: call.track_count
         prompt_tokens: call.prompt_tokens
@@ -4678,7 +4717,11 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                         if c.time_text.len() > 0u64 { v.text("time", c.time_text, row_desc_st) }
                                         if c.ok && c.total_tokens > 0u64 {
                                             v.text("tokens", "${c.total_tokens} tokens", row_desc_st)
-                                        } else if !c.ok {
+                                        }
+                                        if c.cost_text.len() > 0u64 {
+                                            v.text("cost", c.cost_text, row_desc_st)
+                                        }
+                                        if !c.ok {
                                             v.text("failed", "Failed", err_st)
                                         }
                                     }

@@ -85,6 +85,12 @@ pub struct SearchOutcome {
     pub ai_prompt_tokens: u64 = 0
     pub ai_completion_tokens: u64 = 0
     pub ai_total_tokens: u64 = 0
+    pub ai_cost_available: bool = false
+    pub ai_cost_usd: f64 = 0.0
+    pub ai_cost_estimated: bool = false
+    pub ai_billing_source: str = ""
+    pub ai_allowance_available: bool = false
+    pub ai_allowance_usd: f64 = 0.0
 }
 
 /// Background search/art control for the app.
@@ -713,7 +719,13 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                         let pt = cur.prompt_tokens
                         let ct = cur.completion_tokens
                         let tt = cur.total_tokens
-                        SearchOutcome { kind: 10, generation: cmd.generation, ai_mixes: cur.mixes, ai_provider: provider, ai_model: model, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt }
+                        let cost_ok = cur.cost_available
+                        let cost = cur.cost_usd
+                        let cost_est = cur.cost_estimated
+                        let billing = cur.billing_source.clone()
+                        let allow_ok = cur.allowance_available
+                        let allow = cur.allowance_usd
+                        SearchOutcome { kind: 10, generation: cmd.generation, ai_mixes: cur.mixes, ai_provider: provider, ai_model: model, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_allowance_available: allow_ok, ai_allowance_usd: allow }
                     }
                     .Err(err) => SearchOutcome { kind: 10, generation: cmd.generation, ai_error: ai.Error.message(err), ai_provider: provider, ai_model: model },
                 }

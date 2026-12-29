@@ -98,10 +98,25 @@ test "OpenCode API is the second AI provider with its own endpoint and auth" {
 
 test "AI curate reads token usage when the provider returns it" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}"#)
+        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"cost":0.00412,"opencode":{"billing_source":"balance","list_cost":0.00412}}}"#)
         let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct" }, "prompt")?
         assert cur.prompt_tokens == 120u64
         assert cur.completion_tokens == 30u64
         assert cur.total_tokens == 150u64
+        assert cur.cost_available
+        assert cur.cost_usd > 0.004 && cur.cost_usd < 0.0045
+        assert !cur.cost_estimated
+        assert cur.billing_source == "balance"
+    }
+}
+
+test "AI curate estimates cost for known models when provider omits it" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}"#)
+        let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct" }, "prompt")?
+        assert cur.cost_available
+        assert cur.cost_estimated
+        assert cur.cost_usd > 0.0
+        assert ai.estimate_cost("unknown-model", 1000u64, 500u64) is .None
     }
 }

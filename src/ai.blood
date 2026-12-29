@@ -35,6 +35,12 @@ pub struct Curation {
     pub prompt_tokens: u64 = 0
     pub completion_tokens: u64 = 0
     pub total_tokens: u64 = 0
+    pub cost_available: bool = false
+    pub cost_usd: f64 = 0.0
+    pub cost_estimated: bool = false
+    pub billing_source: str = ""
+    pub allowance_available: bool = false
+    pub allowance_usd: f64 = 0.0
 }
 
 pub enum Error {
@@ -85,11 +91,21 @@ priv struct ResponseChoice {
     message: ResponseMessage = ResponseMessage {}
 }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
+priv struct OpenCodeUsage {
+    billing_source: str = ""
+    list_cost: Option<f64> = Option.None
+    allowance: Option<f64> = Option.None
+    estimated: bool = false
+}
+
+@derive(std.Json)
 priv struct ChatUsage {
     prompt_tokens: u64 = 0
     completion_tokens: u64 = 0
     total_tokens: u64 = 0
+    cost: Option<f64> = Option.None
+    opencode: Option<OpenCodeUsage> = Option.None
 }
 
 @derive(std.Json)
@@ -223,6 +239,40 @@ pub fn extract_json(text: str) -> str {
     text[start..stop + 1u64].clone()
 }
 
+/// Estimates USD cost for known model prices when a provider omits cost.
+pub fn estimate_cost(model: str, prompt_tokens: u64, completion_tokens: u64) -> Option<f64> {
+    if prompt_tokens == 0u64 && completion_tokens == 0u64 { return Option.None }
+    let m = model.trim()
+    let bare = if m.starts_with("workers-ai/") { m[11..].clone() } else { m.clone() }
+    let input_per_m: f64 = 0.0
+    let output_per_m: f64 = 0.0
+    let known = true
+    if bare == "@cf/qwen/qwen3-30b-a3b-fp8" {
+        input_per_m = 0.051
+        output_per_m = 0.335
+    } else if bare == "@cf/meta/llama-3.1-8b-instruct-fp8-fast" {
+        input_per_m = 0.045
+        output_per_m = 0.384
+    } else if bare == "@cf/meta/llama-3.2-1b-instruct" {
+        input_per_m = 0.027
+        output_per_m = 0.201
+    } else if bare == "gpt-6-luna" {
+        input_per_m = 0.10
+        output_per_m = 0.50
+    } else if bare == "deepseek-v4.1-flash" {
+        input_per_m = 0.12
+        output_per_m = 0.48
+    } else if bare == "muse-ember-1.1" {
+        input_per_m = 0.07
+        output_per_m = 0.35
+    } else {
+        known = false
+    }
+    if !known { return Option.None }
+    let cost = (prompt_tokens.to_f64() * input_per_m + completion_tokens.to_f64() * output_per_m) / 1_000_000.0
+    Option.Some(cost)
+}
+
 /// Asks the model to curate mixes from `prompt`; returns validated non-empty mixes.
 pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client } fails { Error } {
     let cfg = Config.normalized(cfg_in)
@@ -256,6 +306,37 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client } fai
     let prompt_tokens = decoded.usage.prompt_tokens
     let completion_tokens = decoded.usage.completion_tokens
     let total_tokens = if decoded.usage.total_tokens > 0u64 { decoded.usage.total_tokens } else { prompt_tokens + completion_tokens }
+    let cost_available = false
+    let cost_usd = 0.0
+    let cost_estimated = false
+    let billing_source = ""
+    let allowance_available = false
+    let allowance_usd = 0.0
+    match decoded.usage.cost {
+        .Some(v) => { cost_available = true; cost_usd = v }
+        .None => {}
+    }
+    match decoded.usage.opencode {
+        .Some(oc) => {
+            billing_source = oc.billing_source.clone()
+            if oc.estimated { cost_estimated = true }
+            match oc.allowance {
+                .Some(v) => { allowance_available = true; allowance_usd = v }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !cost_available {
+        match estimate_cost(cfg.model, prompt_tokens, completion_tokens) {
+            .Some(v) => {
+                cost_available = true
+                cost_usd = v
+                cost_estimated = true
+            }
+            .None => {}
+        }
+    }
     let content = decoded.choices[0].message.content
     let json = extract_json(content)
     if json.len() == 0u64 { fail .Decode }
@@ -279,5 +360,5 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client } fai
         out.push(Mix { name: name.clone(), description: desc.clone(), track_ids: ids })
     }
     if out.len() == 0u64 { fail .Empty }
-    Curation { mixes: out, prompt_tokens, completion_tokens, total_tokens }
+    Curation { mixes: out, prompt_tokens, completion_tokens, total_tokens, cost_available, cost_usd, cost_estimated, billing_source, allowance_available, allowance_usd }
 }
