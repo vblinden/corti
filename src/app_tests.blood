@@ -1016,6 +1016,13 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
         assert w.slab.v.decl.find(bar.child("rail").child("track")) is .Some(_)
         assert w.slab.v.decl.find(bar.child("thumbpos").child("thumb")) is .Some(_)
 
+        // Wheel scrolling measures the real list viewport so the last row can reach the end.
+        let histresults = ui.key("root").child("shellwrap").child("shell").child("histresults")
+        let .Some(hix) = w.slab.shown.find(histresults) else { assert false; return }
+        let hr = w.slab.shown.presented[hix]
+        w.input_with(mut st, .Wheel { x: hr.x + hr.w * 0.5, y: hr.y + hr.h * 0.5, dy: 62.0 * 10.0 }, draw, on_cmds)
+        assert st.history_list_view_h > 1.0
+        assert (st.history_list_view_h - hr.h).abs() < 1.0
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.SetTrackScrollRatio(1.0), mut cmds)
         let last_end = match st.history_vlist {
@@ -1023,6 +1030,11 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
             .None => 0u64,
         }
         assert last_end == 100u64
+        let max_reach = match st.history_vlist {
+            .Some(vl) => ui.engine.points(vl.offset()) + st.history_list_view_h,
+            .None => 0.0,
+        }
+        assert max_reach >= 100.0 * 62.0 - 0.75
         assert str_in(st.art_pending, "spotify:track:h99")
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
