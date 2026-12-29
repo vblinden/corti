@@ -54,6 +54,8 @@ pub struct SessionTab {
     pub title: str = ""
     pub tracks: Vec<SessionTrack> = []
     pub playlists: Vec<SessionPlaylist> = []
+    pub description: str = ""
+    pub owner: str = ""
 }
 
 /// Persisted user session: open tabs, selected view, queue, last playing track, volume.
@@ -87,6 +89,8 @@ pub struct OpenTab {
     pub title: str = ""
     pub tracks: Vec<spotify.Track> = []
     pub playlists: Vec<spotify.Playlist> = []
+    pub description: str = ""
+    pub owner: str = ""
     pub loading: bool = false
     pub error: str = ""
 }
@@ -207,9 +211,8 @@ pub struct State {
     /// The current play queue (list that was clicked) and the selected index in it.
     pub queue: Vec<spotify.Track> = []
     pub queue_index: u64 = 0
-    /// Session restore: resume a track that was playing once Soloist is ready; resume a track
-    /// that was paused on the first Play click; apply the saved volume once.
-    pub restore_playback_pending: bool = false
+    /// Session restore: a track that was playing/paused starts in a paused "ready" state and
+    /// only begins on the first Play click; apply the saved volume once.
     pub restore_paused_ready: bool = false
     pub restore_volume_pending: bool = false
     pub restore_volume: u64 = 40
@@ -532,7 +535,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .OpenTabPlaylist(tab, idx) => {
             if tab < s.tabs.len() && idx < s.tabs[tab].playlists.len() {
                 let pl = s.tabs[tab].playlists[idx].clone()
-                open_catalog_playlist(mut s, pl.id, pl.name)
+                open_catalog_playlist(mut s, pl)
                 session_save(s)
                 cmds.after(std.time.millis(80), Msg.SearchPoll)
             }
@@ -554,7 +557,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .Tick => {
             reload_config(mut s)
             refresh_from_player(mut s)
-            maybe_restore_session(mut s, mut cmds)
+            maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
             if art_active(s) || s.playlists_loading || any_tab_loading(s) { poll_search(mut s, mut cmds) }
             session_save(s)
@@ -588,7 +591,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
     s.account = snap.account
     s.account_error = snap.error
     let prev = s.now.clone()
-    let keep_restored = (s.restore_playback_pending || s.restore_paused_ready || s.restore_volume_pending) && snap.now.uri.len() == 0 && snap.now.name.len() == 0 && prev.uri.len() > 0
+    let keep_restored = (s.restore_paused_ready || s.restore_volume_pending) && snap.now.uri.len() == 0 && snap.now.name.len() == 0 && prev.uri.len() > 0
     s.now = snap.now
     if keep_restored {
         s.now = prev.clone()
@@ -640,7 +643,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
             if s.queue[j].uri == s.now.uri { s.queue_index = j; break }
         }
     }
-    if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_playback_pending && !s.restore_paused_ready {
+    if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
         s.queue = []
         s.queue_index = 0
     }
@@ -1091,7 +1094,6 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
     player.Player.play_tracks(uris, i) catch { err => { s.notice = err.message; return } }
     s.queue = clone_tracks(list)
     s.queue_index = i
-    s.restore_playback_pending = false
     s.restore_paused_ready = false
     s.notice = ""
     refresh_from_player(mut s)
@@ -1218,7 +1220,7 @@ priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playli
 priv fn session_snapshot(s: State) -> SessionData {
     let tabs: Vec<SessionTab> = []
     for t in s.tabs {
-        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists) })
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone() })
     }
     let tab_kind: u8 = match s.tab {
         .Search => 0u8
@@ -1290,7 +1292,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
-        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists) })
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone() })
     }
     s.tabs = move tabs
     if data.has_active_tab && data.active_tab < s.tabs.len() {
@@ -1312,12 +1314,8 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         s.now.duration_ms = data.now_duration_ms
         s.now.position_ms = data.now_position_ms
         s.now.art_url = data.now_art_url.clone()
-        if data.playback == 1u8 {
-            s.now.state = .Playing
-            if s.queue.len() > 0 {
-                s.restore_playback_pending = true
-            }
-        } else if data.playback == 2u8 {
+        if data.playback == 1u8 || data.playback == 2u8 {
+            // Never auto-play on launch: restore the track paused and wait for Play.
             s.now.state = .Paused
             if s.queue.len() > 0 {
                 s.restore_paused_ready = true
@@ -1328,33 +1326,14 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-/// Applies the saved volume and resumes playback when Soloist becomes ready after a relaunch.
-priv fn maybe_restore_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+/// Applies the saved volume when Soloist becomes ready after a relaunch (never auto-plays).
+priv fn maybe_restore_session(mut s: State) needs { player.Player } {
     if s.demo || !(s.account is .Ready) { return }
     if s.restore_volume_pending {
         let vol = if s.restore_volume > 100u64 { 100u64 } else { s.restore_volume }
         player.Player.set_volume(vol) catch { err => { let _ = err; return } }
         s.now.volume = vol
         s.restore_volume_pending = false
-    }
-    if s.restore_playback_pending {
-        if s.queue.len() == 0 || s.queue_index >= s.queue.len() {
-            s.restore_playback_pending = false
-            return
-        }
-        let uris: Vec<str> = []
-        for t in s.queue { uris.push(t.uri.clone()) }
-        let pos = s.now.position_ms
-        player.Player.play_tracks(uris, s.queue_index) catch { err => { s.notice = err.message; s.restore_playback_pending = false; return } }
-        if pos > 0u64 {
-            player.Player.seek(pos) catch { err => { let _ = err } }
-        }
-        s.restore_playback_pending = false
-        s.now.state = .Playing
-        s.notice = ""
-        refresh_from_player(mut s)
-        session_save(s)
-        cmds.after(std.time.millis(500), Msg.Tick)
     }
 }
 
@@ -1534,10 +1513,16 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
         for j in 0..s.tabs.len() {
             if s.tabs[j].kind == 1u8 && s.tabs[j].key == id { existing = .Some(j); break }
         }
+        let owner = s.playlists[i].owner.clone()
+        let desc = s.playlists[i].description.clone()
         match existing {
-            .Some(ti) => s.active_tab = .Some(ti)
+            .Some(ti) => {
+                s.active_tab = .Some(ti)
+                if s.tabs[ti].owner.len() == 0 { s.tabs[ti].owner = owner.clone() }
+                if s.tabs[ti].description.len() == 0 { s.tabs[ti].description = desc.clone() }
+            }
             .None => {
-                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, loading: true })
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, loading: true })
                 s.active_tab = .Some(s.tabs.len() - 1)
             }
         }
@@ -1547,7 +1532,11 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
 }
 
 /// Opens or focuses a catalogue playlist (from Spotify search results) as a playlist tab.
-priv fn open_catalog_playlist(mut s: State, id: str, name: str) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let id = pl.id.clone()
+    let name = pl.name.clone()
+    let owner = pl.owner.clone()
+    let desc = pl.description.clone()
     if id.len() == 0 { return }
     s.tab = .Playlists
     s.playlists_error = ""
@@ -1559,6 +1548,8 @@ priv fn open_catalog_playlist(mut s: State, id: str, name: str) needs { SearchWo
     match existing {
         .Some(ti) => {
             s.active_tab = .Some(ti)
+            if owner.len() > 0 { s.tabs[ti].owner = owner.clone() }
+            if desc.len() > 0 { s.tabs[ti].description = desc.clone() }
             if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].error.len() == 0 {
                 should_fetch = false
             } else {
@@ -1567,7 +1558,7 @@ priv fn open_catalog_playlist(mut s: State, id: str, name: str) needs { SearchWo
             }
         }
         .None => {
-            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name.clone(), loading: true })
+            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, loading: true })
             s.active_tab = .Some(s.tabs.len() - 1)
         }
     }
@@ -1727,7 +1718,7 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
             s.palette_results = []
             s.palette_playlists = []
             s.palette_searching = false
-            open_catalog_playlist(mut s, pl.id, pl.name)
+            open_catalog_playlist(mut s, pl)
             session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
@@ -2088,6 +2079,24 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         }
         return
     }
+    if t.kind == 1u8 {
+        let name_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+        let owner_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
+        let desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+        v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 14.0, bottom: 10.0 } }) { mut v =>
+            playlist_badge(p, 46.0, true, "plcover", mut v)
+            v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text_box("name", truncate(t.title, 80), .Fill, .Fixed(24.0), name_st)
+                if t.owner.len() > 0 {
+                    v.text_box("author", truncate("by ${t.owner}", 100), .Fill, .Fixed(18.0), owner_st)
+                }
+                let desc = t.description.replace("\n", " ").trim()
+                if desc.len() > 0 {
+                    v.text_box("desc", truncate(desc, 240), .Fill, .Fixed(18.0), desc_st)
+                }
+            }
+        }
+    }
     if t.tracks.len() == 0 && t.playlists.len() == 0 {
         draw_tab_gate(p, "tabempty", Msg.CloseTab(tab_idx), "No tracks", "This tab has no playable tracks.", "Close tab", mut v)
         return
@@ -2393,6 +2402,21 @@ priv fn brand_badge(p: Palette, side: f32, key: str, mut v: ui.View<Msg>) {
     }
 }
 
+/// Rounded-square tile with the Lucide playlist icon (used for playlist tabs and lists).
+priv fn playlist_badge(p: Palette, side: f32, active: bool, key: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.pressed } else { p.surface })
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: side * 0.24
+    })
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.decorative()
+        lucide_playlist(if active { p.accent } else { p.muted }, side * 0.62, "i", mut v)
+    }
+}
+
 /// Muted icon in an inactive tab: search for result tabs, list-music for playlist tabs.
 priv fn tab_kind_icon(kind: u8, tint: ui.Color, key: str, mut v: ui.View<Msg>) {
     if kind == 1u8 {
@@ -2513,7 +2537,9 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
                 }
             })
             v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 3.0, top: 0.0, bottom: 0.0 } }) { mut v =>
-                if tb.tracks.len() > 0 {
+                if tb.kind == 1u8 {
+                    playlist_badge(p, 18.0, active, "pland", mut v)
+                } else if tb.tracks.len() > 0 {
                     let tr = tb.tracks[0]
                     cover_art("art", tr.uri, tr.id, 18.0, s.art, mut v)
                 } else if active {
@@ -3067,6 +3093,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                     }
                     v.row_ix(i, ui.Box { style: row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(.OpenPlaylist(i))
+                        playlist_badge(p, 36.0, false, "pic", mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), name_st)
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)

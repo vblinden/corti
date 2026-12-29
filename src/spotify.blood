@@ -271,6 +271,7 @@ pub struct Playlist {
     pub uri: str = ""
     pub track_count: u64 = 0
     pub owner: str = ""
+    pub description: str = ""
 }
 
 const AUTHORIZE_URL: str = "https://accounts.spotify.com/authorize"
@@ -377,6 +378,7 @@ priv struct ApiPlaylist {
     id: str = ""
     name: str = ""
     uri: str = ""
+    description: Option<str> = Option.None
     /// Legacy (`tracks.total`); the 2026 API renamed this to `items.total`.
     tracks: PlaylistTracksInfo = PlaylistTracksInfo {}
     items: PlaylistItemsInfo = PlaylistItemsInfo {}
@@ -410,7 +412,7 @@ pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails 
         for p in move page.items {
             // 2026 API: `items.total`; older responses carry `tracks.total`.
             let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
-            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name })
+            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "" })
         }
         if count < 50u64 { return out }
         offset += 50u64
@@ -447,7 +449,7 @@ pub fn search_playlists(token: str, query: str) -> Vec<Playlist> needs { http.Cl
             .Some(p) => {
                 let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
                 if p.id.len() > 0 {
-                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name })
+                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "" })
                 }
             }
             .None => {}
