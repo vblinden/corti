@@ -262,8 +262,11 @@ pub struct State {
     pub art_outbox: Vec<ArtJob> = []
     /// Track URIs with an artwork fetch in flight (results preload or now-playing).
     pub art_pending: Vec<str> = []
-    /// One-line hint under the search bar (empty when there is nothing to say).
+    /// Toast notification text (empty when there is nothing to say).
     pub notice: str = ""
+    /// Toast auto-dismiss bookkeeping.
+    pub notice_seen: str = ""
+    pub notice_expire_ns: i64 = 0
     /// The last search failure, shown by the error card when `phase` is `.Failed`.
     pub error: str = ""
     /// Sample-data mode (`CORTI_DEMO`): the tick must never touch the real player engine.
@@ -824,6 +827,17 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.update_checking || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
+            if s.notice.len() == 0u64 {
+                s.notice_seen = ""
+                s.notice_expire_ns = 0
+            } else if s.notice != s.notice_seen {
+                s.notice_seen = s.notice.clone()
+                s.notice_expire_ns = now_ns + 5_000_000_000i64
+            } else if s.notice_expire_ns > 0i64 && now_ns > s.notice_expire_ns {
+                s.notice = ""
+                s.notice_seen = ""
+                s.notice_expire_ns = 0
+            }
             if s.update_checking && s.update_last_check_ns > 0i64 && now_ns > s.update_last_check_ns && now_ns - s.update_last_check_ns > 15_000_000_000i64 {
                 s.update_checking = false
                 if s.update_manual { s.notice = "Update check timed out." }
@@ -3493,6 +3507,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 border: .Some(p.line)
                 corners: .Rounded
                 radius: 10.0
+                pad: ui.Insets { left: 0.0, right: 0.0, top: 10.0, bottom: 0.0 }
                 clip_children: true
             })
             v.col("shell", ui.Box { w: .Fill, h: .Fill, style: shell_st, gap: 0.0 }) { mut v =>
@@ -3500,7 +3515,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     draw_loading(p, mut v)
                 } else if s.active_tab is .Some(tab_idx) {
                     if tab_idx < s.tabs.len() {
-                        if s.notice.len() > 0 { draw_notice(s, p, mut v) }
                         draw_open_tab(s, p, tab_idx, mut v)
                     } else {
                         draw_base_view(s, p, mut v)
@@ -3512,6 +3526,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             if s.device_menu_open { draw_device_menu(s, p, mut v) }
             if s.sort_menu_open { draw_sort_menu(s, p, mut v) }
+            if s.notice.len() > 0 { draw_toast(s, p, mut v) }
             if s.palette_open { draw_palette(s, p, mut v) }
         }
     }
@@ -3520,18 +3535,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// The base view under the icon buttons (no open tab selected).
 priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     match s.tab {
-        .Search => {
-            if s.notice.len() > 0 { draw_notice(s, p, mut v) }
-            draw_body(s, p, mut v)
-        }
-        .Playlists => {
-            if s.notice.len() > 0 { draw_notice(s, p, mut v) }
-            draw_playlists_tab(s, p, mut v)
-        }
-        .History => {
-            if s.notice.len() > 0 { draw_notice(s, p, mut v) }
-            draw_history_tab(s, p, mut v)
-        }
+        .Search => draw_body(s, p, mut v)
+        .Playlists => draw_playlists_tab(s, p, mut v)
+        .History => draw_history_tab(s, p, mut v)
         .Settings => {
             draw_settings(s, p, mut v)
         }
@@ -4398,13 +4404,36 @@ priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_notice(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style {
-        color: .Some(p.muted)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        pad: ui.Insets { left: 26.0, right: 26.0, top: 0.0, bottom: 8.0 }
+/// Top-right floating toast used for in-app notices.
+priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let toast_st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 10.0
+        pad: ui.Insets { left: 13.0, right: 15.0, top: 10.0, bottom: 10.0 }
     })
-    v.text("notice", s.notice, st)
+    let msg_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        color: .Some(p.text)
+    })
+    let lower = std.text.lower(s.notice)
+    let is_err = lower.contains("failed") || lower.contains("could not") || lower.contains("no update") || lower.contains("not available")
+    v.col("toastanchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 0.0, right: 22.0, top: 18.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        v.row("toast", ui.Box { style: toast_st, w: .Hug, max_w: 460.0, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("ic", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                if is_err {
+                    lucide_alert(p.danger, 15.0, "i", mut v)
+                } else {
+                    lucide_circle_check(p.accent, 15.0, "i", mut v)
+                }
+            }
+            v.text_box("message", truncate(s.notice, 90), .Fill, .Hug, msg_st)
+        }
+    }
 }
 
 priv fn draw_body(s: State, p: Palette, mut v: ui.View<Msg>) {
@@ -5111,7 +5140,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.row("plhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 26.0, right: 24.0, top: 4.0, bottom: 10.0 } }) { mut v =>
         let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
         v.text("label", "YOUR LIBRARY", lab_st)
-        flat_button(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
+        flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
     }
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
@@ -5203,7 +5232,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         } else if s.playlists.len() == 0 {
             v.row("plnone", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
                 v.text("msg", "No playlists were returned for this Spotify account.", msg_st)
-                flat_button(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
+                flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
             }
         } else {
             for i in 0..s.playlists.len() {

@@ -458,6 +458,19 @@ test "closing the window shuts the player engine down" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "notices render as a top-right toast" {
+    let st = sample_state("results")
+    st.notice = "Switched playback to Corti"
+    let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(st, mut sh, text, draw)
+    let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast")
+    assert w.slab.v.decl.find(toast.child("message")) is .Some(_)
+    assert w.slab.v.decl.find(toast.child("ic")) is .Some(_)
+}
+
 test "a player failure is reported in the notice line" {
     let rec = new_recorder()
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.fail = true })
