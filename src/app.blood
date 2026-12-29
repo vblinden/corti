@@ -1577,7 +1577,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 let pt = outcome.ai_prompt_tokens
                 let ct = outcome.ai_completion_tokens
                 let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
-                let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_billing_source, outcome.ai_allowance_available, outcome.ai_allowance_usd)
+                let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated)
                 if outcome.ai_error.len() > 0u64 {
                     let err = outcome.ai_error.clone()
                     s.for_you_ai_error = err.clone()
@@ -2262,19 +2262,11 @@ pub fn format_usd(v: f64) -> str {
     out
 }
 
-priv fn format_ai_cost(cost_available: bool, cost: f64, estimated: bool, billing_source: str, allowance_available: bool, allowance: f64) -> str {
-    if billing_source == "free" { return "Free" }
-    if billing_source == "go" || billing_source == "go-plus" {
-        if allowance_available { return "Go allowance ${format_usd(allowance)}" }
-        if cost_available { return "$0.00 Go" }
-        return ""
-    }
-    if cost_available {
-        let usd = format_usd(cost)
-        if estimated { return "~${usd}" }
-        return usd
-    }
-    ""
+priv fn format_ai_cost(cost_available: bool, cost: f64, estimated: bool) -> str {
+    if !cost_available { return "" }
+    let usd = format_usd(cost)
+    if estimated { return "~${usd}" }
+    usd
 }
 
 pub fn format_ai_time(ns: i64) -> str needs { std.sys.Clock } {
@@ -4652,9 +4644,6 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                     }
                                     v.col("right", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 2.0 }) { mut v =>
                                         if c.time_text.len() > 0u64 { v.text("time", c.time_text, row_desc_st) }
-                                        if c.ok && c.total_tokens > 0u64 {
-                                            v.text("tokens", "${c.total_tokens} tokens", row_desc_st)
-                                        }
                                         if c.cost_text.len() > 0u64 {
                                             v.text("cost", c.cost_text, row_desc_st)
                                         }
