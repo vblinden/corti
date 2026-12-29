@@ -856,6 +856,11 @@ test "session remembers open tabs, queue, now playing and volume" {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let st = ready_state()
         st.query = "daft punk"
+        st.window_w = 1180.0
+        st.window_h = 760.0
+        st.window_x = 123.5
+        st.window_y = 234.5
+        st.window_has_origin = true
         st.tabs = [
             OpenTab {
                 kind: 0
@@ -895,6 +900,19 @@ test "session remembers open tabs, queue, now playing and volume" {
         let restored = State {}
         session_restore(mut restored)
         assert restored.query == "daft punk"
+        assert std.f32.abs(restored.window_w - 1180.0) < 0.01
+        assert std.f32.abs(restored.window_h - 760.0) < 0.01
+        assert std.f32.abs(restored.window_x - 123.5) < 0.01
+        assert std.f32.abs(restored.window_y - 234.5) < 0.01
+        assert restored.window_has_origin
+        let saved_size = initial_window_size(restored)
+        assert std.f32.abs(saved_size.w - 1180.0) < 0.01
+        assert std.f32.abs(saved_size.h - 760.0) < 0.01
+        // Saved logical size is converted back to physical points for the restarted UI scale.
+        let scaled = State { ui_scale: 800u64, window_w: 1250.0, window_h: 750.0 }
+        let scaled_size = initial_window_size(scaled)
+        assert std.f32.abs(scaled_size.w - 1000.0) < 0.01
+        assert std.f32.abs(scaled_size.h - 600.0) < 0.01
         assert restored.tabs.len() == 2u64
         assert restored.tabs[0].title == "daft punk"
         assert restored.tabs[0].tracks.len() == 1u64
@@ -1062,8 +1080,10 @@ test "titlebar tabs shrink and truncate titles to fit the window width" {
             OpenTab { kind: 0, key: "d", title: "Long playlist tab four" }
         ]
         let cmds = ui.Cmds.new<Msg>()
-        update(mut st, move Msg.WindowResized(520.0), mut cmds)
+        update(mut st, move Msg.WindowResized(520.0, 700.0), mut cmds)
         assert std.f32.abs(st.window_w - 520.0) < 0.01
+        assert std.f32.abs(st.window_h - 700.0) < 0.01
+        assert st.window_sized
         let widths = tab_widths(st)
         assert widths.len() == 4u64
         let gaps = 3.0 * TAB_GAP_W
@@ -1073,7 +1093,7 @@ test "titlebar tabs shrink and truncate titles to fit the window width" {
         assert title.len() < st.tabs[0].title.len()
         assert title.contains("…")
         // A wide window gives the tabs their preferred width again.
-        update(mut st, move Msg.WindowResized(1600.0), mut cmds)
+        update(mut st, move Msg.WindowResized(1600.0, 900.0), mut cmds)
         let wide = tab_widths(st)
         assert wide[0] > widths[0]
         assert fit_tab_title(st.tabs[0].title, wide[0]) == st.tabs[0].title

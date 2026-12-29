@@ -87,6 +87,12 @@ pub struct SessionData {
     pub playback: u8 = 0
     /// UI scale in milli-units (1000 = 100%).
     pub ui_scale: u64 = 1000
+    /// Last logical content size and screen origin for restoring the window.
+    pub window_w: f32 = 0.0
+    pub window_h: f32 = 0.0
+    pub window_x: f32 = 0.0
+    pub window_y: f32 = 0.0
+    pub window_has_origin: bool = false
 }
 
 /// One open titlebar tab: `kind` 0 = search results (key = query), 1 = playlist (key = id).
@@ -154,7 +160,7 @@ pub enum Msg {
     ZoomIn
     ZoomOut
     ZoomReset
-    WindowResized(f32)
+    WindowResized(f32, f32)
     ToggleSortMenu
     CloseSortMenu
     SetTabSort(u64)
@@ -264,6 +270,11 @@ pub struct State {
     pub ui_scale: u64 = 1000u64
     /// Latest logical window width from the host, used to fit the titlebar tabs.
     pub window_w: f32 = 0.0
+    pub window_h: f32 = 0.0
+    pub window_x: f32 = 0.0
+    pub window_y: f32 = 0.0
+    pub window_has_origin: bool = false
+    pub window_sized: bool = false
     /// Number of in-flight playlist metadata refreshes.
     pub pending_meta: u64 = 0
     /// Number of in-flight playlist track refreshes (sorting by added date).
@@ -304,19 +315,42 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, player.Player, SearchWor
     s
 }
 
+/// Initial window size for `WindowSpec`: saved logical size converted back to physical points
+/// (the UI scale is applied by `main` after the window opens).
+pub fn initial_window_size(s: State) -> ui.Size {
+    let sc = s.ui_scale.to_f32() / 1000.0
+    let w = if s.window_w > 0.0 { s.window_w * sc } else { 860.0 }
+    let h = if s.window_h > 0.0 { s.window_h * sc } else { 640.0 }
+    ui.Size { w, h }
+}
+
+/// Reads the window's screen origin into state so it is saved with the session.
+pub fn sync_window_origin(mut s: State, host: u64) needs { ui.WindowHost } {
+    if host == 0u64 { return }
+    let xy: [f32; 2] = [0.0, 0.0]
+    if ui.WindowHost.panel_origin(host, mut xy) == 1u64 {
+        s.window_x = xy[0u64]
+        s.window_y = xy[1u64]
+        s.window_has_origin = true
+    }
+}
+
 /// Declares the window and its once-a-turn timer. `Runner` calls this before every frame.
-pub fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) {
+pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let init_size = initial_window_size(s)
+    let init_origin: Option<ui.app.Point> = if s.window_has_origin { .Some(ui.app.Point.new(s.window_x, s.window_y)) } else { .None }
     // 1400 nodes holds a full page of 30 result rows (about 14 nodes each plus chrome).
     sh.window_with(.Main, "Corti", ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.Size { w: 860.0, h: 640.0 }
+            initial_size: init_size
+            initial_origin: init_origin
             min: .Some(ui.Size { w: 620.0, h: 480.0 })
             toolbar: ui.app.Toolbar.Unified { sidebar_w: 0.0 }
         }
         capacity: 1400u64
     })
     sh.on_close(.Quit)
-    sh.on_change(|info: ui.WindowInfo| -> Msg { Msg.WindowResized(info.w) })
+    sh.on_change(|info: ui.WindowInfo| -> Msg { Msg.WindowResized(info.w, info.h) })
     // A second is enough to animate the progress line and catch sign-in finishing.
     sh.every("now-playing", std.time.millis(1000), .Tick)
     // Poll macOS remote commands (MacBook media keys / Control Center) promptly.
@@ -590,9 +624,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.ui_scale = 1000u64
             session_save(s)
         }
-        .WindowResized(w) => {
-            let first_size = s.window_w <= 0.0
+        .WindowResized(w, h) => {
+            let first_size = !s.window_sized
+            s.window_sized = true
             s.window_w = w
+            s.window_h = h
             if first_size && art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
         }
         .ToggleSortMenu => {
@@ -1487,6 +1523,11 @@ priv fn session_snapshot(s: State) -> SessionData {
         volume: s.now.volume
         playback
         ui_scale: s.ui_scale
+        window_w: s.window_w
+        window_h: s.window_h
+        window_x: s.window_x
+        window_y: s.window_y
+        window_has_origin: s.window_has_origin
     }
 }
 
@@ -1515,6 +1556,13 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
     s.query = data.query.clone()
     s.ui_scale = clamp_scale(data.ui_scale)
+    if data.window_w > 0.0 && data.window_h > 0.0 {
+        s.window_w = data.window_w
+        s.window_h = data.window_h
+    }
+    s.window_x = data.window_x
+    s.window_y = data.window_y
+    s.window_has_origin = data.window_has_origin
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
