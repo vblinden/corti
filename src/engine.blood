@@ -35,6 +35,8 @@ pub struct Status {
     pub soloist_expiry_days: u64 = 0
     pub soloist_key_saved: bool = false
     pub is_active: bool = false
+    pub queue_pos: u64 = 0
+    pub queue_active: bool = false
 }
 
 /// OAuth callback listener state shared with the UI thread.
@@ -199,6 +201,8 @@ pub fn status(inner: std.sync.Shared<EngineRuntime>) -> Status needs { std.sys.C
             soloist_expiry_days: s.soloist_expiry_days
             soloist_key_saved: s.soloist_key_saved
             is_active: s.is_active
+            queue_pos: s.queue_pos
+            queue_active: s.queue_active
         }
     })
     std.sync.Shared.release_mutex(move state)

@@ -142,6 +142,9 @@ pub struct SessionData {
     pub window_has_origin: bool = false
     /// Per-playlist sort preferences (survive closing/reopening a playlist tab).
     pub playlist_sorts: Vec<PlaylistSortPref> = []
+    /// Queue origin when it was started from a playlist tab (for duplicate-safe highlighting).
+    pub queue_playlist_key: str = ""
+    pub queue_playlist_sort: u64 = 0
 }
 
 /// One open titlebar tab: `kind` 0 = search results (key = query), 1 = playlist (key = id).
@@ -369,6 +372,9 @@ pub struct State {
     /// The current play queue (list that was clicked) and the selected index in it.
     pub queue: Vec<spotify.Track> = []
     pub queue_index: u64 = 0
+    /// Playlist tab key/sort that produced the queue ("" for search/history queues).
+    pub queue_playlist_key: str = ""
+    pub queue_playlist_sort: u64 = 0
     /// Session restore: a track that was playing/paused starts in a paused "ready" state and
     /// only begins on the first Play click; apply the saved volume once.
     pub restore_paused_ready: bool = false
@@ -1077,8 +1083,13 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
         }
     }
     if s.now.uri.len() > 0 {
-        for j in 0..s.queue.len() {
-            if s.queue[j].uri == s.now.uri { s.queue_index = j; break }
+        let matched_queue_pos = s.now.queue_active && s.now.queue_pos < s.queue.len() && s.queue[s.now.queue_pos].uri == s.now.uri
+        if matched_queue_pos {
+            s.queue_index = s.now.queue_pos
+        } else if !(s.queue_index < s.queue.len() && s.queue[s.queue_index].uri == s.now.uri) {
+            for j in 0..s.queue.len() {
+                if s.queue[j].uri == s.now.uri { s.queue_index = j; break }
+            }
         }
     }
     if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
@@ -2571,12 +2582,16 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
 /// Sends the whole result list as the play queue with `i` selected, then refreshes the snapshot.
 priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     let list = s.tracks.clone()
+    s.queue_playlist_key = ""
+    s.queue_playlist_sort = 0u64
     play_track_list(mut s, list, i, mut cmds)
 }
 
 priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if tab >= s.tabs.len() { return }
     let list = sorted_tracks(clone_tracks(s.tabs[tab].tracks), s.tabs[tab].sort)
+    s.queue_playlist_key = s.tabs[tab].key.clone()
+    s.queue_playlist_sort = s.tabs[tab].sort
     play_track_list(mut s, list, i, mut cmds)
 }
 
@@ -2586,6 +2601,8 @@ priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     for h in s.history {
         list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone() })
     }
+    s.queue_playlist_key = ""
+    s.queue_playlist_sort = 0u64
     play_track_list(mut s, list, i, mut cmds)
 }
 
@@ -2778,6 +2795,8 @@ priv fn session_snapshot(s: State) -> SessionData {
         window_y: s.window_y
         window_has_origin: s.window_has_origin
         playlist_sorts: session_playlist_sorts(s)
+        queue_playlist_key: s.queue_playlist_key.clone()
+        queue_playlist_sort: s.queue_playlist_sort
     }
 }
 
@@ -2840,6 +2859,8 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
     s.queue = from_session_tracks(data.queue)
     s.queue_index = if data.queue_index < s.queue.len() { data.queue_index } else { 0u64 }
+    s.queue_playlist_key = data.queue_playlist_key.clone()
+    s.queue_playlist_sort = data.queue_playlist_sort
     let vol = if data.volume > 100u64 { 100u64 } else { data.volume }
     s.now.volume = vol
     s.restore_volume = vol
@@ -3977,6 +3998,8 @@ priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
         for job in s.art_outbox { if job.uri == t.uri { queued = true } }
         if !queued { s.art_pending.push(t.uri.clone()) }
     }
+    s.queue_playlist_key = ""
+    s.queue_playlist_sort = 0u64
     play_track_list(mut s, list, i, mut cmds)
 }
 
@@ -4639,12 +4662,13 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
         }
         let cache_ready = t.sort != 0u64 && s.tabs[tab_idx].sorted_cache.len() == total
+        let queue_matches = s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue.len() == total
         v.stack("results", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.list("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
                 for i in at.first..at.end {
                     if i >= total { break }
                     let tr = if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
-                    let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                    let current = if queue_matches { i == s.queue_index } else { s.now.uri.len() > 0 && s.now.uri == tr.uri }
                     draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, i), mut v)
                 }
             }

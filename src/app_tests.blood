@@ -1770,6 +1770,47 @@ test "session restore loads art lazily for visible playlist rows and now-playing
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "duplicate playlist tracks keep their clicked queue position and highlight" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.snapshot.now = player.NowPlaying { state: .Playing, name: "Honeybee", artist: "Olivia Rodrigo", album: "Honeybee", uri: "spotify:track:same", duration_ms: 1000, queue_pos: 5u64, queue_active: true }
+        })
+        let tracks: Vec<spotify.Track> = []
+        for i in 0..6u64 {
+            tracks.push(spotify.Track { id: "dup${i}", name: "Honeybee", artists: "Olivia Rodrigo", album: "Honeybee", duration_ms: 1000, uri: "spotify:track:same" })
+        }
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "Honeybee", tracks }]
+        st.active_tab = .Some(0u64)
+        ensure_active_track_list(mut st)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PlayTabTrack(0u64, 5u64), mut cmds)
+        let r = recorded(rec)
+        assert r.start == 5u64
+        assert st.queue_index == 5u64
+        assert st.queue_playlist_key == "p1"
+
+        let snap = player.Snapshot {
+            account: .Ready
+            now: player.NowPlaying { state: .Playing, name: "Honeybee", artist: "Olivia Rodrigo", album: "Honeybee", uri: "spotify:track:same", duration_ms: 1000, queue_pos: 3u64, queue_active: true }
+        }
+        apply_snapshot(mut st, snap)
+        assert st.queue_index == 3u64
+
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let list = ui.key("root").child("shellwrap").child("shell").child("results").child("list")
+        assert w.slab.v.decl.find(list.index(3u64).child("eq")) is .Some(_)
+        assert w.slab.v.decl.find(list.index(5u64).child("eq")) is .None
+        assert w.slab.v.decl.find(list.index(0u64).child("eq")) is .None
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "large playlist virtualizes rendered rows and loads art only for the visible window" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
