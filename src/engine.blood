@@ -1175,7 +1175,7 @@ priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<s
         stdin: std.sys.StdinMode.Null
         stdout: std.sys.Stream.File { path: log_file.clone(), append: true }
         stderr: std.sys.Stream.File { path: log_file.clone(), append: true }
-        own_group: true
+        own_group: false
         reset_sigpipe: true
         detached: false
     }

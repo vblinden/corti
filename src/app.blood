@@ -223,7 +223,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .QueryChanged(text) => s.query = move text
         .Search => search(mut s, mut cmds)
         .SearchPoll => poll_search(mut s, mut cmds)
-        .FocusSearch => cmds.focus(ui.key("root").child("shellwrap").child("shell").child("search").child("box").child("query"))
+        .FocusSearch => {
+            open_palette(mut s)
+            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("card").child("input").child("query"))
+        }
         .Login => {
             player.Player.login() catch { err => { set_account_error(mut s, err.message); return } }
             refresh_from_player(mut s)
@@ -1263,8 +1266,8 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
             }
         }
         6u64 => {
-            s.tab = .Search
-            cmds.focus(ui.key("root").child("shellwrap").child("shell").child("search").child("box").child("query"))
+            open_palette(mut s)
+            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("card").child("input").child("query"))
         }
         9u64 => {
             if !s.demo && s.config.is_complete() && !s.engine_stopped {
@@ -1506,17 +1509,11 @@ priv fn cover_tile(key: str, seed_text: str, side: f32, mut v: ui.View<Msg>) {
         corners: .Rounded
         radius: side * 0.18
     })
-    let glyph = ui.IconSpec {
-        kind: .Symbol
-        weight: 2u8
-        pt_size: side * 0.36
-        tint: .Color { color: ui.Color.from_rgb(0xffffffu32, 0.92) }
-    }
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: art_st })
         v.row("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            v.icon("note", "music.note", ui.Size { w: side * 0.42, h: side * 0.42 }, glyph)
+            lucide_music(ui.Color.from_rgb(0xffffffu32, 0.92), side * 0.44, "note", mut v)
         }
     }
 }
@@ -1526,10 +1523,15 @@ priv fn cover_tile(key: str, seed_text: str, side: f32, mut v: ui.View<Msg>) {
 /// One titlebar tab, styled like OpenCode's desktop tab strip: individual rounded tabs on the
 /// gray titlebar, the active one a raised gray pill with primary text, the rest transparent
 /// with muted text until hovered.
+priv fn icon_stroke(tint: ui.Color, size: f32) -> ui.canvas.StrokeStyle {
+    let w = if size >= 24.0 { 1.7 } else if size >= 15.0 { 1.35 } else { 1.2 }
+    ui.canvas.StrokeStyle { width: w, ink: tint, caps: ui.CAP_ROUND }
+}
+
 /// Lucide `search` icon (lucide.dev, ISC): circle cx=11 cy=11 r=8 and the handle (21,21)-(16.7,16.7).
 priv fn lucide_search(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
-        let st = ui.canvas.StrokeStyle.plain(tint)
+        let st = icon_stroke(tint, size)
         let s = size / 24.0
         c.arc(ui.canvas.Pt.new(11.0 * s, 11.0 * s), 8.0 * s, 0.0, 6.2831853, st)
         c.line(ui.canvas.Pt.new(21.0 * s, 21.0 * s), ui.canvas.Pt.new(16.7 * s, 16.7 * s), st)
@@ -1541,41 +1543,186 @@ priv fn icon_pt(x: f32, y: f32, s: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * s
 /// Lucide `list-music` icon: three list lines and a quaver note.
 priv fn lucide_playlist(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
-        let st = ui.canvas.StrokeStyle.plain(tint)
+        let st = icon_stroke(tint, size)
         let s = size / 18.0
-        c.line(icon_pt(2.0, 4.3, s), icon_pt(12.2, 4.3, s), st)
-        c.line(icon_pt(2.0, 8.4, s), icon_pt(9.0, 8.4, s), st)
-        c.line(icon_pt(2.0, 12.5, s), icon_pt(7.2, 12.5, s), st)
-        c.line(icon_pt(14.6, 11.0, s), icon_pt(14.6, 3.6, s), st)
-        c.line(icon_pt(14.6, 3.6, s), icon_pt(16.6, 3.0, s), st)
-        c.arc(icon_pt(12.9, 11.2, s), 1.7 * s, 0.0, 6.2831853, st)
+        c.line(icon_pt(2.4, 4.3, s), icon_pt(13.2, 4.3, s), st)
+        c.line(icon_pt(2.4, 8.4, s), icon_pt(9.9, 8.4, s), st)
+        c.line(icon_pt(2.4, 12.5, s), icon_pt(7.8, 12.5, s), st)
+        c.line(icon_pt(13.8, 11.3, s), icon_pt(13.8, 3.6, s), st)
+        c.line(icon_pt(13.8, 3.6, s), icon_pt(15.9, 3.0, s), st)
+        c.arc(icon_pt(12.1, 11.4, s), 1.7 * s, 0.0, 6.2831853, st)
     })
 }
 
 /// Lucide `history` icon: clock circle with a back arrow at the upper left.
 priv fn lucide_history(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
-        let st = ui.canvas.StrokeStyle.plain(tint)
+        let st = icon_stroke(tint, size)
         let s = size / 18.0
         c.arc(icon_pt(9.6, 9.6, s), 6.4 * s, 0.0, 6.2831853, st)
-        // back arrow
         c.line(icon_pt(1.8, 3.0, s), icon_pt(1.8, 6.6, s), st)
         c.line(icon_pt(1.8, 6.6, s), icon_pt(5.4, 6.6, s), st)
-        // clock hands
         c.line(icon_pt(9.6, 9.6, s), icon_pt(9.6, 5.8, s), st)
         c.line(icon_pt(9.6, 9.6, s), icon_pt(12.8, 11.4, s), st)
+    })
+}
+
+/// Lucide `music` icon: note head + stem + second head.
+priv fn lucide_music(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(9.0, 18.0, s), icon_pt(9.0, 5.0, s), st)
+        c.line(icon_pt(9.0, 5.0, s), icon_pt(21.0, 3.0, s), st)
+        c.line(icon_pt(21.0, 3.0, s), icon_pt(21.0, 16.0, s), st)
+        c.arc(icon_pt(6.0, 18.0, s), 3.0 * s, 0.0, 6.2831853, st)
+        c.arc(icon_pt(18.0, 16.0, s), 3.0 * s, 0.0, 6.2831853, st)
+    })
+}
+
+/// Lucide `pencil` icon.
+priv fn lucide_pencil(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(3.0, 21.0, s), icon_pt(4.5, 16.0, s), st)
+        c.line(icon_pt(4.5, 16.0, s), icon_pt(16.5, 4.0, s), st)
+        c.line(icon_pt(16.5, 4.0, s), icon_pt(20.0, 7.5, s), st)
+        c.line(icon_pt(20.0, 7.5, s), icon_pt(8.0, 19.5, s), st)
+        c.line(icon_pt(8.0, 19.5, s), icon_pt(3.0, 21.0, s), st)
+        c.line(icon_pt(14.5, 6.0, s), icon_pt(18.0, 9.5, s), st)
+    })
+}
+
+/// Lucide `user` icon.
+priv fn lucide_user(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.arc(icon_pt(12.0, 8.0, s), 4.0 * s, 0.0, 6.2831853, st)
+        c.cubic_bezier(icon_pt(4.0, 21.0, s), icon_pt(4.0, 16.5, s), icon_pt(8.0, 15.0, s), icon_pt(12.0, 15.0, s), st)
+        c.cubic_bezier(icon_pt(12.0, 15.0, s), icon_pt(16.0, 15.0, s), icon_pt(20.0, 16.5, s), icon_pt(20.0, 21.0, s), st)
+    })
+}
+
+/// Lucide `volume-2` (or `volume-x` when muted) icon.
+priv fn lucide_volume(tint: ui.Color, size: f32, muted: bool, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(11.0, 5.0, s), icon_pt(6.0, 9.0, s), st)
+        c.line(icon_pt(6.0, 9.0, s), icon_pt(2.0, 9.0, s), st)
+        c.line(icon_pt(2.0, 9.0, s), icon_pt(2.0, 15.0, s), st)
+        c.line(icon_pt(2.0, 15.0, s), icon_pt(6.0, 15.0, s), st)
+        c.line(icon_pt(6.0, 15.0, s), icon_pt(11.0, 19.0, s), st)
+        c.line(icon_pt(11.0, 19.0, s), icon_pt(11.0, 5.0, s), st)
+        if muted {
+            c.line(icon_pt(16.0, 9.0, s), icon_pt(22.0, 15.0, s), st)
+            c.line(icon_pt(22.0, 9.0, s), icon_pt(16.0, 15.0, s), st)
+        } else {
+            c.arc(icon_pt(11.0, 12.0, s), 5.0 * s, -0.85, 0.85, st)
+            c.arc(icon_pt(11.0, 12.0, s), 9.0 * s, -0.85, 0.85, st)
+        }
+    })
+}
+
+/// Lucide `play` icon.
+priv fn lucide_play(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(6.0, 3.0, s), icon_pt(20.0, 12.0, s), st)
+        c.line(icon_pt(20.0, 12.0, s), icon_pt(6.0, 21.0, s), st)
+        c.line(icon_pt(6.0, 21.0, s), icon_pt(6.0, 3.0, s), st)
+    })
+}
+
+/// Lucide `pause` icon: two bars.
+priv fn lucide_pause(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let s = size / 24.0
+        let bar = ui.canvas.StrokeStyle { width: size * 0.16, ink: tint, caps: ui.CAP_ROUND }
+        c.line(icon_pt(8.0, 5.0, s), icon_pt(8.0, 19.0, s), bar)
+        c.line(icon_pt(16.0, 5.0, s), icon_pt(16.0, 19.0, s), bar)
+    })
+}
+
+/// Lucide `skip-back` icon: left triangle + bar.
+priv fn lucide_skip_back(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(19.0, 20.0, s), icon_pt(9.0, 12.0, s), st)
+        c.line(icon_pt(9.0, 12.0, s), icon_pt(19.0, 4.0, s), st)
+        c.line(icon_pt(19.0, 4.0, s), icon_pt(19.0, 20.0, s), st)
+        c.line(icon_pt(5.0, 4.0, s), icon_pt(5.0, 20.0, s), st)
+    })
+}
+
+/// Lucide `skip-forward` icon: right triangle + bar.
+priv fn lucide_skip_forward(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(5.0, 20.0, s), icon_pt(15.0, 12.0, s), st)
+        c.line(icon_pt(15.0, 12.0, s), icon_pt(5.0, 4.0, s), st)
+        c.line(icon_pt(5.0, 4.0, s), icon_pt(5.0, 20.0, s), st)
+        c.line(icon_pt(19.0, 4.0, s), icon_pt(19.0, 20.0, s), st)
+    })
+}
+
+/// Lucide `triangle-alert` icon.
+priv fn lucide_alert(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(12.0, 3.0, s), icon_pt(22.0, 20.0, s), st)
+        c.line(icon_pt(22.0, 20.0, s), icon_pt(2.0, 20.0, s), st)
+        c.line(icon_pt(2.0, 20.0, s), icon_pt(12.0, 3.0, s), st)
+        c.line(icon_pt(12.0, 9.0, s), icon_pt(12.0, 14.0, s), st)
+        c.line(icon_pt(12.0, 17.0, s), icon_pt(12.0, 17.2, s), st)
+    })
+}
+
+/// Lucide `circle` icon.
+priv fn lucide_circle(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.arc(icon_pt(12.0, 12.0, s), 9.0 * s, 0.0, 6.2831853, st)
+    })
+}
+
+/// Lucide `circle-check` icon.
+priv fn lucide_circle_check(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.arc(icon_pt(12.0, 12.0, s), 9.0 * s, 0.0, 6.2831853, st)
+        c.line(icon_pt(8.0, 12.0, s), icon_pt(11.0, 15.0, s), st)
+        c.line(icon_pt(11.0, 15.0, s), icon_pt(16.0, 9.0, s), st)
+    })
+}
+
+/// Lucide `circle-dot` icon.
+priv fn lucide_circle_dot(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.arc(icon_pt(12.0, 12.0, s), 9.0 * s, 0.0, 6.2831853, st)
+        let dot = ui.canvas.StrokeStyle { width: size * 0.16, ink: tint, caps: ui.CAP_ROUND }
+        c.line(icon_pt(12.0, 12.0, s), icon_pt(12.0, 12.2, s), dot)
     })
 }
 
 /// Brand mark used in the titlebar tab and breadcrumb: a red circle with a white note.
 priv fn brand_badge(p: Palette, side: f32, key: str, mut v: ui.View<Msg>) {
     let bg = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
-    let ic = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: side * 0.58, tint: .Color { color: p.on_accent } }
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg })
         v.row("ic", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            v.icon("i", "music.note", ui.Size { w: side * 0.62, h: side * 0.62 }, ic)
+            lucide_music(p.on_accent, side * 0.66, "i", mut v)
         }
     }
 }
@@ -1585,8 +1732,7 @@ priv fn tab_kind_icon(kind: u8, tint: ui.Color, key: str, mut v: ui.View<Msg>) {
     if kind == 1u8 {
         lucide_playlist(tint, 15.0, key, mut v)
     } else {
-        let spec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 13.0, tint: .Color { color: tint } }
-        v.icon(key, "pencil", ui.Size { w: 14.0, h: 14.0 }, spec)
+        lucide_pencil(tint, 14.0, key, mut v)
     }
 }
 
@@ -1823,10 +1969,8 @@ priv fn card_style(p: Palette, mut v: ui.View<Msg>) -> ui.StyleId {
 
 /// One onboarding step row: status icon, title + detail, and an optional action button.
 priv fn wizard_step_row(key: str, done: bool, current: bool, title: str, detail: str, detail_danger: bool, button_label: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
-    let icon = if done { "checkmark.circle.fill" } else if current { "circle.fill" } else { "circle" }
     let tint = if done || current { p.accent } else { p.muted }
     let bubble_st = v.style(ui.Style { bg: .Some(if done { p.accent_soft } else { p.surface }), border_w: 1.0, border: .Some(p.line), corners: .Capsule, radius: 13.0 })
-    let icon_spec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 13.0, tint: .Color { color: tint } }
     let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(if done || current { p.text } else { p.muted }) })
     let detail_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(if detail_danger { p.danger } else { p.muted }) })
     let btn_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.line), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 8.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
@@ -1836,7 +1980,13 @@ priv fn wizard_step_row(key: str, done: bool, current: bool, title: str, detail:
             v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bubble_st })
             v.row("icrow", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.decorative()
-                v.icon("i", icon, ui.Size { w: 15.0, h: 15.0 }, icon_spec)
+                if done {
+                    lucide_circle_check(tint, 15.0, "i", mut v)
+                } else if current {
+                    lucide_circle_dot(tint, 15.0, "i", mut v)
+                } else {
+                    lucide_circle(tint, 15.0, "i", mut v)
+                }
             }
         }
         v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -1917,7 +2067,6 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     let h_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
     let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     let badge_st = v.style(ui.Style { bg: .Some(p.accent_soft), corners: .Capsule })
-    let badge_ic = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 20.0, tint: .Color { color: p.accent } }
     let btn_st = v.style(ui.Style {
         bg: .Some(if signing_in { p.inset } else { p.accent })
         hover_bg: .Some(if signing_in { p.inset } else { p.accent_hover })
@@ -1946,7 +2095,7 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
                     v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         v.decorative()
-                        v.icon("i", "person.fill", ui.Size { w: 20.0, h: 20.0 }, badge_ic)
+                        lucide_user(p.accent, 20.0, "i", mut v)
                     }
                 }
                 v.col("headtxt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -2015,13 +2164,12 @@ priv fn draw_ready(p: Palette, mut v: ui.View<Msg>) {
         border_w: 1.0
         border: .Some(p.line)
     })
-    let badge_ic = ui.IconSpec { kind: .Symbol, weight: 1u8, pt_size: 28.0, tint: .Color { color: p.muted } }
     v.col("ready", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
         v.stack("badge", ui.Box { w: .Fixed(72.0), h: .Fixed(72.0) }) { mut v =>
             v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
             v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.decorative()
-                v.icon("i", "music.note.list", ui.Size { w: 30.0, h: 30.0 }, badge_ic)
+                lucide_playlist(p.muted, 30.0, "i", mut v)
             }
         }
         v.text("hint", "You're in", h_st)
@@ -2042,7 +2190,6 @@ priv fn draw_failed(message: str, p: Palette, mut v: ui.View<Msg>) {
     let h_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
     let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     let badge_st = v.style(ui.Style { bg: .Some(p.danger_soft), corners: .Capsule })
-    let badge_ic = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 18.0, tint: .Color { color: p.danger } }
     v.col("failed", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 18.0 } }) { mut v =>
         v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 580.0, gap: 10.0 }) { mut v =>
             v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
@@ -2050,7 +2197,7 @@ priv fn draw_failed(message: str, p: Palette, mut v: ui.View<Msg>) {
                     v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
                     v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         v.decorative()
-                        v.icon("i", "exclamationmark", ui.Size { w: 18.0, h: 18.0 }, badge_ic)
+                        lucide_alert(p.danger, 18.0, "i", mut v)
                     }
                 }
                 v.text("h", "Search failed", h_st)
@@ -2111,7 +2258,6 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
     let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(if current { p.accent } else { p.text }) })
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
-    let now_spec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 12.0, tint: .Color { color: p.accent } }
     let meta = "${tr.artists} · ${tr.album}"
     v.row_ix(index, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
         v.on_click(move msg)
@@ -2122,7 +2268,12 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
         }
         if current {
             v.row("eq", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
-                v.icon("i", if playing { "speaker.wave.2.fill" } else { "play.fill" }, ui.Size { w: 14.0, h: 14.0 }, now_spec)
+                v.decorative()
+                if playing {
+                    lucide_volume(p.accent, 14.0, false, "i", mut v)
+                } else {
+                    lucide_play(p.accent, 14.0, "i", mut v)
+                }
             }
         }
         v.text_box("dur", format_duration(tr.duration_ms / 1000), .Fixed(42.0), .Fixed(18.0), dur_st)
@@ -2133,13 +2284,12 @@ priv fn draw_no_results(s: State, p: Palette, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let badge_st = v.style(ui.Style { bg: .Some(p.surface), corners: .Capsule, border_w: 1.0, border: .Some(p.line) })
-    let badge_ic = ui.IconSpec { kind: .Symbol, weight: 1u8, pt_size: 22.0, tint: .Color { color: p.subtle } }
     v.col("noresults", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
         v.stack("badge", ui.Box { w: .Fixed(58.0), h: .Fixed(58.0) }) { mut v =>
             v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
             v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.decorative()
-                v.icon("i", "magnifyingglass", ui.Size { w: 24.0, h: 24.0 }, badge_ic)
+                lucide_search(p.subtle, 24.0, "i", mut v)
             }
         }
         v.text("hint", "No tracks found for \"${truncate(s.query.trim(), 40)}\"", st)
@@ -2342,9 +2492,9 @@ priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
                 volume_control(np, p, mut v)
                 v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                    transport_button(p, "prev", "backward.fill", "Previous track", move Msg.PrevTrack, false, mut v)
-                    transport_button(p, "play", if playing { "pause.fill" } else { "play.fill" }, if playing { "Pause" } else { "Play" }, move Msg.TogglePlay, true, mut v)
-                    transport_button(p, "next", "forward.fill", "Next track", move Msg.NextTrack, false, mut v)
+                    transport_button(p, "prev", 0u8, "Previous track", move Msg.PrevTrack, false, mut v)
+                    transport_button(p, "play", if playing { 2u8 } else { 1u8 }, if playing { "Pause" } else { "Play" }, move Msg.TogglePlay, true, mut v)
+                    transport_button(p, "next", 3u8, "Next track", move Msg.NextTrack, false, mut v)
                 }
             }
             // Always mounted with the track row: hiding it on a transient duration of 0
@@ -2401,12 +2551,11 @@ priv fn volume_control(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
     let ratio = vol.to_f32() * 0.01
     let width = 78.0
     let fill_w = width * ratio
-    let icon_spec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 12.5, tint: .Color { color: p.muted } }
     let trackbg_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule })
     let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
     v.row("volrow", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
         v.decorative()
-        v.icon("vicon", if vol == 0u64 { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, ui.Size { w: 15.0, h: 15.0 }, icon_spec)
+        lucide_volume(p.muted, 15.0, vol == 0u64, "vicon", mut v)
         v.stack("vol", ui.Box { w: .Fixed(width), h: .Fixed(20.0) }) { mut v =>
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 match ev.kind {
@@ -2428,15 +2577,21 @@ priv fn volume_control(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn transport_button(p: Palette, key: str, symbol: str, label: str, move msg: Msg, primary: bool, mut v: ui.View<Msg>) {
-    let side: f32 = if primary { 42.0 } else { 36.0 }
-    let icon_pt: f32 = if primary { 16.0 } else { 14.5 }
+priv fn transport_button(p: Palette, key: str, icon_kind: u8, label: str, move msg: Msg, primary: bool, mut v: ui.View<Msg>) {
+    let side: f32 = if primary { 40.0 } else { 36.0 }
+    let icon_size: f32 = if primary { 19.0 } else { 17.0 }
+    // Primary play/pause: a quiet light-gray rounded tile layered on the dark now-playing bar
+    // (OpenCode's send button feel), not a loud accent circle.
+    let gray_bg = ui.Color.from_rgb(0xd6d6dau32, 1.0)
+    let gray_hover = ui.Color.from_rgb(0xe8e8ecu32, 1.0)
+    let gray_pressed = ui.Color.from_rgb(0xb9b9c0u32, 1.0)
     let st = if primary {
         v.style(ui.Style {
-            bg: .Some(p.accent)
-            hover_bg: .Some(p.accent_hover)
-            pressed_bg: .Some(p.accent_pressed)
-            corners: .Capsule
+            bg: .Some(gray_bg)
+            hover_bg: .Some(gray_hover)
+            pressed_bg: .Some(gray_pressed)
+            corners: .Rounded
+            radius: 10.0
             pad: ui.Insets.zero()
             font: ui.Font.sized(0.0, 0u8)
         })
@@ -2445,18 +2600,26 @@ priv fn transport_button(p: Palette, key: str, symbol: str, label: str, move msg
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(p.hover)
             pressed_bg: .Some(p.pressed)
-            corners: .Capsule
+            corners: .Rounded
+            radius: 10.0
             pad: ui.Insets.zero()
             font: ui.Font.sized(0.0, 0u8)
         })
     }
-    let ink = if primary { p.on_accent } else { p.text }
-    let icon_spec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: icon_pt, tint: .Color { color: ink } }
+    let ink = if primary { p.bg } else { p.text }
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         v.button_box("hit", label, .Fill, .Fill, st, move msg)
         v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            v.icon("i", symbol, ui.Size { w: icon_pt + 2.0, h: icon_pt + 2.0 }, icon_spec)
+            if icon_kind == 0u8 {
+                lucide_skip_back(ink, icon_size, "i", mut v)
+            } else if icon_kind == 1u8 {
+                lucide_play(ink, icon_size, "i", mut v)
+            } else if icon_kind == 2u8 {
+                lucide_pause(ink, icon_size, "i", mut v)
+            } else {
+                lucide_skip_forward(ink, icon_size, "i", mut v)
+            }
         }
     }
 }

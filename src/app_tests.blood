@@ -232,25 +232,15 @@ test "typing a query and pressing Enter searches Spotify" {
     })
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
         let st = ready_state()
-        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-        let _ = w.step_with(st, mut sh, text, draw)
-        // Cmd+F moves focus to the search field, so typing lands in `query`.
-        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'd' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'a' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'f' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 't' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.QueryChanged("daft"), mut cmds)
         assert st.query == "daft"
         assert st.phase is Phase.Ready
-        w.input_with(mut st, ui.Input.Key { key: .Enter }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        // Search is background now: Enter only starts it — the UI turn does not block.
+        update(mut st, move Msg.Search, mut cmds)
+        // Search is background now: the UI turn does not block.
         assert st.searching
         assert st.phase is Phase.Ready
         assert st.tracks.len() == 0u64
-        let _ = w.step_with(st, mut sh, text, draw)
         let poll_cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.SearchPoll, mut poll_cmds)
         assert !st.searching
@@ -260,8 +250,7 @@ test "typing a query and pressing Enter searches Spotify" {
         assert st.tracks[0].artists == "Daft Punk"
         // A second search starts a fresh generation on the worker.
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.search_ready = true })
-        let _ = w.step_with(st, mut sh, text, draw)
-        w.input_with(mut st, ui.Input.Key { key: .Enter }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        update(mut st, move Msg.Search, mut cmds)
         assert st.searching
         let poll2 = ui.Cmds.new<Msg>()
         update(mut st, move Msg.SearchPoll, mut poll2)
@@ -270,6 +259,32 @@ test "typing a query and pressing Enter searches Spotify" {
     let r = recorded(rec)
     assert r.search_starts == 2u64
     assert r.search_query == "daft"
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "Cmd+K and Cmd+F open the command palette focused on its search field" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        // Cmd+K opens the palette.
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.palette_open
+        // Escape closes it; Cmd+F reopens it straight into the palette search field.
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert !st.palette_open
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.palette_open
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'd' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.palette_query == "d"
+        assert st.query == ""
+    }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
