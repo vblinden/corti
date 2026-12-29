@@ -693,6 +693,25 @@ test "snapshot with empty metadata keeps the previous track title" {
     }
 }
 
+test "Cmd+comma opens Settings" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.tab is Tab.Settings
+        // Pressing it again keeps Settings open.
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.tab is Tab.Settings
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "tabs switch with the header messages" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
