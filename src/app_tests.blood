@@ -1404,12 +1404,15 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
-        let results = ui.key("root").child("shellwrap").child("shell").child("results")
+        let results = ui.key("root").child("shellwrap").child("shell").child("results").child("list")
         assert w.slab.v.decl.find(results.index(0u64)) is .Some(_)
         assert w.slab.v.decl.find(results.index(500u64)) is .None
         assert w.slab.v.decl.len() < 500u64
         let before_nodes = w.slab.v.decl.len()
         assert before_nodes < 500u64
+        let bar = ui.key("root").child("shellwrap").child("shell").child("results").child("scrollarea").child("bar")
+        assert w.slab.v.decl.find(bar.child("rail").child("track")) is .Some(_)
+        assert w.slab.v.decl.find(bar.child("thumbpos").child("thumb")) is .Some(_)
         // A wheel event over the list scrolls the virtual window.
         let .Some(rix) = w.slab.shown.find(results) else { assert false; return }
         let rr = w.slab.shown.presented[rix]
@@ -1426,9 +1429,18 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         let sh2 = ui.FakeShell {}
         let text2 = ui.OutlineText {}
         let _ = w2.step_with(st, mut sh2, text2, draw)
-        let results2 = ui.key("root").child("shellwrap").child("shell").child("results")
+        let results2 = ui.key("root").child("shellwrap").child("shell").child("results").child("list")
         assert w2.slab.v.decl.find(results2.index(wheel_first)) is .Some(_)
         assert w2.slab.v.decl.find(results2.index(0u64)) is .None
+        // Dragging the scrollbar to the bottom reaches the last track.
+        let ratio_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SetTrackScrollRatio(1.0), mut ratio_cmds)
+        let last_end = match st.tabs[0].vlist {
+            .Some(vl) => vl.shown().end,
+            .None => 0u64,
+        }
+        assert last_end == 1000u64
+        assert str_in(st.art_pending, "spotify:track:t999")
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

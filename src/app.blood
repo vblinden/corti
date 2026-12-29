@@ -152,6 +152,7 @@ pub struct OpenTab {
     /// Virtual-list scroll state + sorted-track cache (not persisted).
     pub vlist: Option<ui.VList> = Option.None
     pub vlist_len: u64 = 0
+    pub vlist_view: f32 = 0.0
     pub sorted_cache: Vec<spotify.Track> = []
     pub sorted_sort: u64 = 0
     pub sorted_len: u64 = 0
@@ -189,6 +190,7 @@ pub enum Msg {
     CloseTab(u64)
     PlayTabTrack(u64, u64)
     ScrollTrackList(f32)
+    SetTrackScrollRatio(f32)
     OpenTabPlaylist(u64, u64)
     QueryChanged(str)
     Search
@@ -768,6 +770,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
         .ScrollTrackList(dy) => scroll_track_list(mut s, dy)
+        .SetTrackScrollRatio(ratio) => set_track_list_scroll_ratio(mut s, ratio)
         .OpenTabPlaylist(tab, idx) => {
             if tab < s.tabs.len() && idx < s.tabs[tab].playlists.len() {
                 let pl = s.tabs[tab].playlists[idx].clone()
@@ -1021,6 +1024,13 @@ priv fn queue_tab_art(mut s: State, index: u64) needs { SearchWorker } {
     }
 }
 
+/// Estimated height of the track list inside the content shell (logical points).
+priv fn track_list_view_h(s: State) -> f32 {
+    let wh = if s.window_h > 0.0 { s.window_h } else { 640.0 }
+    let h = wh - 330.0
+    if h < 180.0 { 180.0 } else { h }
+}
+
 /// Rebuilds the active playlist's virtual list when its track count changes, and keeps a
 /// sorted copy cached when a non-default sort is active.
 priv fn ensure_active_track_list(mut s: State) {
@@ -1033,19 +1043,27 @@ priv fn ensure_active_track_list(mut s: State) {
                 s.tabs[ti].sorted_sort = s.tabs[ti].sort
                 s.tabs[ti].sorted_len = n
             }
+            let view_h = track_list_view_h(s)
             let need_list = match s.tabs[ti].vlist {
-                .Some(_) => s.tabs[ti].vlist_len != n,
+                .Some(_) => s.tabs[ti].vlist_len != n || (s.tabs[ti].vlist_view - view_h).abs() > 0.5,
                 .None => true,
             }
             if need_list {
+                let old_offset = match s.tabs[ti].vlist {
+                    .Some(vl) => vl.offset(),
+                    .None => 0i64,
+                }
                 let heights: Vec<i64> = []
                 let heads: Vec<bool> = []
                 for _i in 0..n {
                     heights.push(ui.engine.units(62.0))
                     heads.push(false)
                 }
-                s.tabs[ti].vlist = .Some(ui.VList.from(n, 0, heights, heads, 1200.0, 600.0))
+                let fresh = ui.VList.from(n, 0, heights, heads, view_h, 600.0)
+                if old_offset > 0i64 { let _ = fresh.scroll_to(old_offset) }
+                s.tabs[ti].vlist = .Some(fresh)
                 s.tabs[ti].vlist_len = n
+                s.tabs[ti].vlist_view = view_h
             }
         }
         .None => {}
@@ -1061,6 +1079,30 @@ priv fn scroll_track_list(mut s: State, dy: f32) {
                 .Some(vl) => {
                     let updated = vl
                     let _changed = updated.scroll_by(dy)
+                    s.tabs[ti].vlist = .Some(updated)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn set_track_list_scroll_ratio(mut s: State, ratio_in: f32) {
+    match s.active_tab {
+        .Some(ti) => {
+            if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
+            let n = s.tabs[ti].tracks.len()
+            let view_h = track_list_view_h(s)
+            let max_pts = n.to_f32() * 62.0 - view_h
+            if max_pts <= 0.0 { return }
+            let ratio = if ratio_in < 0.0 { 0.0 } else if ratio_in > 1.0 { 1.0 } else { ratio_in }
+            let target = ui.engine.units(max_pts * ratio)
+            let vl_opt = std.mem.take(mut s.tabs[ti].vlist)
+            match vl_opt {
+                .Some(vl) => {
+                    let updated = vl
+                    let _ = updated.scroll_to(target)
                     s.tabs[ti].vlist = .Some(updated)
                 }
                 .None => {}
@@ -3699,18 +3741,21 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
         }
         let cache_ready = t.sort != 0u64 && s.tabs[tab_idx].sorted_cache.len() == total
-        v.list("results", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
-            for i in at.first..at.end {
-                if i >= total { break }
-                let tr = if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
-                let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-                draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+        v.stack("results", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.list("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
+                for i in at.first..at.end {
+                    if i >= total { break }
+                    let tr = if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
+                    let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                    draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+                }
             }
+            v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
+                .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollTrackList(dy)),
+                _ => ui.Reply.Pass,
+            })
+            draw_track_scrollbar(s, p, tab_idx, mut v)
         }
-        v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
-            .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollTrackList(dy)),
-            _ => ui.Reply.Pass,
-        })
     } else {
         v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
             if t.playlists.len() > 0 {
@@ -3738,6 +3783,50 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                 draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
             }
         }
+    }
+}
+
+/// Thin custom scrollbar for the virtualized playlist track list.
+priv fn draw_track_scrollbar(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
+    if tab_idx >= s.tabs.len() { return }
+    let count = s.tabs[tab_idx].tracks.len()
+    if count == 0u64 { return }
+    let view_h = track_list_view_h(s)
+    let content_h = count.to_f32() * 62.0
+    if content_h <= view_h + 1.0 { return }
+    let offset_pts = match s.tabs[tab_idx].vlist {
+        .Some(vl) => ui.engine.points(vl.offset()),
+        .None => 0.0,
+    }
+    let max_off = content_h - view_h
+    let ratio = if max_off > 0.0 { offset_pts / max_off } else { 0.0 }
+    let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    let raw_thumb = view_h * view_h / content_h
+    let thumb_h = if raw_thumb < 28.0 { 28.0 } else { raw_thumb }
+    let travel = view_h - thumb_h
+    let thumb_y = if travel > 0.0 { r * travel } else { 0.0 }
+    let track_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule })
+    let thumb_st = v.style(ui.Style { bg: .Some(p.subtle), corners: .Capsule })
+    v.col("scrollarea", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, right: 2.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        v.stack("bar", ui.Box { w: .Fixed(10.0), h: .Fill }) { mut v =>
+            v.col("rail", ui.Box { w: .Fill, h: .Fill, align: .End }) { mut v =>
+                v.rect("track", ui.Box { w: .Fixed(6.0), h: .Fill, style: track_st })
+            }
+            v.col("thumbpos", ui.Box { w: .Fill, h: .Fill, align: .End, gap: 0.0 }) { mut v =>
+                v.spacer("top", .Fill, .Fixed(thumb_y))
+                v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(thumb_h), style: thumb_st })
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move), |move e| match e.kind {
+            .Down { .. } | .Move { .. } => {
+                let travel_h = e.rect.h - thumb_h
+                let raw = if travel_h > 0.0 { (e.y - e.rect.y - thumb_h * 0.5) / travel_h } else { 0.0 }
+                let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                ui.Reply.Send(Msg.SetTrackScrollRatio(clamped))
+            }
+            _ => ui.Reply.Pass,
+        })
     }
 }
 
