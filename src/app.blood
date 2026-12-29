@@ -150,11 +150,6 @@ pub enum Msg {
     PlaylistsRefresh
     OpenPlaylist(u64)
     OpenForYou(u64)
-    AiProviderChanged(str)
-    AiKeyChanged(str)
-    AiAccountChanged(str)
-    AiGatewayChanged(str)
-    AiModelChanged(str)
     AiOpencodeKeyChanged(str)
     AiOpencodeModelChanged(str)
     AiOpencodeBaseChanged(str)
@@ -672,14 +667,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
-        .AiProviderChanged(name) => {
-            s.config.ai_provider = if name == ai.PROVIDER_OPENCODE { ai.PROVIDER_OPENCODE } else { ai.PROVIDER_CLOUDFLARE }
-            s.ai_save_msg = ""
-        }
-        .AiKeyChanged(text) => { s.config.ai_api_key = move text; s.ai_save_msg = "" }
-        .AiAccountChanged(text) => { s.config.ai_account_id = move text; s.ai_save_msg = "" }
-        .AiGatewayChanged(text) => { s.config.ai_gateway_id = move text; s.ai_save_msg = "" }
-        .AiModelChanged(text) => { s.config.ai_model = move text; s.ai_save_msg = "" }
         .AiOpencodeKeyChanged(text) => { s.config.ai_opencode_api_key = move text; s.ai_save_msg = "" }
         .AiOpencodeModelChanged(text) => { s.config.ai_opencode_model = move text; s.ai_save_msg = "" }
         .AiOpencodeBaseChanged(text) => { s.config.ai_opencode_base_url = move text; s.ai_save_msg = "" }
@@ -2542,10 +2529,6 @@ priv fn rebuild_for_you(mut s: State) {
     s.for_you = move all
 }
 
-priv fn ai_provider_name(s: State) -> str {
-    if s.config.ai_provider.trim() == ai.PROVIDER_OPENCODE { "opencode" } else { "cloudflare" }
-}
-
 priv fn ai_configured(s: State) -> bool {
     s.config.to_ai_config().is_configured()
 }
@@ -2627,11 +2610,10 @@ priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWo
     if s.demo { s.ai_save_msg = "AI settings are disabled in demo mode."; return }
     if config_save(s.config) {
         s.file_config = s.config.clone()
-        let label = if ai_provider_name(s) == ai.PROVIDER_OPENCODE { "OpenCode API" } else { "Cloudflare AI Gateway" }
         s.ai_save_msg = if ai_configured(s) {
-            "Saved. ${label} will curate extra For You mixes."
+            "Saved. OpenCode API will curate extra For You mixes."
         } else {
-            "Saved. Add the required API key to turn on AI curation."
+            "Saved. Add an OpenCode API key to turn on AI curation."
         }
         s.for_you_ai_error = ""
         s.for_you_ai = []
@@ -4593,87 +4575,42 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                 if is_ai {
                     v.text("section", "AI curator", section_st)
                     v.col("aicard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
-                        let provider = ai_provider_name(s)
                         let configured = s.config.to_ai_config().is_configured()
-                        let provider_label = if provider == ai.PROVIDER_OPENCODE { "OpenCode API" } else { "Cloudflare AI Gateway" }
-                        v.row("providers", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                        v.row("providerrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Provider", row_label_st)
-                                v.text_box("detail", if configured { "${provider_label} connected. For You mixes fall back to local if AI fails." } else { "Choose Cloudflare AI Gateway or OpenCode API. Optional; local For You mixes always work." }, .Fill, .Hug, row_desc_st)
+                                v.text_box("detail", if configured { "OpenCode API connected. For You mixes fall back to local if AI fails." } else { "OpenCode API. Optional; local For You mixes always work." }, .Fill, .Hug, row_desc_st)
                             }
-                            flat_button(p, "prov_cf", "Cloudflare", Msg.AiProviderChanged(ai.PROVIDER_CLOUDFLARE), provider == ai.PROVIDER_CLOUDFLARE, mut v)
-                            flat_button(p, "prov_oc", "OpenCode", Msg.AiProviderChanged(ai.PROVIDER_OPENCODE), provider == ai.PROVIDER_OPENCODE, mut v)
+                            v.text("provider", "OpenCode API", value_st)
                         }
                         v.rect("sep_provider", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                        if provider == ai.PROVIDER_OPENCODE {
-                            v.row("keyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "API key", row_label_st)
-                                    v.text_box("detail", "OpenCode Console API key (oc_sk_…). Used only to curate your For You mixes.", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_oc_key", "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeKeyChanged(move text) })
-                                }
+                        v.row("keyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "API key", row_label_st)
+                                v.text_box("detail", "OpenCode Console API key (oc_sk_…). Used only to curate your For You mixes.", .Fill, .Hug, row_desc_st)
                             }
-                            v.rect("sep_key", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                            v.row("ocmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "Model", row_label_st)
-                                    v.text_box("detail", "Default: gpt-6-luna (cheap OpenCode API model).", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_oc_model", "Model (blank = gpt-6-luna)", s.config.ai_opencode_model, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeModelChanged(move text) })
-                                }
+                            v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                v.field("ai_oc_key", "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeKeyChanged(move text) })
                             }
-                            v.rect("sep_ocmodel", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                            v.row("ocbaserow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "Base URL", row_label_st)
-                                    v.text_box("detail", "Blank uses pay-as-you-go. For Go, set https://opencode.ai/inference/go/openai/v1.", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_oc_base", "Base URL (blank = pay-as-you-go)", s.config.ai_opencode_base_url, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeBaseChanged(move text) })
-                                }
+                        }
+                        v.rect("sep_key", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("ocmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Model", row_label_st)
+                                v.text_box("detail", "Default: gpt-6-luna (cheap OpenCode API model).", .Fill, .Hug, row_desc_st)
                             }
-                        } else {
-                            v.row("tokenrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "API token", row_label_st)
-                                    v.text_box("detail", "Cloudflare API token with AI Gateway Run or Workers AI Read permission.", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_token", "Cloudflare API token", s.config.ai_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiKeyChanged(move text) })
-                                }
+                            v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                v.field("ai_oc_model", "Model (blank = gpt-6-luna)", s.config.ai_opencode_model, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeModelChanged(move text) })
                             }
-                            v.rect("sep_token", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                            v.row("accountrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "Account ID", row_label_st)
-                                    v.text_box("detail", "Your Cloudflare account ID; the gateway URL is built from this.", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_account", "Cloudflare account ID", s.config.ai_account_id, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiAccountChanged(move text) })
-                                }
+                        }
+                        v.rect("sep_ocmodel", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("ocbaserow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Base URL", row_label_st)
+                                v.text_box("detail", "Blank uses pay-as-you-go. For Go, set https://opencode.ai/inference/go/openai/v1.", .Fill, .Hug, row_desc_st)
                             }
-                            v.rect("sep_account", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                            v.row("gatewayrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "Gateway ID", row_label_st)
-                                    v.text_box("detail", "Blank uses the default AI Gateway.", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_gateway", "AI Gateway ID (blank = default)", s.config.ai_gateway_id, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiGatewayChanged(move text) })
-                                }
-                            }
-                            v.rect("sep_gateway", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
-                            v.row("cfmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text("label", "Model", row_label_st)
-                                    v.text_box("detail", "Default: workers-ai/@cf/qwen/qwen3-30b-a3b-fp8 (very cheap Workers AI).", .Fill, .Hug, row_desc_st)
-                                }
-                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
-                                    v.field("ai_model", "Model (blank = default)", s.config.ai_model, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiModelChanged(move text) })
-                                }
+                            v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                v.field("ai_oc_base", "Base URL (blank = pay-as-you-go)", s.config.ai_opencode_base_url, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeBaseChanged(move text) })
                             }
                         }
                         v.rect("sep_actions", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })

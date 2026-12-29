@@ -41,17 +41,17 @@ test "SOLOIST_API_KEY overrides the config file" {
     }
 }
 
-test "config parses Cloudflare AI Gateway settings" {
-    let cfg = config_parse("ai_api_key=cf-token\nai_account_id=acct\nai_gateway_id=music\nai_model=workers-ai/@cf/qwen/qwen3-30b-a3b-fp8\n")
-    assert cfg.ai_api_key == "cf-token"
-    assert cfg.ai_account_id == "acct"
-    assert cfg.ai_gateway_id == "music"
-    assert cfg.ai_model == "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
+test "config parses OpenCode AI settings" {
+    let cfg = config_parse("ai_opencode_api_key=oc_sk_test\nai_opencode_base_url=https://opencode.ai/inference/go/openai/v1\nai_opencode_model=gpt-6-luna\n")
+    assert cfg.ai_opencode_api_key == "oc_sk_test"
+    assert cfg.ai_opencode_base_url == "https://opencode.ai/inference/go/openai/v1"
     let conn = cfg.to_ai_config()
     assert conn.is_configured()
-    assert conn.endpoint() == "https://gateway.ai.cloudflare.com/v1/acct/music/compat/chat/completions"
-    let env_cfg = config_parse("CLOUDFLARE_API_TOKEN=tok\nCLOUDFLARE_ACCOUNT_ID=env-acct\n")
-    assert env_cfg.ai_api_key == "tok" && env_cfg.ai_account_id == "env-acct"
+    assert conn.endpoint() == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+    let env_cfg = config_parse("OPENCODE_API_KEY=oc_env\n")
+    assert env_cfg.ai_opencode_api_key == "oc_env"
+    let defaults = config_parse("").to_ai_config()
+    assert defaults.endpoint() == "https://opencode.ai/inference/openai/v1/chat/completions"
 }
 
 test "incomplete config is not complete" {
@@ -92,12 +92,3 @@ test "a missing config file and environment give an empty config" {
     }
 }
 
-test "config selects OpenCode API as second AI provider" {
-    let cfg = config_parse("ai_provider=opencode\nai_opencode_api_key=oc_sk_test\nai_opencode_base_url=https://opencode.ai/inference/go/openai/v1\nai_opencode_model=gpt-6-luna\n")
-    let conn = cfg.to_ai_config()
-    assert conn.is_configured()
-    assert conn.endpoint() == "https://opencode.ai/inference/go/openai/v1/chat/completions"
-    assert conn.model == "gpt-6-luna"
-    let env_cfg = config_parse("OPENCODE_API_KEY=oc_env\n")
-    assert env_cfg.ai_opencode_api_key == "oc_env"
-}

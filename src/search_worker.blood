@@ -36,10 +36,7 @@ pub struct SearchCmd {
     pub redirect_uri: str = ""
     pub device_id: str = ""
     pub play_on_device: bool = false
-    pub ai_provider: str = ""
     pub ai_api_key: str = ""
-    pub ai_account_id: str = ""
-    pub ai_gateway_id: str = ""
     pub ai_base_url: str = ""
     pub ai_model: str = ""
 }
@@ -318,7 +315,7 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
-        let sent = tx.try_send(SearchCmd { kind: 13, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, query: prompt.clone(), ai_provider: cfg.provider.clone(), ai_api_key: cfg.api_key.clone(), ai_account_id: cfg.account_id.clone(), ai_gateway_id: cfg.gateway_id.clone(), ai_base_url: cfg.base_url.clone(), ai_model: cfg.model.clone() })
+        let sent = tx.try_send(SearchCmd { kind: 13, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, query: prompt.clone(), ai_api_key: cfg.api_key.clone(), ai_base_url: cfg.base_url.clone(), ai_model: cfg.model.clone() })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -708,10 +705,10 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 13u64 {
-                let cfg = ai.Config { provider: cmd.ai_provider.clone(), api_key: cmd.ai_api_key.clone(), account_id: cmd.ai_account_id.clone(), gateway_id: cmd.ai_gateway_id.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
+                let cfg = ai.Config { api_key: cmd.ai_api_key.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
                 let prompt = cmd.query.clone()
                 let norm = ai.Config.normalized(cfg)
-                let provider = norm.provider.clone()
+                let provider = ai.PROVIDER_OPENCODE.clone()
                 let model = norm.model.clone()
                 let result: Result<ai.Curation, ai.Error> = try ai.curate(norm, prompt)
                 let outcome = match result {

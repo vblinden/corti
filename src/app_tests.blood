@@ -1489,7 +1489,8 @@ test "settings shows version, update status and manual check controls" {
         let text2 = ui.OutlineText {}
         let _ = w2.step_with(st, mut sh2, text2, draw)
         let ai = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
-        assert w2.slab.v.decl.find(ai.child("tokenrow").child("control").child("ai_token")) is .Some(_)
+        assert w2.slab.v.decl.find(ai.child("providerrow").child("provider")) is .Some(_)
+        assert w2.slab.v.decl.find(ai.child("keyrow").child("control").child("ai_oc_key")) is .Some(_)
         assert w2.slab.v.decl.find(ai.child("actions").child("saveai").child("hit")) is .Some(_)
         // Manual check via the explicit message increments the worker request count.
         st.settings_tab = 0u64
@@ -1525,13 +1526,12 @@ test "adopting a refreshed user token saves it and updates worker auth" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
-test "settings switches AI curator between Cloudflare AI Gateway and OpenCode API" {
+test "settings saves OpenCode AI curator settings" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let st = ready_state()
         st.tab = Tab.Settings
-        st.config.ai_provider = "cloudflare"
         st.settings_tab = 1u64
         let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
         w.prefer(.Instant)
@@ -1539,30 +1539,21 @@ test "settings switches AI curator between Cloudflare AI Gateway and OpenCode AP
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
         let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
-        assert w.slab.v.decl.find(base.child("providers").child("prov_cf").child("hit")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("providers").child("prov_oc").child("hit")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("tokenrow").child("control").child("ai_token")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("keyrow")) is .None
+        assert w.slab.v.decl.find(base.child("providerrow").child("provider")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("keyrow").child("control").child("ai_oc_key")) is .Some(_)
         let cmds = ui.Cmds.new<Msg>()
-        update(mut st, move Msg.AiProviderChanged("opencode"), mut cmds)
-        assert st.config.ai_provider == "opencode"
         update(mut st, move Msg.AiOpencodeKeyChanged("oc_sk_test"), mut cmds)
         update(mut st, move Msg.AiOpencodeModelChanged("gpt-6-luna"), mut cmds)
+        update(mut st, move Msg.AiOpencodeBaseChanged("https://opencode.ai/inference/go/openai/v1"), mut cmds)
         update(mut st, move Msg.SaveAiSettings, mut cmds)
         assert st.ai_save_msg.contains("OpenCode API")
-        let w2 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
-        w2.prefer(.Instant)
-        let sh2 = ui.FakeShell {}
-        let text2 = ui.OutlineText {}
-        let _ = w2.step_with(st, mut sh2, text2, draw)
-        let base2 = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
-        assert w2.slab.v.decl.find(base2.child("keyrow").child("control").child("ai_oc_key")) is .Some(_)
-        assert w2.slab.v.decl.find(base2.child("tokenrow")) is .None
         let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
-        assert saved.contains("ai_provider=opencode")
         assert saved.contains("ai_opencode_api_key=oc_sk_test")
         assert saved.contains("ai_opencode_model=gpt-6-luna")
-        assert st.config.to_ai_config().endpoint() == "https://opencode.ai/inference/openai/v1/chat/completions"
+        assert saved.contains("ai_opencode_base_url=https://opencode.ai/inference/go/openai/v1")
+        assert !saved.contains("ai_api_key")
+        assert !saved.contains("ai_account_id")
+        assert st.config.to_ai_config().endpoint() == "https://opencode.ai/inference/go/openai/v1/chat/completions"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -1631,13 +1622,13 @@ test "AI cost formatting handles balance, estimates and Go allowance" {
     assert format_ai_cost(false, 0.0, false, "", false, 0.0) == ""
 }
 
-test "AI curator uses Cloudflare config, Corti history and keeps local fallback" {
+test "OpenCode AI curator uses config, Corti history and keeps local fallback" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let st = ready_state()
         st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
-        st.config = Config { client_id: "id", client_secret: "secret", ai_api_key: "cf-token", ai_account_id: "acct", ai_gateway_id: "gw" }
+        st.config = Config { client_id: "id", client_secret: "secret", ai_opencode_api_key: "oc_sk_test", ai_opencode_base_url: "https://opencode.ai/inference/go/openai/v1" }
         st.history = [HistoryEntry { uri: "spotify:track:h1", name: "Warm History Track", artists: "H", album: "HA", duration_ms: 1000 }]
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.TabPlaylists, mut cmds)
@@ -1660,8 +1651,8 @@ test "AI curator uses Cloudflare config, Corti history and keeps local fallback"
             r.one_outcome = .Some(SearchOutcome {
                 kind: 10
                 ai_mixes: [ai.Mix { name: "Night Drive", description: "Late-night picks", track_ids: ["t1", "missing", "t2"] }]
-                ai_provider: "cloudflare"
-                ai_model: "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
+                ai_provider: "opencode"
+                ai_model: "gpt-6-luna"
                 ai_prompt_tokens: 120u64
                 ai_completion_tokens: 30u64
                 ai_total_tokens: 150u64
@@ -1680,14 +1671,14 @@ test "AI curator uses Cloudflare config, Corti history and keeps local fallback"
         assert !st.for_you[1].ai
         assert st.ai_history.len() == 1u64
         assert st.ai_history[0].ok
-        assert st.ai_history[0].provider == "cloudflare"
-        assert st.ai_history[0].model == "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
+        assert st.ai_history[0].provider == "opencode"
+        assert st.ai_history[0].model == "gpt-6-luna"
         assert st.ai_history[0].mix_count == 1u64 && st.ai_history[0].track_count == 2u64
         assert st.ai_history[0].prompt_tokens == 120u64 && st.ai_history[0].total_tokens == 150u64
         assert st.ai_history[0].cost_text == "$0.00012"
         // A provider error keeps the local mixes visible and is recorded too.
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
-            r.one_outcome = .Some(SearchOutcome { kind: 10, ai_error: "AI provider answered 401: bad token", ai_provider: "cloudflare", ai_model: "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8" })
+            r.one_outcome = .Some(SearchOutcome { kind: 10, ai_error: "AI provider answered 401: bad token", ai_provider: "opencode", ai_model: "gpt-6-luna" })
         })
         update(mut st, move Msg.SearchPoll, mut cmds)
         assert st.for_you_ai_error.contains("401")
@@ -1697,7 +1688,7 @@ test "AI curator uses Cloudflare config, Corti history and keeps local fallback"
         assert !st.ai_history[0].ok
         assert st.ai_history[0].summary.contains("401")
         let hist_file = std.sys.Fs.read_text(ai_history_path()) ?? ""
-        assert hist_file.contains("workers-ai/@cf/qwen/qwen3-30b-a3b-fp8")
+        assert hist_file.contains("gpt-6-luna")
         assert hist_file.contains("cost_text")
         // Call history renders below the AI settings card.
         st.tab = Tab.Settings
@@ -1717,9 +1708,8 @@ test "AI curator uses Cloudflare config, Corti history and keeps local fallback"
         // Saving AI settings writes config keys and triggers curation once configured.
         update(mut st, move Msg.SaveAiSettings, mut cmds)
         let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
-        assert saved.contains("ai_api_key=cf-token")
-        assert saved.contains("ai_account_id=acct")
-        assert saved.contains("ai_gateway_id=gw")
+        assert saved.contains("ai_opencode_api_key=oc_sk_test")
+        assert saved.contains("ai_opencode_base_url=https://opencode.ai/inference/go/openai/v1")
         assert st.ai_save_msg.contains("Saved")
         assert recorded(rec).ai_curations == 2u64
     }

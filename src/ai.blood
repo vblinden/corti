@@ -1,23 +1,14 @@
-/// Optional AI curation for Corti's For You mixes. Supports Cloudflare AI Gateway
-/// (default, with Workers AI models) and generic OpenAI-compatible chat completions.
+/// Optional AI curation for Corti's For You mixes through the OpenCode API
+/// (OpenAI-compatible chat completions, pay-as-you-go or Go plan).
 namespace corti.ai
 
-pub const PROVIDER_CLOUDFLARE: str = "cloudflare"
 pub const PROVIDER_OPENCODE: str = "opencode"
-pub const PROVIDER_OPENAI: str = "openai"
-pub const DEFAULT_CLOUDFLARE_MODEL: str = "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
-pub const DEFAULT_GATEWAY_ID: str = "default"
-pub const DEFAULT_OPENCODE_BASE_URL: str = "https://opencode.ai/inference/openai/v1"
-pub const DEFAULT_OPENCODE_MODEL: str = "gpt-6-luna"
-pub const DEFAULT_OPENAI_BASE_URL: str = "https://api.openai.com/v1"
-pub const DEFAULT_OPENAI_MODEL: str = "gpt-4.1-nano"
+pub const DEFAULT_BASE_URL: str = "https://opencode.ai/inference/openai/v1"
+pub const DEFAULT_MODEL: str = "gpt-6-luna"
 
-/// User-configured AI provider connection (stored in ~/.config/corti/config).
+/// User-configured OpenCode API connection (stored in ~/.config/corti/config).
 pub struct Config {
-    pub provider: str = ""
     pub api_key: str = ""
-    pub account_id: str = ""
-    pub gateway_id: str = ""
     pub base_url: str = ""
     pub model: str = ""
 }
@@ -29,7 +20,7 @@ pub struct Mix {
     pub track_ids: Vec<str> = []
 }
 
-/// Result of one curation call, including token usage when the provider reports it.
+/// Result of one curation call, including token usage and cost when reported.
 pub struct Curation {
     pub mixes: Vec<Mix> = []
     pub prompt_tokens: u64 = 0
@@ -45,7 +36,6 @@ pub struct Curation {
 
 pub enum Error {
     MissingKey
-    MissingAccount
     Network
     Request
     Api { status: u16, message: str }
@@ -55,8 +45,7 @@ pub enum Error {
 
 pub fn Error.message(e: Error) -> str {
     match e {
-        .MissingKey => "Add an AI provider API key in Settings to use AI curation."
-        .MissingAccount => "Add your Cloudflare account ID in Settings to use AI curation."
+        .MissingKey => "Add an OpenCode API key in Settings to use AI curation."
         .Network => "Could not reach the AI provider. Check your connection."
         .Request => "Corti could not build the AI request."
         .Api { status, message } => if message.len() > 0 {
@@ -125,16 +114,6 @@ priv struct ErrorEnvelope {
 }
 
 @derive(std.Json)
-priv struct CloudflareError {
-    message: str = ""
-}
-
-@derive(std.Json)
-priv struct CloudflareErrorEnvelope {
-    errors: Vec<CloudflareError> = []
-}
-
-@derive(std.Json)
 priv struct RawMix {
     name: str = ""
     description: str = ""
@@ -149,76 +128,36 @@ priv struct RawMixList {
 const SYSTEM_PROMPT: str = "You are Corti's music curator. Create personalized playlist mixes from the listener's Spotify top tracks, recently played tracks and recent Corti play history. Return ONLY valid JSON with this exact shape: {\"mixes\":[{\"name\":\"...\",\"description\":\"...\",\"track_ids\":[\"...\"]}]}. Use only track ids from the candidate list. Create up to 4 distinct mixes of 10-25 tracks each. Names should be 1-4 words; descriptions at most 70 characters. Prefer themed mixes (mood, energy, era, focus, rediscovery) and avoid duplicate tracks within a mix."
 
 pub fn Config.normalized(c: Config) -> Config {
-    let raw_provider = c.provider.trim().clone()
-    let provider = if raw_provider.len() > 0u64 { raw_provider.clone() } else { PROVIDER_CLOUDFLARE.clone() }
     let key = c.api_key.trim().clone()
-    let account = c.account_id.trim().clone()
-    let raw_gateway = c.gateway_id.trim().clone()
-    let gateway = if raw_gateway.len() > 0u64 { raw_gateway.clone() } else { DEFAULT_GATEWAY_ID.clone() }
     let raw_base = c.base_url.trim().clone()
     let raw_model = c.model.trim().clone()
-    let is_cf = provider == PROVIDER_CLOUDFLARE
-    let is_oc = provider == PROVIDER_OPENCODE
-    let base = if raw_base.len() > 0u64 {
-        raw_base.clone()
-    } else if is_cf {
-        ""
-    } else if is_oc {
-        DEFAULT_OPENCODE_BASE_URL.clone()
-    } else {
-        DEFAULT_OPENAI_BASE_URL.clone()
-    }
+    let base = if raw_base.len() > 0u64 { raw_base.clone() } else { DEFAULT_BASE_URL.clone() }
     let trimmed = base.clone()
     while trimmed.len() > 1u64 && trimmed.ends_with("/") {
         trimmed = trimmed[0..trimmed.len() - 1u64].clone()
     }
-    let model = if raw_model.len() > 0u64 {
-        raw_model.clone()
-    } else if is_cf {
-        DEFAULT_CLOUDFLARE_MODEL.clone()
-    } else if is_oc {
-        DEFAULT_OPENCODE_MODEL.clone()
-    } else {
-        DEFAULT_OPENAI_MODEL.clone()
-    }
-    Config {
-        provider: provider.clone(),
-        api_key: key,
-        account_id: account,
-        gateway_id: gateway.clone(),
-        base_url: trimmed.clone(),
-        model: model.clone(),
-    }
+    let model = if raw_model.len() > 0u64 { raw_model.clone() } else { DEFAULT_MODEL.clone() }
+    Config { api_key: key, base_url: trimmed, model: model.clone() }
 }
 
 pub fn Config.is_configured(c: Config) -> bool {
-    let n = Config.normalized(c)
-    if n.api_key.len() == 0u64 { return false }
-    if n.provider == PROVIDER_CLOUDFLARE { n.account_id.len() > 0u64 } else { true }
+    Config.normalized(c).api_key.len() > 0u64
 }
 
 pub fn Config.endpoint(c: Config) -> str {
     let n = Config.normalized(c)
-    if n.provider == PROVIDER_CLOUDFLARE {
-        return "https://gateway.ai.cloudflare.com/v1/${n.account_id}/${n.gateway_id}/compat/chat/completions"
-    }
     "${n.base_url}/chat/completions"
 }
 
 priv fn timeout() -> http.ClientTimeout {
-    http.ClientTimeout { connect_ms: 4_000, headers_ms: 8_000, total_ms: 30_000, idle_ms: 10_000 }
+    http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 45_000, idle_ms: 15_000 }
 }
 
 priv fn api_error_message(resp: http.ClientResponse) -> str {
     let env: ErrorEnvelope = std.json.decode_bytes<ErrorEnvelope>(resp.body.view_of()) catch {
         std.json.Bad { .. } => ErrorEnvelope {}
     }
-    if env.error.message.len() > 0u64 { return env.error.message.clone() }
-    let cf: CloudflareErrorEnvelope = std.json.decode_bytes<CloudflareErrorEnvelope>(resp.body.view_of()) catch {
-        std.json.Bad { .. } => CloudflareErrorEnvelope {}
-    }
-    if cf.errors.len() > 0u64 { return cf.errors[0].message.clone() }
-    ""
+    env.error.message
 }
 
 /// Finds the JSON object inside a model answer, tolerating ``` fences or brief prose.
@@ -239,24 +178,14 @@ pub fn extract_json(text: str) -> str {
     text[start..stop + 1u64].clone()
 }
 
-/// Estimates USD cost for known model prices when a provider omits cost.
+/// Estimates USD cost for known models when a provider response omits cost.
 pub fn estimate_cost(model: str, prompt_tokens: u64, completion_tokens: u64) -> Option<f64> {
     if prompt_tokens == 0u64 && completion_tokens == 0u64 { return Option.None }
-    let m = model.trim()
-    let bare = if m.starts_with("workers-ai/") { m[11..].clone() } else { m.clone() }
+    let bare = model.trim().clone()
     let input_per_m: f64 = 0.0
     let output_per_m: f64 = 0.0
     let known = true
-    if bare == "@cf/qwen/qwen3-30b-a3b-fp8" {
-        input_per_m = 0.051
-        output_per_m = 0.335
-    } else if bare == "@cf/meta/llama-3.1-8b-instruct-fp8-fast" {
-        input_per_m = 0.045
-        output_per_m = 0.384
-    } else if bare == "@cf/meta/llama-3.2-1b-instruct" {
-        input_per_m = 0.027
-        output_per_m = 0.201
-    } else if bare == "gpt-6-luna" {
+    if bare == "gpt-6-luna" {
         input_per_m = 0.10
         output_per_m = 0.50
     } else if bare == "deepseek-v4.1-flash" {
@@ -274,30 +203,25 @@ pub fn estimate_cost(model: str, prompt_tokens: u64, completion_tokens: u64) -> 
 }
 
 /// Asks the model to curate mixes from `prompt`; returns validated non-empty mixes.
-pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client } fails { Error } {
+pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.sys.Clock } fails { Error } {
     let cfg = Config.normalized(cfg_in)
     if cfg.api_key.len() == 0u64 { fail .MissingKey }
-    let is_cf = cfg.provider == PROVIDER_CLOUDFLARE
-    let is_oc = cfg.provider == PROVIDER_OPENCODE
-    if is_cf && cfg.account_id.len() == 0u64 { fail .MissingAccount }
     let messages: Vec<ChatMessage> = [
         ChatMessage { role: "system", content: SYSTEM_PROMPT }
         ChatMessage { role: "user", content: prompt.clone() }
     ]
     let payload = std.json.encode(ChatRequest { model: cfg.model.clone(), messages })
     let req = http.ClientRequest.post(Config.endpoint(cfg))
-    if is_cf {
-        req = req.with_header("cf-aig-authorization", "Bearer ${cfg.api_key}") ?? fail .Request
-    } else {
-        req = req.with_bearer(cfg.api_key) ?? fail .Request
-        if is_oc { req = req.with_header("x-opencode-session", "ses_corti_curator") ?? fail .Request }
-    }
+    req = req.with_bearer(cfg.api_key) ?? fail .Request
     req = req.with_header("Accept", "application/json") ?? fail .Request
     req = req.with_header("User-Agent", "Corti/${corti.APP_VERSION}") ?? fail .Request
+    req = req.with_header("x-opencode-session", "ses_corti_curator") ?? fail .Request
+    req = req.with_header("Connection", "close") ?? fail .Request
     req = req.with_json_body(payload)
     req = req.with_timeout(timeout())
     req = req.with_max_response_bytes(2_000_000u64)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    let retry_cfg = http.RetryConfig.backoff(http.BackoffOptions { attempts: 2u64, base_ms: 300u64, max_delay_ms: 2_000u64, jitter: false, retry_non_idempotent: true, respect_retry_after: true })
+    let resp = http.execute_with_retry(req, retry_cfg) catch { err => { let _ = err; fail .Network } }
     if resp.status != 200u16 {
         fail .Api { status: resp.status, message: api_error_message(resp) }
     }

@@ -15,13 +15,7 @@ pub struct Config {
     pub soloist_device: str = "Corti"
     /// OAuth redirect URI registered on the Spotify developer app (Playlists tab).
     pub redirect_uri: str = "http://127.0.0.1:8898/login"
-    /// Optional AI curator: Cloudflare AI Gateway (default) or an OpenAI-compatible provider.
-    pub ai_provider: str = ""
-    pub ai_api_key: str = ""
-    pub ai_account_id: str = ""
-    pub ai_gateway_id: str = ""
-    pub ai_model: str = ""
-    pub ai_base_url: str = ""
+    /// Optional OpenCode API curator (pay-as-you-go or Go plan).
     pub ai_opencode_api_key: str = ""
     pub ai_opencode_model: str = ""
     pub ai_opencode_base_url: str = ""
@@ -64,18 +58,6 @@ pub fn config_parse(text: str) -> Config {
             if val.len() > 0 { cfg.soloist_device = val }
         } else if key == "redirect_uri" {
             if val.len() > 0 { cfg.redirect_uri = val }
-        } else if key == "ai_provider" {
-            cfg.ai_provider = val
-        } else if key == "ai_api_key" || key == "CLOUDFLARE_API_TOKEN" {
-            cfg.ai_api_key = val
-        } else if key == "ai_account_id" || key == "CLOUDFLARE_ACCOUNT_ID" {
-            cfg.ai_account_id = val
-        } else if key == "ai_gateway_id" || key == "CLOUDFLARE_AI_GATEWAY_ID" {
-            cfg.ai_gateway_id = val
-        } else if key == "ai_model" {
-            cfg.ai_model = val
-        } else if key == "ai_base_url" {
-            cfg.ai_base_url = val
         } else if key == "ai_opencode_api_key" || key == "OPENCODE_API_KEY" {
             cfg.ai_opencode_api_key = val
         } else if key == "ai_opencode_model" || key == "OPENCODE_MODEL" {
@@ -102,15 +84,6 @@ pub fn config_load() -> Config needs { std.sys.Env, std.sys.Fs } {
     }
     if std.sys.Env.var("SOLOIST_API_KEY") is .Some(v) {
         if v.len() > 0 { cfg.soloist_api_key = v }
-    }
-    if std.sys.Env.var("CLOUDFLARE_API_TOKEN") is .Some(v) {
-        if v.len() > 0 { cfg.ai_api_key = v }
-    }
-    if std.sys.Env.var("CLOUDFLARE_ACCOUNT_ID") is .Some(v) {
-        if v.len() > 0 { cfg.ai_account_id = v }
-    }
-    if std.sys.Env.var("CLOUDFLARE_AI_GATEWAY_ID") is .Some(v) {
-        if v.len() > 0 { cfg.ai_gateway_id = v }
     }
     if std.sys.Env.var("OPENCODE_API_KEY") is .Some(v) {
         if v.len() > 0 { cfg.ai_opencode_api_key = v }
@@ -139,12 +112,6 @@ pub fn config_save(c: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
     if c.soloist_path.len() > 0 { text.push("soloist_path=${c.soloist_path}\n") }
     if c.soloist_device.len() > 0 { text.push("soloist_device=${c.soloist_device}\n") }
     if c.redirect_uri.len() > 0 { text.push("redirect_uri=${c.redirect_uri}\n") }
-    if c.ai_provider.len() > 0 { text.push("ai_provider=${c.ai_provider}\n") }
-    if c.ai_api_key.len() > 0 { text.push("ai_api_key=${c.ai_api_key}\n") }
-    if c.ai_account_id.len() > 0 { text.push("ai_account_id=${c.ai_account_id}\n") }
-    if c.ai_gateway_id.len() > 0 { text.push("ai_gateway_id=${c.ai_gateway_id}\n") }
-    if c.ai_model.len() > 0 { text.push("ai_model=${c.ai_model}\n") }
-    if c.ai_base_url.len() > 0 { text.push("ai_base_url=${c.ai_base_url}\n") }
     if c.ai_opencode_api_key.len() > 0 { text.push("ai_opencode_api_key=${c.ai_opencode_api_key}\n") }
     if c.ai_opencode_model.len() > 0 { text.push("ai_opencode_model=${c.ai_opencode_model}\n") }
     if c.ai_opencode_base_url.len() > 0 { text.push("ai_opencode_base_url=${c.ai_opencode_base_url}\n") }
@@ -154,15 +121,12 @@ pub fn config_save(c: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// Field-wise equality (Config has no derived Eq; used to notice external config edits).
 pub fn Config.same_as(c: Config, other: Config) -> bool {
-    c.client_id == other.client_id && c.client_secret == other.client_secret && c.soloist_path == other.soloist_path && c.soloist_api_key == other.soloist_api_key && c.soloist_device == other.soloist_device && c.redirect_uri == other.redirect_uri && c.ai_provider == other.ai_provider && c.ai_api_key == other.ai_api_key && c.ai_account_id == other.ai_account_id && c.ai_gateway_id == other.ai_gateway_id && c.ai_model == other.ai_model && c.ai_base_url == other.ai_base_url && c.ai_opencode_api_key == other.ai_opencode_api_key && c.ai_opencode_model == other.ai_opencode_model && c.ai_opencode_base_url == other.ai_opencode_base_url
+    c.client_id == other.client_id && c.client_secret == other.client_secret && c.soloist_path == other.soloist_path && c.soloist_api_key == other.soloist_api_key && c.soloist_device == other.soloist_device && c.redirect_uri == other.redirect_uri && c.ai_opencode_api_key == other.ai_opencode_api_key && c.ai_opencode_model == other.ai_opencode_model && c.ai_opencode_base_url == other.ai_opencode_base_url
 }
 
 /// Optional AI curator connection built from the config.
 pub fn Config.to_ai_config(c: Config) -> ai.Config {
-    if c.ai_provider.trim() == ai.PROVIDER_OPENCODE {
-        return ai.Config { provider: ai.PROVIDER_OPENCODE.clone(), api_key: c.ai_opencode_api_key.clone(), base_url: c.ai_opencode_base_url.clone(), model: c.ai_opencode_model.clone() }
-    }
-    ai.Config { provider: c.ai_provider.clone(), api_key: c.ai_api_key.clone(), account_id: c.ai_account_id.clone(), gateway_id: c.ai_gateway_id.clone(), base_url: c.ai_base_url.clone(), model: c.ai_model.clone() }
+    ai.Config { api_key: c.ai_opencode_api_key.clone(), base_url: c.ai_opencode_base_url.clone(), model: c.ai_opencode_model.clone() }
 }
 
 /// Built-in player settings: paths under `~/.cache/corti`, the Soloist player settings, and an

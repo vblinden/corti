@@ -1,25 +1,30 @@
-/// Offline tests for the optional AI curator (HTTP stubbed, no network).
+/// Offline tests for the optional OpenCode AI curator (HTTP stubbed, no network).
 namespace corti
 
-test "Cloudflare AI Gateway curate posts compat request and parses mixes" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/v1/acct/gw/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Late Night\",\"description\":\"Low-key tracks\",\"track_ids\":[\"t1\",\"t2\",\"t1\"]}]}"}}]}"#)
-        let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct", gateway_id: "gw" }, "Top tracks:\n- t1 | One | Daft Punk")?
-        let mixes = cur.mixes
-        assert mixes.len() == 1u64
-        assert cur.prompt_tokens == 0u64
-        assert mixes[0].name == "Late Night"
-        assert mixes[0].description == "Low-key tracks"
-        assert mixes[0].track_ids.len() == 2u64
-        assert mixes[0].track_ids[0] == "t1"
+test "OpenCode API curate posts chat completions and parses mixes, usage and cost" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Late Night\",\"description\":\"Low-key tracks\",\"track_ids\":[\"t1\",\"t2\",\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"cost":0.00412,"opencode":{"billing_source":"balance","list_cost":0.00412}}}"#)
+        let cur = ai.curate(ai.Config { api_key: "oc_sk_test" }, "Top tracks:\n- t1 | One | Daft Punk")?
+        assert cur.mixes.len() == 1u64
+        assert cur.mixes[0].name == "Late Night"
+        assert cur.mixes[0].description == "Low-key tracks"
+        assert cur.mixes[0].track_ids.len() == 2u64
+        assert cur.prompt_tokens == 120u64
+        assert cur.completion_tokens == 30u64
+        assert cur.total_tokens == 150u64
+        assert cur.cost_available
+        assert cur.cost_usd > 0.004 && cur.cost_usd < 0.0045
+        assert !cur.cost_estimated
+        assert cur.billing_source == "balance"
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
         assert sent[0].method == http.Method.Post
-        assert sent[0].url == "https://gateway.ai.cloudflare.com/v1/acct/gw/compat/chat/completions"
-        assert sent[0].headers.get("cf-aig-authorization") == .Some("Bearer cf-token")
+        assert sent[0].url == "https://opencode.ai/inference/openai/v1/chat/completions"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer oc_sk_test")
+        assert sent[0].headers.get("x-opencode-session") == .Some("ses_corti_curator")
         match sent[0].body {
             .Json { data } => {
-                assert data.contains("\"model\":\"workers-ai/@cf/qwen/qwen3-30b-a3b-fp8\"")
+                assert data.contains("\"model\":\"gpt-6-luna\"")
                 assert data.contains("Top tracks:")
             }
             _ => assert false,
@@ -27,13 +32,12 @@ test "Cloudflare AI Gateway curate posts compat request and parses mixes" {
     }
 }
 
-test "AI curate extracts JSON from a fenced model answer" {
-    provide { http.Client.Stub(.empty()) } {
+test "OpenCode API curate extracts JSON from a fenced answer and honors custom base URL/model" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"```json\n{\"mixes\":[{\"name\":\"Focus\",\"description\":\"Deep work\",\"track_ids\":[\"t2\"]}]}\n```"}}]}"#)
-        let cur = ai.curate(ai.Config { provider: "openai", api_key: "sk-test", model: "cheap-model", base_url: "https://api.example/v1/" }, "prompt")?
-        let mixes = cur.mixes
-        assert mixes.len() == 1u64
-        assert mixes[0].name == "Focus"
+        let cur = ai.curate(ai.Config { api_key: "oc_sk_test", model: "cheap-model", base_url: "https://api.example/v1/" }, "prompt")?
+        assert cur.mixes.len() == 1u64
+        assert cur.mixes[0].name == "Focus"
         let sent = http.ClientStubCtrl.requests()
         assert sent[0].url == "https://api.example/v1/chat/completions"
         match sent[0].body {
@@ -44,28 +48,21 @@ test "AI curate extracts JSON from a fenced model answer" {
 }
 
 test "AI curation is optional and surfaces provider errors" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
         let missing: str = try {
             let _ = ai.curate(ai.Config {}, "prompt")?
             "no error"
         } catch {
             err => err.message()
         }
-        assert missing.contains("API key")
-        let no_account: str = try {
-            let _ = ai.curate(ai.Config { api_key: "cf-token" }, "prompt")?
-            "no error"
-        } catch {
-            err => err.message()
-        }
-        assert no_account.contains("account ID")
-        assert !ai.Config { api_key: "cf-token" }.is_configured()
-        assert ai.Config { api_key: "cf-token", account_id: "acct" }.is_configured()
+        assert missing.contains("OpenCode API key")
+        assert !ai.Config {}.is_configured()
+        assert ai.Config { api_key: "oc_sk_test" }.is_configured()
     }
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 401u16, r#"{"error":{"message":"Incorrect API key"}}"#)
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 401u16, r#"{"error":{"message":"Incorrect API key"}}"#)
         let got: str = try {
-            let _ = ai.curate(ai.Config { api_key: "bad", account_id: "acct" }, "prompt")?
+            let _ = ai.curate(ai.Config { api_key: "bad" }, "prompt")?
             "no error"
         } catch {
             err => err.message()
@@ -74,46 +71,23 @@ test "AI curation is optional and surfaces provider errors" {
     }
 }
 
-test "OpenCode API is the second AI provider with its own endpoint and auth" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Open Mix\",\"description\":\"From OpenCode\",\"track_ids\":[\"t1\"]}]}"}}]}"#)
-        let cfg = ai.Config { provider: "opencode", api_key: "oc_sk_test" }
-        assert cfg.is_configured()
-        assert cfg.endpoint() == "https://opencode.ai/inference/openai/v1/chat/completions"
-        let cur = ai.curate(cfg, "prompt")?
-        let mixes = cur.mixes
-        assert mixes.len() == 1u64
-        assert mixes[0].name == "Open Mix"
+test "OpenCode Go allowance is read from usage" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/inference/go/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Go Mix\",\"description\":\"From Go\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150,"cost":0,"opencode":{"billing_source":"go","allowance":0.00004}}}"#)
+        let cur = ai.curate(ai.Config { api_key: "oc_sk_go", base_url: "https://opencode.ai/inference/go/openai/v1" }, "prompt")?
+        assert cur.billing_source == "go"
+        assert cur.allowance_available
+        assert cur.allowance_usd > 0.0
+        assert cur.cost_available && cur.cost_usd == 0.0
         let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 1u64
-        assert sent[0].url == "https://opencode.ai/inference/openai/v1/chat/completions"
-        assert sent[0].headers.get("Authorization") == .Some("Bearer oc_sk_test")
-        assert sent[0].headers.get("x-opencode-session") == .Some("ses_corti_curator")
-        match sent[0].body {
-            .Json { data } => assert data.contains("\"model\":\"gpt-6-luna\""),
-            _ => assert false,
-        }
-    }
-}
-
-test "AI curate reads token usage when the provider returns it" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"cost":0.00412,"opencode":{"billing_source":"balance","list_cost":0.00412}}}"#)
-        let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct" }, "prompt")?
-        assert cur.prompt_tokens == 120u64
-        assert cur.completion_tokens == 30u64
-        assert cur.total_tokens == 150u64
-        assert cur.cost_available
-        assert cur.cost_usd > 0.004 && cur.cost_usd < 0.0045
-        assert !cur.cost_estimated
-        assert cur.billing_source == "balance"
+        assert sent[0].url == "https://opencode.ai/inference/go/openai/v1/chat/completions"
     }
 }
 
 test "AI curate estimates cost for known models when provider omits it" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}"#)
-        let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct" }, "prompt")?
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}"#)
+        let cur = ai.curate(ai.Config { api_key: "oc_sk_test" }, "prompt")?
         assert cur.cost_available
         assert cur.cost_estimated
         assert cur.cost_usd > 0.0
