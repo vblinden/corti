@@ -113,6 +113,8 @@ pub service SearchWorker {
     fn fetch_playlist_metadata(token: str, playlist_id: str) -> ()
     /// Loads one page of a catalogue playlist's tracks with app credentials, starting at `offset`.
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> ()
+    /// Loads the first few tracks (with album art URLs) for a playlist cover collage.
+    fn fetch_playlist_preview(creds: spotify.Credentials, token: str, playlist_id: str) -> ()
     /// Refreshes an expired/revoked user access token from its refresh token.
     fn refresh_token(client_id: str, refresh_token: str) -> ()
     /// Remembers the current OAuth client id + refresh token so 401s can auto-refresh.
@@ -282,6 +284,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 6, generation, creds: creds.clone(), playlist_id: playlist_id.clone(), track_offset: offset })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn fetch_playlist_preview(creds: spotify.Credentials, token: str, playlist_id: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 14, generation, creds: creds.clone(), token: token.clone(), playlist_id: playlist_id.clone() })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -465,6 +480,42 @@ priv fn worker_search(creds: spotify.Credentials, query: str, cached: Option<spo
                 (.Err(err), cache)
             }
         }
+    }
+}
+
+/// First four tracks of a playlist for a cover collage. Uses the supplied user token when
+/// available and falls back to app credentials for public catalogue playlists.
+priv fn worker_preview_tracks(creds: spotify.Credentials, token: str, playlist_id: str, cached: Option<spotify.Token>) -> (Result<Vec<spotify.Track>, spotify.Error>, Option<spotify.Token>) needs { http.Client, std.sys.Clock } {
+    if token.len() > 0u64 {
+        let page_res: Result<spotify.TrackPage, spotify.Error> = try spotify.fetch_playlist_tracks_page(token, playlist_id, 0u64)
+        match page_res {
+            .Ok(page) => {
+                let out: Vec<spotify.Track> = []
+                for t in move page.tracks {
+                    if out.len() >= 4u64 { break }
+                    out.push(t)
+                }
+                return (.Ok(out), cached.clone())
+            }
+            .Err(_) => {}
+        }
+    }
+    let token_result: Result<(str, spotify.Token), spotify.Error> = try worker_token(creds, cached)
+    let (access, cache) = match token_result {
+        .Ok((token_str, token_obj)) => (token_str, Option.Some(token_obj)),
+        .Err(err) => return (.Err(err), cached.clone()),
+    }
+    let page_res: Result<spotify.TrackPage, spotify.Error> = try spotify.fetch_playlist_tracks_page(access, playlist_id, 0u64)
+    match page_res {
+        .Ok(page) => {
+            let out: Vec<spotify.Track> = []
+            for t in move page.tracks {
+                if out.len() >= 4u64 { break }
+                out.push(t)
+            }
+            (.Ok(out), cache)
+        }
+        .Err(err) => (.Err(err), cache),
     }
 }
 
@@ -852,6 +903,14 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let outcome = match result {
                     .Ok(_) => SearchOutcome { kind: 8, generation: cmd.generation, user_token: refreshed },
                     .Err(err) => SearchOutcome { kind: 8, generation: cmd.generation, error: .Some(err), user_token: refreshed },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 14u64 {
+                let (preview_res, new_cached) = worker_preview_tracks(cmd.creds, cmd.token, cmd.playlist_id, cached)
+                cached = new_cached
+                let outcome = match preview_res {
+                    .Ok(tracks) => SearchOutcome { kind: 11, generation: cmd.generation, tracks, playlist_id: cmd.playlist_id.clone() },
+                    .Err(err) => SearchOutcome { kind: 11, generation: cmd.generation, error: .Some(err), playlist_id: cmd.playlist_id.clone() },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 7u64 {

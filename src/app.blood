@@ -187,6 +187,14 @@ pub struct ForYouMix {
     pub ai: bool = false
 }
 
+/// Cached first tracks (for a 2x2 cover collage) of a playlist with no cover image.
+pub struct PlaylistPreview {
+    pub key: str = ""
+    /// 0 = loading, 1 = ready, 2 = failed.
+    pub status: u8 = 0
+    pub tracks: Vec<spotify.Track> = []
+}
+
 /// One queued album-art fetch waiting for an in-flight slot.
 pub struct ArtRequest {
     pub uri: str = ""
@@ -419,6 +427,10 @@ pub struct State {
     pub pending_meta: u64 = 0
     /// Number of in-flight playlist track refreshes (sorting by added date).
     pub pending_tracks: u64 = 0
+    /// In-flight playlist preview (first four track arts) fetches.
+    pub pending_previews: u64 = 0
+    /// Playlist cover-collage preview cache (keyed by playlist id).
+    pub playlist_previews: Vec<PlaylistPreview> = []
     /// Playlist sort dropdown visibility.
     pub sort_menu_open: bool = false
     /// Last Now Playing snapshot published to macOS (skip identical updates).
@@ -489,6 +501,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     ensure_history_track_list(mut s)
     refresh_from_player(mut s)
     queue_restored_tab_art(mut s)
+    let _ = queue_needed_playlist_previews(mut s)
     // A stored user token lets the Playlists tab load right away.
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0 {
@@ -937,8 +950,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             refresh_from_player(mut s)
             maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.update_checking || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
-            if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
+            if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
             if s.notice.len() == 0u64 {
                 s.notice_seen = ""
@@ -985,7 +998,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
     trim_art_queue(mut s)
     queue_visible_active_art(mut s)
     queue_palette_playlist_art(mut s)
+    let preview_requested = queue_needed_playlist_previews(mut s)
     pump_art_queue(mut s)
+    if preview_requested { cmds.after(std.time.millis(80), Msg.SearchPoll) }
     // Keep a short poll alive while art is fetching OR waiting for texture upload: the
     // upload happens in `main` after this turn, and the poll guarantees a redraw (and a
     // retry if the host was not ready) even if the pending count just dropped to zero.
@@ -1229,6 +1244,11 @@ priv fn active_art_keep(s: State) -> Vec<str> {
                 }
             }
             .None => {}
+        }
+    }
+    for pv in s.playlist_previews {
+        for t in pv.tracks {
+            if t.uri.len() > 0u64 { keep.push(t.uri.clone()) }
         }
     }
     if s.palette_open {
@@ -2062,7 +2082,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
             more = false
         }
     }
-    if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+    if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
     if s.update_checking { cmds.after(std.time.millis(150), Msg.SearchPoll) }
     if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
     if s.for_you_loading || s.for_you_ai_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
@@ -2305,6 +2325,27 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     s.for_you_auth_needed = false
                     s.for_you_error = ""
                     if s.tab is .Playlists { maybe_refresh_for_you(mut s) }
+                }
+                return true
+            }
+            if outcome.kind == 11u64 {
+                if s.pending_previews > 0 { s.pending_previews -= 1u64 }
+                let pid = outcome.playlist_id.clone()
+                let failed = outcome.error is .Some(_)
+                let tracks = outcome.tracks
+                if !failed {
+                    for t in tracks {
+                        if t.uri.len() > 0u64 && t.art_url.len() > 0u64 {
+                            queue_art_job(mut s, t.uri, t.art_url)
+                        }
+                    }
+                }
+                for i in 0..s.playlist_previews.len() {
+                    if s.playlist_previews[i].key == pid {
+                        s.playlist_previews[i].status = if failed { 2u8 } else { 1u8 }
+                        if !failed { s.playlist_previews[i].tracks = tracks.clone() }
+                        break
+                    }
                 }
                 return true
             }
@@ -3978,6 +4019,73 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
     out
 }
 
+/// Queues the cached collage art for a ready playlist preview.
+priv fn queue_preview_art_for(mut s: State, id: str) {
+    let tracks: Vec<spotify.Track> = []
+    for i in 0..s.playlist_previews.len() {
+        if s.playlist_previews[i].key == id && s.playlist_previews[i].status == 1u8 {
+            for t in s.playlist_previews[i].tracks {
+                tracks.push(t.clone())
+            }
+            break
+        }
+    }
+    for t in tracks {
+        if t.uri.len() > 0u64 && t.art_url.len() > 0u64 {
+            queue_art_job(mut s, t.uri, t.art_url)
+        }
+    }
+}
+
+/// Starts loading the first four tracks' art for a playlist that has no cover image.
+priv fn ensure_playlist_preview(mut s: State, pl: spotify.Playlist) -> bool needs { SearchWorker } {
+    if pl.image_url.len() > 0u64 || pl.id.len() == 0u64 || pl.id == spotify.LIKED_PLAYLIST_ID { return false }
+    for i in 0..s.playlist_previews.len() {
+        if s.playlist_previews[i].key == pl.id {
+            queue_preview_art_for(mut s, pl.id)
+            return false
+        }
+    }
+    s.playlist_previews.push(PlaylistPreview { key: pl.id.clone(), status: 0u8 })
+    let token = match s.user_token {
+        .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }
+        .None => ""
+    }
+    SearchWorker.fetch_playlist_preview(s.config.to_credentials(), token, pl.id)
+    s.pending_previews += 1u64
+    true
+}
+
+/// Ensures previews/art for cover-less playlists currently shown in search results or palette.
+priv fn queue_needed_playlist_previews(mut s: State) -> bool needs { SearchWorker } {
+    let requested = false
+    if s.palette_open {
+        let entries = palette_entries(s)
+        for e in entries {
+            if e.kind == 1u8 && e.index < s.playlists.len() {
+                let pl = s.playlists[e.index]
+                if ensure_playlist_preview(mut s, pl) { requested = true }
+            } else if e.kind == 3u8 && e.index < s.palette_playlists.len() {
+                let pl = s.palette_playlists[e.index]
+                if ensure_playlist_preview(mut s, pl) { requested = true }
+            }
+        }
+    }
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() && s.tabs[ti].kind == 0u8 {
+                let pls: Vec<spotify.Playlist> = []
+                for p in s.tabs[ti].playlists { pls.push(p.clone()) }
+                for pl in pls {
+                    if ensure_playlist_preview(mut s, pl) { requested = true }
+                }
+            }
+        }
+        .None => {}
+    }
+    requested
+}
+
 /// Queues playlist cover images for the palette entries currently shown.
 priv fn queue_palette_playlist_art(mut s: State) {
     if !s.palette_open { return }
@@ -4256,16 +4364,7 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 cover_art("art", tr.uri, tr.id, 28.0, s.art, str_in(s.art_pending, tr.uri), mut v)
                             } else if e.kind == 1u8 || e.kind == 3u8 {
                                 let pentry = if e.kind == 1u8 { s.playlists[e.index] } else { s.palette_playlists[e.index] }
-                                if pentry.image_url.len() > 0u64 {
-                                    let pkey = playlist_art_key(pentry)
-                                    cover_art("art", pkey, pentry.id, 28.0, s.art, str_in(s.art_pending, pkey), mut v)
-                                } else {
-                                    let pl_st = v.style(ui.Style { bg: .Some(if is_sel { p.pressed } else { p.surface }), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 6.0 })
-                                    v.row("plart", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: pl_st }) { mut v =>
-                                        v.decorative()
-                                        lucide_playlist(if is_sel { p.accent } else { p.muted }, 16.0, "i", mut v)
-                                    }
-                                }
+                                draw_playlist_tile(s, p, pentry, "art", 28.0, is_sel, mut v)
                             } else {
                                 v.row("cmdicon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                                     v.decorative()
@@ -4383,6 +4482,67 @@ priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+/// Draws a playlist tile: real cover image when available, else a 2x2 collage of the first
+/// four track album arts, else the generic playlist badge.
+priv fn draw_playlist_tile(s: State, p: Palette, pl: spotify.Playlist, key: str, side: f32, selected: bool, mut v: ui.View<Msg>) {
+    if pl.image_url.len() > 0u64 {
+        let akey = playlist_art_key(pl)
+        cover_art(key, akey, pl.id, side, s.art, str_in(s.art_pending, akey), mut v)
+        return
+    }
+    let pv_idx: Option<u64> = .None
+    for i in 0..s.playlist_previews.len() {
+        if s.playlist_previews[i].key == pl.id {
+            pv_idx = .Some(i)
+            break
+        }
+    }
+    let drew = false
+    match pv_idx {
+        .Some(pi) => {
+            if s.playlist_previews[pi].status == 1u8 && s.playlist_previews[pi].tracks.len() > 0u64 {
+                let tracks = s.playlist_previews[pi].tracks.clone()
+                if tracks.len() == 1u64 {
+                    let tr = tracks[0]
+                    cover_art(key, tr.uri, tr.id, side, s.art, str_in(s.art_pending, tr.uri), mut v)
+                } else {
+                    let cell = side * 0.5
+                    let outer_st = v.style(ui.Style { bg: .Some(if selected { p.pressed } else { p.elevated }), corners: .Rounded, radius: side * 0.18, clip_children: true })
+                    v.col(key, ui.Box { w: .Fixed(side), h: .Fixed(side), gap: 0.0, style: outer_st }) { mut v =>
+                        for r in 0..2u64 {
+                            v.row("r${r}", ui.Box { w: .Fill, h: .Fixed(cell), gap: 0.0 }) { mut v =>
+                                for c in 0..2u64 {
+                                    let idx = r * 2u64 + c
+                                    if idx < tracks.len() {
+                                        let tr = tracks[idx]
+                                        if tr.uri.len() > 0u64 {
+                                            cover_art("c${idx}", tr.uri, tr.id, cell, s.art, str_in(s.art_pending, tr.uri), mut v)
+                                        } else {
+                                            v.spacer("e${idx}", .Fixed(cell), .Fixed(cell))
+                                        }
+                                    } else {
+                                        v.spacer("e${idx}", .Fixed(cell), .Fixed(cell))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                drew = true
+            }
+        }
+        .None => {}
+    }
+    if !drew {
+        let bg = if selected { p.pressed } else { p.elevated }
+        let pl_st = v.style(ui.Style { bg: .Some(bg), corners: .Rounded, radius: side * 0.18 })
+        v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: pl_st }) { mut v =>
+            v.decorative()
+            lucide_playlist(if selected { p.accent } else { p.muted }, side * 0.57, "i", mut v)
+        }
+    }
+}
+
 /// Content of one open titlebar tab: search results or playlist tracks.
 priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let t = s.tabs[tab_idx]
@@ -4448,7 +4608,6 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let pl_title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let pl_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let pl_type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
-    let pl_badge_st = v.style(ui.Style { bg: .Some(p.elevated), corners: .Rounded, radius: 8.0 })
     v.row("tabhead", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 8.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("label", head_label, lab_st)
         v.row("headright", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
@@ -4510,10 +4669,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
                     v.row_ix(1000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabPlaylist(tab_idx, hit.index))
-                        v.row("ic", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: pl_badge_st }) { mut v =>
-                            v.decorative()
-                            lucide_playlist(p.muted, 20.0, "i", mut v)
-                        }
+                        draw_playlist_tile(s, p, pl, "ic", 42.0, false, mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), pl_title_st)
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)

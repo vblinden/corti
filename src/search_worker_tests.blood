@@ -113,6 +113,58 @@ test "live search worker fetches one progressive playlist track page" {
     }
 }
 
+test "live search worker fetches a four-track playlist preview" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let body: str = "{\"items\":["
+        for i in 0..5u64 {
+            if i > 0u64 { body.push(",") }
+            body.push("{\"item\":{\"id\":\"p${i}\",\"name\":\"Track ${i}\",\"uri\":\"spotify:track:p${i}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\",\"images\":[{\"url\":\"https://img.example/${i}.jpg\",\"width\":64,\"height\":64}]}}}")
+        }
+        body.push("]}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/playlists/coverless/items?limit=100&offset=0" }, 200u16, body)
+        let (tx, rx) = make_search_channels()
+        let (bg_tx, bg_rx) = make_search_channels()
+        let inner = make_search_inner(move tx, move bg_tx)
+        let outcome: Option<SearchOutcome> = .None
+        scope {
+            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            provide { SearchWorker.Live(inner) } {
+                SearchWorker.fetch_playlist_preview(spotify.Credentials { client_id: "id", client_secret: "secret" }, "tok", "coverless")
+                let tries: u64 = 0
+                let cancelled = false
+                while tries < 100u64 && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => { outcome = .Some(move o); tries = 100u64 }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1
+                        }
+                    }
+                }
+                assert !cancelled
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move rx)
+            std.sync.Channel.release(move bg_rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Sink.release(move v.bg_tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
+        }
+        match outcome {
+            .Some(o) => {
+                assert o.kind == 11u64
+                assert o.playlist_id == "coverless"
+                assert o.tracks.len() == 4u64
+                assert o.tracks[0].art_url == "https://img.example/0.jpg"
+            }
+            .None => assert false
+        }
+    }
+}
+
 test "background worker loop handles For You off the interactive channel" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         http.ClientStubCtrl.on_get("/v1/me/top/tracks", 200u16, r#"{"items":[]}"#)

@@ -36,6 +36,7 @@ priv struct Recorder {
     pub oauth_completions: u64 = 0
     pub playlist_fetches: u64 = 0
     pub playlist_track_fetches: u64 = 0
+    pub playlist_preview_fetches: u64 = 0
     pub playlist_track_offsets: Vec<u64> = []
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
@@ -224,6 +225,12 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.playlist_track_fetches += 1
             r.playlist_track_offsets.push(offset)
+        })
+    }
+
+    fn fetch_playlist_preview(creds: spotify.Credentials, token: str, playlist_id: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.playlist_preview_fetches += 1
         })
     }
 
@@ -1036,6 +1043,60 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
         }
         assert max_reach >= 100.0 * 62.0 - 0.75
         assert str_in(st.art_pending, "spotify:track:h99")
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "coverless playlists load a first-four-tracks collage preview" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab {
+            kind: 0
+            key: "mix"
+            title: "mix"
+            playlists: [spotify.Playlist { id: "nocover", name: "No Cover", uri: "spotify:playlist:nocover", track_count: 10 }]
+        }]
+        st.active_tab = .Some(0u64)
+        st.tab = Tab.Search
+        st.phase = Phase.Results
+        assert queue_needed_playlist_previews(mut st)
+        assert st.pending_previews == 1u64
+        assert recorded(rec).playlist_preview_fetches == 1u64
+
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 11
+                playlist_id: "nocover"
+                tracks: [
+                    spotify.Track { id: "a0", name: "A0", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a0", art_url: "https://img.example/a0.jpg" }
+                    spotify.Track { id: "a1", name: "A1", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a1", art_url: "https://img.example/a1.jpg" }
+                    spotify.Track { id: "a2", name: "A2", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a2", art_url: "https://img.example/a2.jpg" }
+                    spotify.Track { id: "a3", name: "A3", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a3", art_url: "https://img.example/a3.jpg" }
+                ]
+            })
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.pending_previews == 0u64
+        assert st.playlist_previews.len() == 1u64
+        assert st.playlist_previews[0].status == 1u8
+        assert st.playlist_previews[0].tracks.len() == 4u64
+        assert str_in(st.art_pending, "spotify:track:a0")
+        assert str_in(st.art_pending, "spotify:track:a3")
+        // Re-rendering does not refetch the preview metadata.
+        let _ = queue_needed_playlist_previews(mut st)
+        assert recorded(rec).playlist_preview_fetches == 1u64
+
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let results = ui.key("root").child("shellwrap").child("shell").child("results")
+        let grid = results.index(1000u64).child("ic")
+        assert w.slab.v.decl.find(grid.child("r0")) is .Some(_)
+        assert w.slab.v.decl.find(grid.child("r0").child("c0")) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
