@@ -1,0 +1,120 @@
+/// Corti's configuration, read from the environment or `~/.config/corti/config`: the Spotify
+/// app credentials for Web API search, plus the Soloist player settings (binary path, per-user
+/// API key and the Connect device name playback runs under).
+namespace corti
+
+pub struct Config {
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    /// Path to the `soloist` binary; empty means look for `soloist` on PATH.
+    pub soloist_path: str = ""
+    /// Personal Soloist API key (developer.spotify.com/dashboard/soloist); the engine saves it
+    /// into Soloist's data dir. Empty means rely on a key saved by an earlier run.
+    pub soloist_api_key: str = ""
+    /// Name Soloist advertises in Spotify's device picker.
+    pub soloist_device: str = "Corti"
+    /// OAuth redirect URI registered on the Spotify developer app (Playlists tab).
+    pub redirect_uri: str = "http://127.0.0.1:8898/login"
+}
+
+pub fn Config.is_complete(c: Config) -> bool {
+    c.client_id.len() > 0 && c.client_secret.len() > 0
+}
+
+pub fn Config.to_credentials(c: Config) -> spotify.Credentials {
+    spotify.Credentials { client_id: c.client_id.clone(), client_secret: c.client_secret.clone() }
+}
+
+/// `$HOME/.config/corti/config`
+pub fn config_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(home, ".config/corti/config")
+}
+
+/// Parses `key = value` lines. Blank lines and `#` comments are skipped; unknown keys are ignored.
+/// Accepted keys: `client_id` / `SPOTIFY_CLIENT_ID`, `client_secret` / `SPOTIFY_CLIENT_SECRET`,
+/// `soloist_path`, `soloist_api_key`, `soloist_device`.
+pub fn config_parse(text: str) -> Config {
+    let cfg = Config {}
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") { continue }
+        let eq = try { trimmed.find("=")? } catch { std.NotFound { .. } => continue }
+        let key = trimmed[0..eq].trim()
+        let val = trimmed[eq + 1..].trim()
+        if key == "client_id" || key == "SPOTIFY_CLIENT_ID" {
+            cfg.client_id = val
+        } else if key == "client_secret" || key == "SPOTIFY_CLIENT_SECRET" {
+            cfg.client_secret = val
+        } else if key == "soloist_path" {
+            cfg.soloist_path = val
+        } else if key == "soloist_api_key" {
+            cfg.soloist_api_key = val
+        } else if key == "soloist_device" {
+            if val.len() > 0 { cfg.soloist_device = val }
+        } else if key == "redirect_uri" {
+            if val.len() > 0 { cfg.redirect_uri = val }
+        }
+    }
+    cfg
+}
+
+/// Reads the config file, then lets `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` /
+/// `SOLOIST_API_KEY` override it. A missing or unreadable file is simply an empty config.
+pub fn config_load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    // A missing or unreadable config file is simply an empty config.
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    let cfg = config_parse(text)
+    if std.sys.Env.var("SPOTIFY_CLIENT_ID") is .Some(v) {
+        if v.len() > 0 { cfg.client_id = v }
+    }
+    if std.sys.Env.var("SPOTIFY_CLIENT_SECRET") is .Some(v) {
+        if v.len() > 0 { cfg.client_secret = v }
+    }
+    if std.sys.Env.var("SOLOIST_API_KEY") is .Some(v) {
+        if v.len() > 0 { cfg.soloist_api_key = v }
+    }
+    cfg
+}
+
+/// Writes `c` back to the config file (the onboarding wizard's Save button): known keys only,
+/// non-empty values. Returns false when the directory or file could not be written.
+pub fn config_save(c: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 {
+        std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return false } }
+    }
+    let text: str = "# Corti configuration\n"
+    if c.client_id.len() > 0 { text.push("client_id=${c.client_id}\n") }
+    if c.client_secret.len() > 0 { text.push("client_secret=${c.client_secret}\n") }
+    if c.soloist_api_key.len() > 0 { text.push("soloist_api_key=${c.soloist_api_key}\n") }
+    if c.soloist_path.len() > 0 { text.push("soloist_path=${c.soloist_path}\n") }
+    if c.soloist_device.len() > 0 { text.push("soloist_device=${c.soloist_device}\n") }
+    if c.redirect_uri.len() > 0 { text.push("redirect_uri=${c.redirect_uri}\n") }
+    std.sys.write_text(path, text) catch { err => { let _ = err; return false } }
+    true
+}
+
+/// Field-wise equality (Config has no derived Eq; used to notice external config edits).
+pub fn Config.same_as(c: Config, other: Config) -> bool {
+    c.client_id == other.client_id && c.client_secret == other.client_secret && c.soloist_path == other.soloist_path && c.soloist_api_key == other.soloist_api_key && c.soloist_device == other.soloist_device && c.redirect_uri == other.redirect_uri
+}
+
+/// Engine sidecar settings: paths under `~/.cache/corti`, the Soloist player settings, and an
+/// optional `CORTI_ENGINE` / `CORTI_SOLOIST` override for the engine / Soloist binaries.
+pub fn engine_config(c: Config) -> engine.Config needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let root = std.path.join(home, ".cache/corti")
+    let soloist_path = std.sys.Env.var("CORTI_SOLOIST") ?? ""
+    engine.Config {
+        soloist_path: if soloist_path.len() > 0 { soloist_path } else { c.soloist_path.clone() }
+        soloist_api_key: c.soloist_api_key.clone()
+        soloist_device: if c.soloist_device.len() > 0 { c.soloist_device.clone() } else { "Corti" }
+        port_file: std.path.join(root, "engine.addr")
+        cache_dir: std.path.join(root, "engine")
+        log_file: std.path.join(root, "engine.log")
+        engine_bin: std.sys.Env.var("CORTI_ENGINE") ?? ""
+    }
+}

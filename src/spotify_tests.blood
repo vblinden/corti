@@ -1,0 +1,171 @@
+/// Offline tests for the Spotify Web API module (HTTP stubbed, no network).
+namespace corti
+
+priv const SEARCH_BODY: str = r#"{
+  "tracks": {
+    "items": [
+      {
+        "id": "t1",
+        "name": "One More Time",
+        "uri": "spotify:track:t1",
+        "duration_ms": 320000,
+        "artists": [{"name": "Daft Punk"}, {"name": "Romanthony"}],
+        "album": {"name": "Discovery", "images": [{"url": "https://img.example/640.jpg", "width": 640, "height": 640}, {"url": "https://img.example/300.jpg", "width": 300, "height": 300}, {"url": "https://img.example/64.jpg", "width": 64, "height": 64}]}
+      },
+      {
+        "id": "t2",
+        "name": "Aerodynamic",
+        "uri": "spotify:track:t2",
+        "duration_ms": 212000,
+        "artists": [{"name": "Daft Punk"}],
+        "album": {"name": "Discovery"}
+      }
+    ]
+  }
+}"#
+
+test "search maps Spotify tracks and joins artist names" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, SEARCH_BODY)
+        let tracks = spotify.search_tracks("tok", "daft punk")?
+        assert tracks.len() == 2u64
+        assert tracks[0].id == "t1"
+        assert tracks[0].name == "One More Time"
+        assert tracks[0].artists == "Daft Punk, Romanthony"
+        assert tracks[0].album == "Discovery"
+        assert tracks[0].art_url == "https://img.example/64.jpg"
+        assert tracks[1].art_url == ""
+        assert tracks[0].duration_ms == 320_000u64
+        assert tracks[0].uri == "spotify:track:t1"
+        assert tracks[1].name == "Aerodynamic"
+        assert tracks[1].artists == "Daft Punk"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "https://api.spotify.com/v1/search?type=track&limit=10&offset=0&q=daft%20punk"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer tok")
+    }
+}
+
+test "search pages through 10-result pages (Personal-tier limit)" {
+    provide { http.Client.Stub(.empty()) } {
+        let items: str = ""
+        for i in 0..10u64 {
+            if i > 0 { items.push(",") }
+            items.push("{\"id\":\"p${i}\",\"name\":\"Page ${i}\",\"uri\":\"spotify:track:p${i}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}")
+        }
+        let page1 = "{\"tracks\":{\"items\":[${items}]}}"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=track&limit=10&offset=0&q=paging" }, 200u16, page1)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=track&limit=10&offset=10&q=paging" }, 200u16, "{\"tracks\":{\"items\":[{\"id\":\"last\",\"name\":\"Last\",\"uri\":\"spotify:track:last\",\"duration_ms\":900,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}]}}")
+        let tracks = spotify.search_tracks("tok", "paging")?
+        assert tracks.len() == 11u64
+        assert tracks[0].id == "p0"
+        assert tracks[10].id == "last"
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "playlists decode the 2026 items.total track count" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/me/playlists", 200u16, r#"{"items":[{"id":"p1","name":"Favorieten","uri":"spotify:playlist:p1","items":{"total":1060},"owner":{"display_name":"Vince"}},{"id":"p2","name":"Old shape","uri":"spotify:playlist:p2","tracks":{"total":7},"owner":{"display_name":"Vince"}}]}"#)
+        let lists = spotify.fetch_playlists("tok")?
+        assert lists.len() == 2u64
+        assert lists[0].track_count == 1060u64
+        assert lists[0].owner == "Vince"
+        assert lists[1].track_count == 7u64
+    }
+}
+
+test "search decodes an empty result set" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[]}}"#)
+        let tracks = spotify.search_tracks("tok", "zzzz")?
+        assert tracks.len() == 0u64
+    }
+}
+
+test "client-credentials token request is posted and decoded" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/token", 200u16, r#"{"access_token":"tok-123","token_type":"Bearer","expires_in":3600}"#)
+        let tok = spotify.fetch_token(spotify.Credentials { client_id: "my-id", client_secret: "my-secret" })?
+        assert tok.access_token == "tok-123"
+        // 3600 s minus the 120 s safety margin, from a fixed clock reading 0.
+        assert tok.expires_at_ns == 3_480_000_000_000u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "https://accounts.spotify.com/api/token"
+        // base64("my-id:my-secret") == "bXktaWQ6bXktc2VjcmV0"
+        assert sent[0].headers.get("Authorization") == .Some("Basic bXktaWQ6bXktc2VjcmV0")
+    }
+}
+
+test "tokens expire at their expiry time" {
+    let tok = spotify.Token { access_token: "t", expires_at_ns: 1_000u64 }
+    assert !tok.is_expired(999u64)
+    assert tok.is_expired(1_000u64)
+    assert tok.is_expired(5_000u64)
+}
+
+test "API errors keep the status and Spotify's message" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/search", 401u16, r#"{"error":{"status":401,"message":"Invalid access token"}}"#)
+        let got: str = try {
+            let _ = spotify.search_tracks("bad", "x")?
+            "no error"
+        } catch {
+            err => err.message()
+        }
+        assert got == "Spotify answered 401: Invalid access token"
+    }
+}
+
+test "OAuth token errors surface the error description" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/token", 400u16, r#"{"error":"invalid_client","error_description":"Invalid client"}"#)
+        let got: str = try {
+            let _ = spotify.fetch_token(spotify.Credentials { client_id: "bad", client_secret: "bad" })?
+            "no error"
+        } catch {
+            err => err.message()
+        }
+        assert got == "Spotify answered 400: Invalid client"
+    }
+}
+
+test "API errors without a JSON body still read well" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/search", 502u16, "<html>Bad Gateway</html>")
+        let got: str = try {
+            let _ = spotify.search_tracks("tok", "x")?
+            "no error"
+        } catch {
+            err => err.message()
+        }
+        assert got == "Spotify answered with error 502."
+    }
+}
+
+test "malformed search JSON is a decode error" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, "not json")
+        let got: str = try {
+            let _ = spotify.search_tracks("tok", "x")?
+            "no error"
+        } catch {
+            err => err.message()
+        }
+        assert got == "Spotify sent a response Corti could not read."
+    }
+}
+
+test "network failures map to a friendly message" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/v1/search" }, http.RequestError.Connect { detail: "refused" })
+        let got: str = try {
+            let _ = spotify.search_tracks("tok", "x")?
+            "no error"
+        } catch {
+            err => err.message()
+        }
+        assert got == "Could not reach Spotify. Check your connection and try again."
+    }
+}

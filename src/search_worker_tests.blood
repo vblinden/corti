@@ -1,0 +1,86 @@
+/// Integration test for the background search worker: the real `SearchWorker.Live`
+/// loop forked on PoolTasks against stubbed HTTP (token + one short search page).
+namespace corti
+
+test "live search worker fetches a token and searches in the background" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/api/token", 200u16, r#"{"access_token":"tok","expires_in":3600}"#)
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[{"id":"t1","name":"One More Time","uri":"spotify:track:t1","duration_ms":320000,"artists":[{"name":"Daft Punk"}],"album":{"name":"Discovery"}}]}}"#)
+        let (tx, rx) = make_search_channels()
+        let inner = make_search_inner(move tx)
+        let outcome: Option<SearchOutcome> = .None
+        scope {
+            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            provide { SearchWorker.Live(inner) } {
+                let gen = SearchWorker.start("daft punk", spotify.Credentials { client_id: "id", client_secret: "secret" })
+                assert gen == 1u64
+                let tries: u64 = 0
+                let cancelled = false
+                while tries < 100u64 && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => {
+                            outcome = .Some(move o)
+                            tries = 100u64
+                        }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1
+                        }
+                    }
+                }
+                assert !cancelled
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
+        }
+        match outcome {
+            .Some(o) => {
+                assert o.generation == 1u64
+                match o.error {
+                    .Some(_) => assert false
+                    .None => {
+                        assert o.tracks.len() == 1u64
+                        assert o.tracks[0].name == "One More Time"
+                    }
+                }
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "art cache paths are stable, url-sensitive and filesystem-safe" {
+    let a = art_cache_path("/cache/art", "spotify:track:abc123", "https://img.example/64.jpg")
+    let b = art_cache_path("/cache/art", "spotify:track:abc123", "https://img.example/64.jpg")
+    assert a == b
+    assert a.starts_with("/cache/art/abc123-")
+    assert a.ends_with(".img")
+    let c = art_cache_path("/cache/art", "spotify:track:abc123", "https://img.example/300.jpg")
+    assert c != a
+    let d = art_cache_path("/cache/art", "weird uri/with slash", "https://x")
+    assert d.starts_with("/cache/art/weird_uri_with_slash-")
+    assert art_cache_path("", "spotify:track:abc123", "https://x") == ""
+}
+
+test "artwork fetches write the disk cache and later hit it without network" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8, 144u8, 119u8, 83u8, 222u8, 0u8, 0u8, 0u8, 12u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 248u8, 207u8, 192u8, 0u8, 0u8, 3u8, 1u8, 1u8, 0u8, 201u8, 254u8, 146u8, 239u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8]
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/art/64.jpg" }, 200u16, move png)
+        std.sys.Fs.make_dir_all("/cache/art") catch { err => { let _ = err } }
+        let path = art_cache_path("/cache/art", "spotify:track:abc123", "https://img.example/art/64.jpg")
+        let first = fetch_art_pixels("https://img.example/art/64.jpg", path)
+        assert first.w == 1u64 && first.h == 1u64 && first.rgba.len() == 4u64
+        assert std.sys.Fs.exists(path) ?? false
+        // With the network route gone, the second fetch is served from disk alone.
+        http.ClientStubCtrl.clear_routes()
+        let second = fetch_art_pixels("https://img.example/art/64.jpg", path)
+        assert second.w == 1u64 && second.h == 1u64 && second.rgba.len() == 4u64
+        assert second.rgba[0] == first.rgba[0]
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

@@ -1,0 +1,339 @@
+/// The corti-engine sidecar: start it on demand and talk to its localhost JSON API.
+///
+/// The engine (`engine/`, Rust) runs Spotify's official Soloist player as a child process and
+/// drives it over a local WebSocket API; the engine in turn binds an ephemeral port on 127.0.0.1
+/// and writes `127.0.0.1:<port>` to `cfg.port_file`, so each call first finds the engine (or
+/// starts it) and then makes one tiny HTTP request. Localhost HTTP goes through a scoped
+/// `http.ClientFetch` that allows cleartext and loopback addresses; the app's own
+/// `http.Client` stays fail-closed for public HTTPS.
+namespace corti.engine
+
+pub struct Config {
+    /// Explicit `soloist` binary; empty means the engine looks for `soloist` on PATH.
+    pub soloist_path: str = ""
+    /// Personal Soloist API key, handed to the engine (which saves it into Soloist's data dir
+    /// via `soloist setup-api-key`). Empty means rely on a key Soloist already has saved.
+    pub soloist_api_key: str = ""
+    /// Device name Soloist advertises in Spotify's device picker.
+    pub soloist_device: str = "Corti"
+    pub port_file: str = ""
+    pub cache_dir: str = ""
+    pub log_file: str = ""
+    /// Explicit engine binary; empty means search the default locations.
+    pub engine_bin: str = ""
+}
+
+/// `GET /status` body.
+@derive(std.Json)
+pub struct Status {
+    pub auth: str = ""
+    pub error: str = ""
+    pub playback: str = ""
+    pub uri: str = ""
+    pub name: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub duration_ms: u64 = 0
+    pub position_ms: u64 = 0
+    /// Soloist's output volume (0-100).
+    pub volume: u64 = 40
+    /// Smallest cover-art URL for the current track ("" when unknown).
+    pub art_url: str = ""
+    /// `soloist --version` output ("" when no Soloist binary ran yet); onboarding step state.
+    pub soloist_version: str = ""
+    /// Days until the Soloist build expires (0 = unknown).
+    pub soloist_expiry_days: u64 = 0
+    /// Whether Soloist has an API key saved in its data dir.
+    pub soloist_key_saved: bool = false
+}
+
+/// `POST /<command>` body.
+@derive(std.Json)
+pub struct Reply {
+    pub ok: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+priv struct PlayBody {
+    uris: Vec<str>
+    start: u64
+}
+
+/// `GET /oauth/result` body: whether the redirect listener is up and any captured code/error.
+@derive(std.Json)
+pub struct OAuthStatus {
+    pub armed: bool = false
+    pub code: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct ArmBody {
+    port: u64
+}
+
+@derive(std.Json, Copy)
+priv struct SeekBody {
+    position_ms: u64
+}
+
+@derive(std.Json, Copy)
+priv struct VolumeBody {
+    volume: u64
+}
+
+pub struct EngineError { pub message: str }
+
+/// "127.0.0.1:1234" -> "http://127.0.0.1:1234"
+pub fn parse_base(addr: str) -> str {
+    let trimmed = addr.trim()
+    if trimmed.len() == 0 || trimmed.starts_with("http://") { return trimmed.clone() }
+    "http://$trimmed"
+}
+
+/// One request to the engine's localhost API through a permissive, single-hop client.
+priv fn local_execute(req: http.ClientRequest) -> Result<http.ClientResponse, EngineError> needs { std.sys.Host, http.HostLookup } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let resp = http.Client.execute(req) catch {
+            err => { let _ = err; return .Err(EngineError { message: "The player engine did not answer." }) }
+        }
+        .Ok(resp)
+    }
+}
+
+priv fn probe(base: str) -> bool needs { std.sys.Host, http.HostLookup } {
+    let req = http.ClientRequest.get("$base/status").with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 800, total_ms: 1_200, idle_ms: 800 })
+    match local_execute(req) {
+        .Ok(resp) => resp.status == 200u16
+        .Err(_) => false
+    }
+}
+
+priv fn fetch_status(base: str) -> Result<Status, EngineError> needs { std.sys.Host, http.HostLookup } {
+    let req = http.ClientRequest.get("$base/status").with_timeout(http.ClientTimeout { connect_ms: 800, headers_ms: 1_500, total_ms: 3_000, idle_ms: 1_500 })
+    let resp = match local_execute(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(move e)
+    }
+    if resp.status != 200u16 {
+        return .Err(EngineError { message: "The player engine answered ${resp.status}." })
+    }
+    let st: Status = std.json.decode_bytes<Status>(resp.body.view_of()) catch {
+        err => { let _ = err; return .Err(EngineError { message: "The player engine sent a response Corti could not read." }) }
+    }
+    .Ok(move st)
+}
+
+/// The engine reads the request body as JSON without checking Content-Type, so no header is needed.
+priv fn post_command(base: str, path: str, body: str) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let req = http.ClientRequest.post("$base$path").with_timeout(http.ClientTimeout { connect_ms: 800, headers_ms: 2_000, total_ms: 4_000, idle_ms: 2_000 })
+    if body.len() > 0 { req = req.with_text_body(body) }
+    let resp = match local_execute(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(move e)
+    }
+    let reply: Reply = std.json.decode_bytes<Reply>(resp.body.view_of()) catch {
+        err => { let _ = err; return .Err(EngineError { message: "The player engine sent a response Corti could not read." }) }
+    }
+    if !reply.ok {
+        return .Err(EngineError { message: if reply.error.len() > 0 { reply.error } else { "The player engine refused the request." } })
+    }
+    .Ok(())
+}
+
+/// Finds the engine binary: `cfg.engine_bin`, then beside the running Corti binary, then the
+/// default Cargo output paths relative to the working directory.
+priv fn find_bin(cfg: Config) -> Option<str> needs { std.sys.Host } {
+    if cfg.engine_bin.len() > 0 {
+        if std.sys.Fs.exists(cfg.engine_bin) ?? false { return .Some(cfg.engine_bin.clone()) }
+        return .None
+    }
+    let candidates: Vec<str> = []
+    candidates.push("engine/target/release/corti-engine")
+    candidates.push("engine/target/debug/corti-engine")
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false { return .Some(c.clone()) }
+    }
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() > 0 {
+        let dir = std.path.parent(exe) ?? ""
+        if dir.len() > 0 {
+            let beside = std.path.join(dir, "corti-engine")
+            if std.sys.Fs.exists(beside) ?? false { return .Some(move beside) }
+        }
+    }
+    .None
+}
+
+const ENGINE_MISSING: str = "The player engine (corti-engine) was not found. Build it with `cargo build --release --manifest-path engine/Cargo.toml` or set CORTI_ENGINE."
+
+/// Returns the engine's base URL, starting the engine if it is not already running.
+priv fn ensure(cfg: Config) -> Result<str, EngineError> needs { std.sys.Host, http.HostLookup } {
+    let saved = std.sys.Fs.read_text(cfg.port_file) ?? ""
+    if saved.trim().len() > 0 {
+        let base = parse_base(saved)
+        if probe(base) { return .Ok(move base) }
+    }
+    let bin = match find_bin(cfg) {
+        .Some(b) => b
+        .None => return .Err(EngineError { message: ENGINE_MISSING })
+    }
+    std.sys.Fs.make_dir_all(cfg.cache_dir) catch {
+        err => { let _ = err; return .Err(EngineError { message: "Could not create ${cfg.cache_dir}." }) }
+    }
+    std.sys.Fs.remove(cfg.port_file) catch { err => { let _ = err } }
+    let cmd = std.sys.command(bin)
+    cmd.args.push("--port-file")
+    cmd.args.push(cfg.port_file.clone())
+    cmd.args.push("--cache-dir")
+    cmd.args.push(cfg.cache_dir.clone())
+    if cfg.log_file.len() > 0 {
+        cmd.args.push("--log-file")
+        cmd.args.push(cfg.log_file.clone())
+    }
+    if cfg.soloist_path.len() > 0 {
+        cmd.args.push("--soloist-path")
+        cmd.args.push(cfg.soloist_path.clone())
+    }
+    if cfg.soloist_api_key.len() > 0 {
+        cmd.args.push("--soloist-api-key")
+        cmd.args.push(cfg.soloist_api_key.clone())
+    }
+    if cfg.soloist_device.len() > 0 {
+        cmd.args.push("--soloist-device-name")
+        cmd.args.push(cfg.soloist_device.clone())
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        err => { let _ = err; return .Err(EngineError { message: "Could not start the player engine at $bin." }) }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_pid) => {}
+        .Err(detach) => {
+            let std.sys.IoDetachError { child, error } = detach
+            let _ = error
+            std.sys.IoChild.abort(move child)
+            return .Err(EngineError { message: "Could not detach the player engine." })
+        }
+    }
+    let waited: u64 = 0
+    while waited < 8_000_000_000u64 {
+        let text = std.sys.Fs.read_text(cfg.port_file) ?? ""
+        if text.trim().len() > 0 {
+            let base = parse_base(text)
+            if probe(base) { return .Ok(move base) }
+        }
+        std.time.sleep(std.time.millis(60))
+        waited += 60_000_000u64
+    }
+    .Err(EngineError { message: "The player engine did not start. See ${cfg.log_file}." })
+}
+
+/// True when an engine answering on `cfg.port_file` is already running.
+pub fn is_live(cfg: Config) -> bool needs { std.sys.Host, http.HostLookup } {
+    let saved = std.sys.Fs.read_text(cfg.port_file) ?? ""
+    if saved.trim().len() == 0 { return false }
+    probe(parse_base(saved))
+}
+
+pub fn status(cfg: Config) -> Result<Status, EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    fetch_status(base)
+}
+
+/// Arms the engine's OAuth redirect listener on `port` (127.0.0.1) and clears any stale code.
+pub fn oauth_arm(cfg: Config, port: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    let body = std.json.encode(ArmBody { port })
+    post_command(base, "/oauth/arm", body)
+}
+
+/// Reads the OAuth callback status (captured code / error) from the engine.
+pub fn oauth_result(cfg: Config) -> Result<OAuthStatus, EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    let req = http.ClientRequest.get("$base/oauth/result").with_timeout(http.ClientTimeout { connect_ms: 800, headers_ms: 1_500, total_ms: 3_000, idle_ms: 1_500 })
+    let resp = match local_execute(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(move e)
+    }
+    if resp.status != 200u16 {
+        return .Err(EngineError { message: "The player engine answered ${resp.status}." })
+    }
+    let st: OAuthStatus = std.json.decode_bytes<OAuthStatus>(resp.body.view_of()) catch {
+        err => { let _ = err; return .Err(EngineError { message: "The player engine sent a response Corti could not read." }) }
+    }
+    .Ok(move st)
+}
+
+/// Clears any captured OAuth code/error on the engine.
+pub fn oauth_clear(cfg: Config) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    post_command(base, "/oauth/clear", "")
+}
+
+/// Asks the engine to re-check the Soloist session; sign-in itself happens when the user picks
+/// the Corti device in Spotify's device picker, and the returning status reflects it.
+pub fn login(cfg: Config) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    post_command(base, "/login", "")
+}
+
+/// Plays `uris[start]` and remembers the whole list as the queue for next/previous.
+pub fn play(cfg: Config, uris: Vec<str>, start: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    let body = std.json.encode(PlayBody { uris: uris.clone(), start })
+    post_command(base, "/play", body)
+}
+
+/// Seeks playback to `position_ms` within the current track.
+pub fn seek(cfg: Config, position_ms: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    post_command(base, "/seek", std.json.encode(SeekBody { position_ms }))
+}
+
+/// Sets Soloist's output volume (clamped to 0-100 by the engine).
+pub fn set_volume(cfg: Config, volume: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    post_command(base, "/volume", std.json.encode(VolumeBody { volume }))
+}
+
+/// Sends a parameterless command: `toggle`, `next`, `previous`, `pause`, `resume`, `stop`, `shutdown`.
+pub fn control(cfg: Config, command: str) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
+    let base = match ensure(cfg) {
+        .Ok(b) => b
+        .Err(e) => return .Err(move e)
+    }
+    post_command(base, "/$command", "")
+}

@@ -1,0 +1,874 @@
+/// UI and update tests driven headlessly through `ui.Scene` + `ui.FakeShell` (no window, no GPU).
+/// Network is stubbed with `http.Client.Stub` and playback with an in-memory recording layer.
+namespace corti
+
+priv const TEST_TOKEN: str = r#"{"access_token":"tok","expires_in":3600}"#
+priv const TEST_SEARCH: str = r#"{"tracks":{"items":[{"id":"t1","name":"One More Time","uri":"spotify:track:t1","duration_ms":320000,"artists":[{"name":"Daft Punk"}],"album":{"name":"Discovery"}}]}}"#
+
+/// What the fake player remembers between calls.
+priv struct Recorder {
+    pub snapshot: player.Snapshot = player.Snapshot {}
+    pub queued: Vec<str> = []
+    pub start: u64 = 0
+    pub toggles: u64 = 0
+    pub nexts: u64 = 0
+    pub prevs: u64 = 0
+    pub logins: u64 = 0
+    pub reconfigures: u64 = 0
+    pub shutdowns: u64 = 0
+    pub search_starts: u64 = 0
+    pub search_gen: u64 = 0
+    pub search_query: str = ""
+    pub search_tracks: Vec<spotify.Track> = []
+    pub search_ready: bool = false
+    pub search_fail: bool = false
+    pub search_closes: u64 = 0
+    pub art_fetches: u64 = 0
+    pub art_fetch_uri: str = ""
+    pub art_ready: bool = false
+    pub art_outcome_uri: str = ""
+    pub art_outcome_px: ArtPixels = ArtPixels {}
+    pub oauth_port: u64 = 0
+    pub oauth_code: str = ""
+    pub oauth_error: str = ""
+    pub oauth_cleared: u64 = 0
+    pub oauth_completions: u64 = 0
+    pub playlist_fetches: u64 = 0
+    pub playlist_track_fetches: u64 = 0
+    pub playlists_ready: bool = false
+    /// One-shot arbitrary worker outcome for library/OAuth tests (polled first).
+    pub one_outcome: Option<SearchOutcome> = .None
+    pub seek_ms: u64 = 0
+    pub seeks: u64 = 0
+    pub volume_set: u64 = 0
+    pub volumes: u64 = 0
+    pub fail: bool = false
+}
+
+/// Starts with a signed-in account so search/playback tests need no sign-in setup.
+priv fn new_recorder() -> std.sync.Shared<std.sync.Mutex<Recorder>> {
+    std.sync.Shared.new_mutex<Recorder>(Recorder { snapshot: player.Snapshot { account: .Ready } })
+}
+
+priv fn recorded(rec: std.sync.Shared<std.sync.Mutex<Recorder>>) -> Recorder {
+    std.sync.Shared.with_mutex<Recorder, Recorder>(rec, |mut r: Recorder| -> Recorder { r.clone() })
+}
+
+/// Replaces corti-engine with an in-memory recorder: no subprocess, no sockets, deterministic.
+priv layer RecordingPlayer(rec: std.sync.Shared<std.sync.Mutex<Recorder>>): player.Player {
+    fn snapshot() -> player.Snapshot fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, player.Snapshot>(rec, |mut r: Recorder| -> player.Snapshot { r.snapshot.clone() })
+    }
+
+    fn login() -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.logins += 1
+            r.snapshot.account = player.AccountState.SigningIn
+        })
+    }
+
+    fn play_tracks(uris: Vec<str>, start: u64) -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.queued = uris.clone()
+            r.start = start
+        })
+    }
+
+    fn toggle() -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.toggles += 1 })
+    }
+
+    fn next() -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.nexts += 1 })
+    }
+
+    fn previous() -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.prevs += 1 })
+    }
+
+    fn seek(position_ms: u64) -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.seek_ms = position_ms
+            r.seeks += 1
+        })
+    }
+
+    fn set_volume(volume: u64) -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.volume_set = volume
+            r.volumes += 1
+        })
+    }
+
+    fn oauth_arm(port: u64) -> () fails { player.PlayerError } {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.oauth_port = port })
+    }
+
+    fn oauth_poll() -> player.OAuthPoll fails { player.PlayerError } {
+        std.sync.Shared.with_mutex<Recorder, player.OAuthPoll>(rec, |mut r: Recorder| -> player.OAuthPoll {
+            player.OAuthPoll { code: r.oauth_code.clone(), error: r.oauth_error.clone() }
+        })
+    }
+
+    fn oauth_clear() -> () fails { player.PlayerError } {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.oauth_cleared += 1 })
+    }
+
+    fn reconfigure() -> () fails { player.PlayerError } {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.reconfigures += 1 })
+    }
+
+    fn shutdown() -> () fails { player.PlayerError } {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.shutdowns += 1 })
+    }
+}
+
+/// Replaces the background search worker: `start` records the query, `poll` hands back
+/// the preset tracks (or a 401) once the test flips `search_ready`.
+priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>): SearchWorker {
+    fn start(query: str, creds: spotify.Credentials) -> u64 {
+        std.sync.Shared.with_mutex<Recorder, u64>(rec, |mut r: Recorder| -> u64 {
+            r.search_starts += 1
+            r.search_query = query.clone()
+            r.search_gen += 1
+            r.search_gen
+        })
+    }
+
+    fn poll() -> Option<SearchOutcome> {
+        std.sync.Shared.with_mutex<Recorder, Option<SearchOutcome>>(rec, |mut r: Recorder| -> Option<SearchOutcome> {
+            if r.one_outcome is .Some(_) {
+                return std.mem.take(mut r.one_outcome)
+            }
+            if r.art_ready {
+                r.art_ready = false
+                return .Some(SearchOutcome { generation: r.search_gen, art_uri: r.art_outcome_uri.clone(), art: r.art_outcome_px.clone() })
+            }
+            if !r.search_ready { return .None }
+            r.search_ready = false
+            if r.search_fail {
+                .Some(SearchOutcome { generation: r.search_gen, error: .Some(spotify.Error.Api { status: 401u16, message: "Invalid access token" }) })
+            } else {
+                .Some(SearchOutcome { generation: r.search_gen, tracks: r.search_tracks.clone() })
+            }
+        })
+    }
+
+    fn fetch_art(uri: str, url: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.art_fetches += 1
+            r.art_fetch_uri = uri.clone()
+        })
+    }
+
+    fn complete_oauth(client_id: str, code: str, verifier: str, redirect_uri: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.oauth_completions += 1 })
+    }
+
+    fn fetch_playlists(token: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_fetches += 1 })
+    }
+
+    fn fetch_playlist_tracks(token: str, playlist_id: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_track_fetches += 1 })
+    }
+
+    fn refresh_token(client_id: str, refresh_token: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.oauth_completions += 0u64 })
+    }
+
+    fn is_running() -> bool {
+        std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.search_ready })
+    }
+
+    fn close() -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.search_closes += 1 })
+    }
+}
+
+/// `ui.Scene.input_with` wants the older command-returning update; adapt our `update`.
+priv fn on_cmds(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn ready_state() -> State {
+    let st = State {}
+    st.config = Config { client_id: "id", client_secret: "secret" }
+    st.account = player.AccountState.Ready
+    st.phase = Phase.Ready
+    st
+}
+
+test "typing a query and pressing Enter searches Spotify" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
+        r.search_ready = true
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        // Cmd+F moves focus to the search field, so typing lands in `query`.
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'd' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'a' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'f' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 't' } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.query == "daft"
+        assert st.phase is Phase.Ready
+        w.input_with(mut st, ui.Input.Key { key: .Enter }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        // Search is background now: Enter only starts it — the UI turn does not block.
+        assert st.searching
+        assert st.phase is Phase.Ready
+        assert st.tracks.len() == 0u64
+        let _ = w.step_with(st, mut sh, text, draw)
+        let poll_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll_cmds)
+        assert !st.searching
+        assert st.phase is Phase.Results
+        assert st.tracks.len() == 1u64
+        assert st.tracks[0].name == "One More Time"
+        assert st.tracks[0].artists == "Daft Punk"
+        // A second search starts a fresh generation on the worker.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.search_ready = true })
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Enter }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.searching
+        let poll2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll2)
+        assert st.phase is Phase.Results
+    }
+    let r = recorded(rec)
+    assert r.search_starts == 2u64
+    assert r.search_query == "daft"
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "a search for nothing shows a hint instead of calling Spotify" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let go_id = ui.key("root").child("shellwrap").child("shell").child("search").child("go").child("hit")
+        w.input_with(mut st, ui.Input.Activate { id: go_id }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.notice == "Type an artist, song, or album to search."
+        assert st.phase is Phase.Ready
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "an API error shows the failed screen with Spotify's message" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.search_fail = true
+        r.search_ready = true
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.query = "daft"
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let go_id = ui.key("root").child("shellwrap").child("shell").child("search").child("go").child("hit")
+        w.input_with(mut st, ui.Input.Activate { id: go_id }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.searching
+        assert st.phase is Phase.Ready
+        let poll_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll_cmds)
+        assert !st.searching
+        assert st.phase is Phase.Failed
+        assert st.error == "Spotify answered 401: Invalid access token"
+        // The failed card still draws.
+        let _ = w.step_with(st, mut sh, text, draw)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "clicking a result row queues the results and plays that track" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = sample_state("results")
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let row_id = ui.key("root").child("shellwrap").child("shell").child("results").index(0u64)
+        let .Some(row) = w.slab.shown.find(row_id) else { assert false; return }
+        let x = w.slab.shown.presented[row].x + 20.0
+        let y = w.slab.shown.presented[row].y + 20.0
+        w.input_with(mut st, ui.Input.Down { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.notice == ""
+        assert st.phase is Phase.Results
+    }
+    let r = recorded(rec)
+    assert r.queued.len() == 5u64
+    assert r.start == 0u64
+    assert r.queued[0] == "spotify:track:demo-1"
+    assert r.queued[4] == "spotify:track:demo-5"
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "transport buttons control the player" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = sample_state("results")
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let controls = ui.key("root").child("shellwrap").child("shell").child("nowwrap").child("nowbar").child("nowrow").child("controls")
+        w.input_with(mut st, ui.Input.Activate { id: controls.child("prev").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Activate { id: controls.child("play").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Activate { id: controls.child("next").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+    }
+    let r = recorded(rec)
+    assert r.prevs == 1u64
+    assert r.toggles == 1u64
+    assert r.nexts == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "closing the window shuts the player engine down" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = sample_state("results")
+        st.demo = false
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Quit, mut cmds)
+        assert st.engine_stopped
+    }
+    let r = recorded(rec)
+    assert r.shutdowns == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "a player failure is reported in the notice line" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.fail = true })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = sample_state("results")
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PlayTrack(0), mut cmds)
+        assert st.notice == "Player engine is not running."
+        assert st.phase is Phase.Results
+        // The notice line draws above the results.
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+    }
+    let r = recorded(rec)
+    assert r.queued.len() == 0u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "the sign-in card starts login and becomes ready when the account connects" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.snapshot = player.Snapshot { account: player.AccountState.NeedsLogin }
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = sample_state("signin")
+        // This fixture drives the real refresh path through the recording player.
+        st.demo = false
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let login_id = ui.key("root").child("shellwrap").child("shell").child("signin").child("scroll").child("center").child("card").child("actions").child("login").child("hit")
+        w.input_with(mut st, ui.Input.Activate { id: login_id }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.phase is Phase.SignIn
+        assert st.account is player.AccountState.SigningIn
+        // The pairing finishes: the engine reports Ready and a playing track; a Tick picks it up.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.snapshot.account = player.AccountState.Ready
+            r.snapshot.now = player.NowPlaying {
+                state: .Playing
+                name: "One More Time"
+                artist: "Daft Punk"
+                uri: "spotify:track:t1"
+                duration_ms: 320_000
+            }
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Tick, mut cmds)
+        assert st.phase is Phase.Ready
+        assert st.account is player.AccountState.Ready
+        assert st.now.name == "One More Time"
+        assert st.now.state is .Playing
+        let _ = w.step_with(st, mut sh, text, draw)
+        // A search now works and does not bounce back to the sign-in card.
+        st.query = "daft"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
+            r.search_ready = true
+        })
+        let cmds2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Search, mut cmds2)
+        assert st.searching
+        let poll_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll_cmds)
+        assert st.phase is Phase.Results
+    }
+    let r = recorded(rec)
+    assert r.logins == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "an engine failure puts the app on the sign-in card with the error" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.fail = true })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = State { config: Config { client_id: "id", client_secret: "secret" } }
+        st.account = player.AccountState.Ready
+        st.phase = Phase.Ready
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Tick, mut cmds)
+        assert st.phase is Phase.SignIn
+        assert st.account is player.AccountState.Failed
+        assert st.account_error == "Player engine is not running."
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "every sample screen draws in a headless scene" {
+    for mode in ["welcome", "signin", "signingin", "ready", "failed", "empty", "results"] {
+        let st = sample_state(mode)
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let k = w.step_with(st, mut sh, text, draw)
+        assert !(k is ui.engine.FrameKind.Idle)
+    }
+}
+
+test "wizard steps track credentials, key, binary and pairing" {
+    let st = State {}
+    let w0 = wizard_steps(st)
+    assert !w0.creds_done && !w0.key_done && !w0.binary_done && !w0.pair_done
+    st.config.client_id = "id"
+    st.config.client_secret = "secret"
+    // Typed-but-unsaved credentials do not count as done (their fields must stay visible).
+    assert !wizard_steps(st).creds_done
+    st.file_config = st.config.clone()
+    assert wizard_steps(st).creds_done
+    st.config.soloist_api_key = "spak_test"
+    assert !wizard_steps(st).key_done
+    st.soloist_key_saved = true
+    assert wizard_steps(st).key_done
+    st.soloist_version = "soloist 2.1.1.18"
+    assert wizard_steps(st).binary_done
+    st.account = player.AccountState.Ready
+    assert wizard_steps(st).pair_done
+}
+
+test "saving keys in the wizard writes the config and reconfigures the player" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.snapshot.account = player.AccountState.NeedsLogin
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/corti") catch { err => { let _ = err } }
+        std.sys.write_text("/home/tester/.config/corti/config", "client_id=old\nclient_secret=oldsecret\n") catch { err => { let _ = err } }
+        let st = sample_state("welcome")
+        st.demo = false
+        st.config = Config { client_id: "old", client_secret: "oldsecret" }
+        st.file_config = st.config.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ClientIdChanged("cid"), mut cmds)
+        update(mut st, move Msg.ClientSecretChanged("csecret"), mut cmds)
+        update(mut st, move Msg.SoloistKeyChanged("spak_test"), mut cmds)
+        // A tick before saving must not wipe the pasted/typed (unsaved) key by re-reading
+        // the on-disk config over it.
+        update(mut st, move Msg.Tick, mut cmds)
+        assert st.config.soloist_api_key == "spak_test"
+        update(mut st, move Msg.SaveCredentials, mut cmds)
+        assert st.notice == "Keys saved to ~/.config/corti/config."
+        let text = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
+        assert text.contains("client_id=cid")
+        assert text.contains("client_secret=csecret")
+        assert text.contains("soloist_api_key=spak_test")
+        // And a tick after saving keeps the saved key (now identical to the file).
+        update(mut st, move Msg.Tick, mut cmds)
+        assert st.config.soloist_api_key == "spak_test"
+        assert st.phase is Phase.SignIn
+    }
+    let r = recorded(rec)
+    assert r.reconfigures == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "tick adopts a config file edited while Corti is open" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/corti") catch { err => { let _ = err } }
+        std.sys.write_text("/home/tester/.config/corti/config", "client_id=file-id\nclient_secret=file-secret\nsoloist_api_key=file-key\n") catch { err => { let _ = err } }
+        let st = sample_state("welcome")
+        st.demo = false
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Tick, mut cmds)
+        assert st.config.client_id == "file-id"
+        assert st.config.soloist_api_key == "file-key"
+        assert st.phase is Phase.Ready
+    }
+    let r = recorded(rec)
+    assert r.reconfigures == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "artwork outcomes queue pixels for upload and clear pending" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.art_ready = true
+        r.art_outcome_uri = "spotify:track:t1"
+        r.art_outcome_px = ArtPixels { rgba: [255u8, 0u8, 0u8, 255u8], w: 1, h: 1 }
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.art_pending = ["spotify:track:t1"]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.art_outbox.len() == 1u64
+        assert st.art_outbox[0].uri == "spotify:track:t1"
+        assert st.art_outbox[0].px.w == 1u64
+        assert st.art_outbox[0].px.rgba.len() == 4u64
+        assert st.art_pending.len() == 0u64
+        // No host handle yet (headless): the drain keeps the job queued for a later turn.
+        provide { ui.WindowHost } {
+            drain_art_uploads(mut st, 0u64)
+        }
+        assert st.art_outbox.len() == 1u64
+        assert st.art.len() == 0u64
+        // Now-playing art triggers one background fetch, deduplicated while in flight.
+        st.now.uri = "spotify:track:now1"
+        st.now.art_url = "https://img.example/now.jpg"
+        maybe_fetch_now_art(mut st)
+        maybe_fetch_now_art(mut st)
+        assert st.art_pending.len() == 1u64
+        assert st.art_pending[0] == "spotify:track:now1"
+    }
+    let r = recorded(rec)
+    assert r.art_fetches == 1u64
+    assert r.art_fetch_uri == "spotify:track:now1"
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "switching tracks fills missing metadata from results so the bar never collapses" {
+    let rec = new_recorder()
+    // Engine right after a click: new URI known, metadata not yet.
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.snapshot.now = player.NowPlaying { state: .Playing, uri: "spotify:track:t1" }
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PlayTrack(0), mut cmds)
+        assert st.now.uri == "spotify:track:t1"
+        assert st.now.name == "One More Time"
+        assert st.now.artist == "Daft Punk"
+        assert st.now.duration_ms == 320_000u64
+        assert st.now.state is .Playing
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "snapshot with empty metadata keeps the previous track title" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.now = player.NowPlaying {
+            state: .Playing
+            name: "One More Time"
+            artist: "Daft Punk"
+            album: "Discovery"
+            uri: "spotify:track:t1"
+            duration_ms: 320_000
+            position_ms: 47_000
+        }
+        apply_snapshot(mut st, player.Snapshot {
+            account: .Ready
+            now: player.NowPlaying {
+                state: .Playing
+                name: ""
+                artist: ""
+                album: ""
+                uri: "spotify:track:t1"
+                duration_ms: 0
+                position_ms: 0
+            }
+        })
+        assert st.now.name == "One More Time"
+        assert st.now.artist == "Daft Punk"
+        assert st.now.duration_ms == 320_000u64
+    }
+}
+
+test "tabs switch with the header messages" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TabPlaylists, mut cmds)
+        assert st.tab is Tab.Playlists
+        update(mut st, move Msg.TabHistory, mut cmds)
+        assert st.tab is Tab.History
+        update(mut st, move Msg.TabSearch, mut cmds)
+        assert st.tab is Tab.Search
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "history records played tracks newest first and deduplicates" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:1", duration_ms: 1000 }
+        apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
+        st.now = player.NowPlaying { state: .Playing, name: "Two", artist: "B", album: "Y", uri: "spotify:track:2", duration_ms: 2000 }
+        apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
+        assert st.history.len() == 2u64
+        assert st.history[0].uri == "spotify:track:2"
+        assert st.history[1].uri == "spotify:track:1"
+        // Replaying track 1 moves it to the front without duplicating.
+        st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:1", duration_ms: 1000 }
+        apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
+        assert st.history.len() == 2u64
+        assert st.history[0].uri == "spotify:track:1"
+        assert (std.sys.Fs.exists(history_path()) ?? false)
+    }
+}
+
+test "PKCE challenge matches the RFC 7636 test vector" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert spotify.pkce_challenge(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "redirect port parses loopback URIs" {
+    assert redirect_port("http://127.0.0.1:8898/login") == 8898u64
+    assert redirect_port("http://127.0.0.1:9000/cb?x=1") == 9000u64
+    assert redirect_port("https://example.com/cb") == 8898u64
+}
+
+test "oauth completion outcome fills playlists and saves the user token" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.one_outcome = .Some(SearchOutcome {
+            kind: 4
+            generation: 1
+            playlists: [spotify.Playlist { id: "p1", name: "Focus", uri: "spotify:playlist:p1", track_count: 3, owner: "me" }]
+            user_token: .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        })
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.playlists_loading = true
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.playlists_loading
+        // Liked Songs is prepended as a synthetic entry, then the fetched playlists.
+        assert st.playlists.len() == 2u64
+        assert st.playlists[0].name == "Liked Songs"
+        assert st.playlists[0].id == spotify.LIKED_PLAYLIST_ID
+        assert st.playlists[1].name == "Focus"
+        assert st.playlists[1].track_count == 3u64
+        assert st.user_token is .Some(_)
+        assert (std.sys.Fs.exists(user_token_path()) ?? false)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "liked songs count and scope flag come from the library outcome" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.one_outcome = .Some(SearchOutcome {
+            kind: 2
+            generation: 1
+            playlists: [spotify.Playlist { id: "p1", name: "Focus", uri: "spotify:playlist:p1", track_count: 42, owner: "me" }]
+            liked_total: 128
+            liked_error: .Some(spotify.Error.Api { status: 403u16, message: "Insufficient client scope" })
+        })
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.playlists_loading = true
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.playlists.len() == 2u64
+        assert st.playlists[0].id == spotify.LIKED_PLAYLIST_ID
+        assert st.playlists[0].track_count == 128u64
+        assert st.liked_auth_needed
+        assert st.playlists[1].track_count == 42u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "playlist tracks outcome fills the open playlist" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.one_outcome = .Some(SearchOutcome {
+            kind: 3
+            generation: 1
+            tracks: [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
+        })
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "Focus", loading: true }]
+        st.active_tab = .Some(0)
+        st.pending_playlist_id = "p1"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.tabs[0].loading
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].tracks[0].name == "One More Time"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "every tab draws headlessly" {
+    for tab in [Tab.Search, Tab.Playlists, Tab.History] {
+        let st = sample_state("results")
+        st.tab = tab
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let k = w.step_with(st, mut sh, text, draw)
+        assert !(k is ui.engine.FrameKind.Idle)
+    }
+}
+
+test "seek and volume messages update the player and clamp" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.now = player.NowPlaying { state: .Playing, name: "Song", uri: "spotify:track:t1", duration_ms: 200_000, position_ms: 0, volume: 40 }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SeekTo(60_000), mut cmds)
+        assert st.now.position_ms == 60_000u64
+        // Past the end clamps to the duration.
+        update(mut st, move Msg.SeekTo(999_999), mut cmds)
+        assert st.now.position_ms == 200_000u64
+        update(mut st, move Msg.VolumeSet(150), mut cmds)
+        assert st.now.volume == 100u64
+        update(mut st, move Msg.VolumeSet(35), mut cmds)
+        assert st.now.volume == 35u64
+    }
+    let r = recorded(rec)
+    assert r.seeks == 2u64
+    assert r.seek_ms == 200_000u64
+    assert r.volumes == 2u64
+    assert r.volume_set == 35u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "command palette opens, filters commands and runs the first match" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        assert st.palette_open
+        assert palette_actions(st).len() >= 5u64
+        update(mut st, move Msg.PaletteQueryChanged("hist"), mut cmds)
+        let acts = palette_actions(st)
+        assert acts.len() == 1u64
+        assert acts[0].code == 2u64
+        update(mut st, move Msg.PaletteRun, mut cmds)
+        assert !st.palette_open
+        assert st.tab is Tab.History
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteClose, mut cmds)
+        assert !st.palette_open
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "palette overlay draws headlessly" {
+    let st = sample_state("results")
+    st.palette_open = true
+    let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let k = w.step_with(st, mut sh, text, draw)
+    assert !(k is ui.engine.FrameKind.Idle)
+}
+
+test "hash_text is stable and distributes short ids" {
+    assert hash_text("") == 7u64
+    assert hash_text("demo-1") == hash_text("demo-1")
+    let a = hash_text("demo-1")
+    let b = hash_text("demo-2")
+    assert a != b
+    assert a % 10u64 < 10u64
+}
+
+test "durations format as minutes and seconds" {
+    assert format_duration(0) == "0:00"
+    assert format_duration(9) == "0:09"
+    assert format_duration(59) == "0:59"
+    assert format_duration(60) == "1:00"
+    assert format_duration(200) == "3:20"
+    assert format_duration(3_600) == "60:00"
+}
+
+test "truncate keeps short text and cuts long text on a character boundary" {
+    assert truncate("hello", 10u64) == "hello"
+    assert truncate("hello", 5u64) == "hello"
+    assert truncate("hello world", 8u64) == "hello wo…"
+    // "é" is two bytes: cutting at byte 1 must back up to a boundary instead of trapping.
+    assert truncate("é!", 1u64) == "…"
+    assert truncate("é!", 2u64) == "é…"
+}

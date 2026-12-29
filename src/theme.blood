@@ -1,0 +1,91 @@
+/// Corti's flat palette: solid dark surfaces, one accent, no decoration.
+namespace corti
+
+pub struct Palette {
+    /// Titlebar / outer window shell color (OpenCode's gray band over the black content).
+    pub chrome: ui.Color
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub elevated: ui.Color
+    pub inset: ui.Color
+    pub hover: ui.Color
+    pub pressed: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub accent_soft: ui.Color
+    pub on_accent: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+}
+
+pub fn Palette.dark() -> Palette {
+    Palette {
+        chrome: ui.Color.from_rgb(0x18181bu32, 1.0)
+        bg: ui.Color.from_rgb(0x101014u32, 1.0)
+        surface: ui.Color.from_rgb(0x17171cu32, 1.0)
+        elevated: ui.Color.from_rgb(0x1e1e26u32, 1.0)
+        inset: ui.Color.from_rgb(0x0b0b10u32, 1.0)
+        hover: ui.Color.from_rgb(0x1e1e26u32, 1.0)
+        pressed: ui.Color.from_rgb(0x262633u32, 1.0)
+        line: ui.Color.from_rgb(0x26262eu32, 1.0)
+        text: ui.Color.from_rgb(0xf5f5f7u32, 1.0)
+        muted: ui.Color.from_rgb(0xa7a7b2u32, 1.0)
+        subtle: ui.Color.from_rgb(0x74747fu32, 1.0)
+        accent: ui.Color.from_rgb(0x1ed760u32, 1.0)
+        accent_hover: ui.Color.from_rgb(0x3be477u32, 1.0)
+        accent_pressed: ui.Color.from_rgb(0x17b34fu32, 1.0)
+        accent_soft: ui.Color.from_rgb(0x123524u32, 1.0)
+        on_accent: ui.Color.from_rgb(0x04140au32, 1.0)
+        danger: ui.Color.from_rgb(0xf87171u32, 1.0)
+        danger_soft: ui.Color.from_rgb(0x33191du32, 1.0)
+    }
+}
+
+/// The blood theme (Corti's dev default): the same flat chrome with #cf1020 in place of
+/// Spotify green. `CORTI_THEME=green` selects `Palette.dark()` instead.
+pub fn Palette.blood() -> Palette {
+    Palette {
+        // OpenCode-style neutral chrome: gray titlebar over a black rounded content shell,
+        // with the crimson accent reserved for controls/highlights.
+        chrome: ui.Color.from_rgb(0x1b1b1eu32, 1.0)
+        bg: ui.Color.from_rgb(0x0d0d0fu32, 1.0)
+        surface: ui.Color.from_rgb(0x17171au32, 1.0)
+        elevated: ui.Color.from_rgb(0x27272bu32, 1.0)
+        inset: ui.Color.from_rgb(0x0a0a0cu32, 1.0)
+        hover: ui.Color.from_rgb(0x212125u32, 1.0)
+        pressed: ui.Color.from_rgb(0x2c2c31u32, 1.0)
+        line: ui.Color.from_rgb(0x2e2e34u32, 1.0)
+        text: ui.Color.from_rgb(0xf5f5f7u32, 1.0)
+        muted: ui.Color.from_rgb(0xa1a1a9u32, 1.0)
+        subtle: ui.Color.from_rgb(0x70707au32, 1.0)
+        accent: ui.Color.from_rgb(0xcf1020u32, 1.0)
+        accent_hover: ui.Color.from_rgb(0xe61a2bu32, 1.0)
+        accent_pressed: ui.Color.from_rgb(0xa30b18u32, 1.0)
+        accent_soft: ui.Color.from_rgb(0x3a0d12u32, 1.0)
+        on_accent: ui.Color.from_rgb(0xffffffffu32, 1.0)
+        danger: ui.Color.from_rgb(0xff8a8au32, 1.0)
+        danger_soft: ui.Color.from_rgb(0x3a1418u32, 1.0)
+    }
+}
+
+/// One flat cover color per track id. Solid on purpose: pattern over decoration.
+pub fn cover_color(seed: u64) -> ui.Color {
+    let rgb: u32 = match seed % 10u64 {
+        0 => 0x197a52u32
+        1 => 0x6d4ac8u32
+        2 => 0xc75b39u32
+        3 => 0x2f6fedu32
+        4 => 0xc24b78u32
+        5 => 0x2a9d8fu32
+        6 => 0xb07d2bu32
+        7 => 0x4a6fa5u32
+        8 => 0xa84a5au32
+        _ => 0x5a7d5au32
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}

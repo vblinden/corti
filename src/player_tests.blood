@@ -1,0 +1,72 @@
+/// Pure tests for mapping the player engine's status into the app's snapshot.
+namespace corti
+
+test "engine status needs_login maps to the sign-in screen state" {
+    let snap = player.snapshot_from_status(engine.Status {
+        auth: "needs_login"
+        playback: "stopped"
+    })
+    assert snap.account is .NeedsLogin
+    assert snap.error == ""
+    assert snap.now.state is .Stopped
+    assert snap.now.name == ""
+}
+
+test "engine status logging_in and connecting both mean signing in" {
+    let a = player.snapshot_from_status(engine.Status { auth: "logging_in" })
+    assert a.account is .SigningIn
+    let b = player.snapshot_from_status(engine.Status { auth: "connecting" })
+    assert b.account is .SigningIn
+}
+
+test "engine status ready and playing maps the whole track" {
+    let snap = player.snapshot_from_status(engine.Status {
+        auth: "ready"
+        playback: "playing"
+        uri: "spotify:track:t1"
+        name: "One More Time"
+        artist: "Daft Punk"
+        album: "Discovery"
+        duration_ms: 320_000
+        position_ms: 47_000
+        art_url: "https://img.example/64.jpg"
+    })
+    assert snap.account is .Ready
+    assert snap.error == ""
+    assert snap.now.state is .Playing
+    assert snap.now.uri == "spotify:track:t1"
+    assert snap.now.name == "One More Time"
+    assert snap.now.artist == "Daft Punk"
+    assert snap.now.album == "Discovery"
+    assert snap.now.duration_ms == 320_000u64
+    assert snap.now.position_ms == 47_000u64
+    assert snap.now.art_url == "https://img.example/64.jpg"
+}
+
+test "engine status paused maps to paused playback" {
+    let snap = player.snapshot_from_status(engine.Status { auth: "ready", playback: "paused", name: "Some Song" })
+    assert snap.now.state is .Paused
+    assert snap.now.name == "Some Song"
+}
+
+test "engine status error carries the message" {
+    let snap = player.snapshot_from_status(engine.Status {
+        auth: "error"
+        error: "Sign-in failed: invalid_client"
+    })
+    assert snap.account is .Failed
+    assert snap.error == "Sign-in failed: invalid_client"
+}
+
+test "unknown engine status strings fall back safely" {
+    let snap = player.snapshot_from_status(engine.Status { auth: "weird", playback: "weird" })
+    assert snap.account is .NeedsLogin
+    assert snap.now.state is .Stopped
+}
+
+test "engine address parsing builds a base url" {
+    assert engine.parse_base("127.0.0.1:41234") == "http://127.0.0.1:41234"
+    assert engine.parse_base("  127.0.0.1:41234\n") == "http://127.0.0.1:41234"
+    assert engine.parse_base("http://127.0.0.1:41234") == "http://127.0.0.1:41234"
+    assert engine.parse_base("") == ""
+}

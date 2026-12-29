@@ -1,0 +1,534 @@
+/// Spotify Web API: an app access token (Client Credentials flow) and track search.
+///
+/// `fetch_token` posts `grant_type=client_credentials` to `accounts.spotify.com`; `search_tracks`
+/// calls `GET /v1/search?type=track` with that bearer token. Both fail with `Error`, which carries
+/// a human-readable `message`.
+namespace corti.spotify
+
+pub struct Credentials {
+    pub client_id: str
+    pub client_secret: str
+}
+
+/// A Client Credentials access token and the monotonic clock reading when it expires.
+pub struct Token {
+    pub access_token: str
+    pub expires_at_ns: u64
+}
+
+pub fn Token.is_expired(t: Token, now_ns: u64) -> bool {
+    now_ns >= t.expires_at_ns
+}
+
+/// One track shown in the results list.
+pub struct Track {
+    pub id: str
+    pub name: str
+    pub artists: str
+    pub album: str
+    pub duration_ms: u64
+    pub uri: str
+    /// Smallest album image at least 64px wide (bandwidth-friendly for tiles), "" if none.
+    pub art_url: str = ""
+}
+
+pub enum Error {
+    Network
+    Request
+    Api { status: u16, message: str }
+    Decode
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Network => "Could not reach Spotify. Check your connection and try again."
+        .Request => "Corti could not build the request to Spotify."
+        .Api { status, message } => if message.len() > 0 {
+            "Spotify answered $status: $message"
+        } else {
+            "Spotify answered with error $status."
+        }
+        .Decode => "Spotify sent a response Corti could not read."
+    }
+}
+
+const TOKEN_URL: str = "https://accounts.spotify.com/api/token"
+/// Personal-tier Spotify apps (the default for newly created apps) cap `/v1/search` at
+/// `limit=10` per request — larger values fail with `400 Invalid limit`. Page through
+/// 10 results at a time, up to the 30 the UI was built around.
+const SEARCH_URL: str = "https://api.spotify.com/v1/search?type=track&limit=10&offset="
+const SEARCH_PAGE_SIZE: u64 = 10
+const SEARCH_MAX_PAGES: u64 = 3
+const MAX_BODY_BYTES: u64 = 2_000_000u64
+/// Expire cached tokens two minutes early so a request never races the real expiry.
+const TOKEN_EARLY_NS: u64 = 120_000_000_000u64
+
+@derive(std.Json)
+priv struct TokenBody {
+    access_token: str
+    expires_in: u64 = 3600
+}
+
+@derive(std.Json)
+priv struct ArtistName { name: str }
+
+@derive(std.Json)
+priv struct ApiImage {
+    url: str
+    width: u64 = 0
+    height: u64 = 0
+}
+
+@derive(std.Json)
+priv struct AlbumName {
+    name: str = ""
+    images: Vec<ApiImage> = []
+}
+
+@derive(std.Json)
+priv struct ApiTrack {
+    id: str = ""
+    name: str = ""
+    uri: str = ""
+    duration_ms: u64 = 0
+    artists: Vec<ArtistName> = []
+    album: AlbumName = AlbumName {}
+}
+
+@derive(std.Json)
+priv struct TracksPage { items: Vec<ApiTrack> = [] }
+
+@derive(std.Json)
+priv struct SearchBody { tracks: TracksPage }
+
+/// Web API errors: `{"error":{"status":401,"message":"Invalid access token"}}`
+@derive(std.Json)
+priv struct ErrorDetail { message: str = "" }
+
+@derive(std.Json)
+priv struct ErrorEnvelope { error: ErrorDetail }
+
+/// Accounts (OAuth) errors: `{"error":"invalid_client","error_description":"Invalid client"}`
+@derive(std.Json)
+priv struct OAuthErrorBody {
+    error: str = ""
+    error_description: str = ""
+}
+
+priv fn timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 4_000, headers_ms: 8_000, total_ms: 10_000, idle_ms: 8_000 }
+}
+
+/// The most useful message inside a Spotify error body, or `""` when there is none.
+priv fn api_error_message(resp: http.ClientResponse) -> str {
+    let api: ErrorEnvelope = std.json.decode_bytes<ErrorEnvelope>(resp.body.view_of()) catch {
+        std.json.Bad { .. } => ErrorEnvelope { error: ErrorDetail {} }
+    }
+    if api.error.message.len() > 0 { return api.error.message }
+    let oauth: OAuthErrorBody = std.json.decode_bytes<OAuthErrorBody>(resp.body.view_of()) catch {
+        std.json.Bad { .. } => OAuthErrorBody {}
+    }
+    if oauth.error_description.len() > 0 { return oauth.error_description }
+    move oauth.error
+}
+
+/// Requests a Client Credentials token. The token is valid for `expires_in` seconds minus a
+/// two-minute safety margin.
+pub fn fetch_token(creds: Credentials) -> Token needs { http.Client, std.sys.Clock } fails { Error } {
+    let pair = "${creds.client_id}:${creds.client_secret}"
+    let basic = std.enc.base64_str(pair, .Standard)
+    let req = http.ClientRequest.post(TOKEN_URL)
+    req = req.with_header("Authorization", "Basic $basic") ?? fail Error.Request
+    req = req.with_header("Content-Type", "application/x-www-form-urlencoded") ?? fail Error.Request
+    req = req.with_text_body("grant_type=client_credentials")
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch {
+        err => { let _ = err; fail .Network }
+    }
+    if resp.status != 200u16 {
+        fail .Api { status: resp.status, message: api_error_message(resp) }
+    }
+    let body: TokenBody = std.json.decode_bytes<TokenBody>(resp.body.view_of()) catch {
+        err => { let _ = err; fail .Decode }
+    }
+    if body.access_token.len() == 0 { fail .Decode }
+    let lifetime_ns = body.expires_in * 1_000_000_000u64
+    let valid_ns = if lifetime_ns > TOKEN_EARLY_NS { lifetime_ns - TOKEN_EARLY_NS } else { 0u64 }
+    Token { access_token: move body.access_token, expires_at_ns: std.sys.Clock.now() + valid_ns }
+}
+
+/// Searches the Spotify catalogue for tracks matching `query`: pages of 10 (the
+/// Personal-tier limit), up to 30 results, stopping at the first short page. A failure on a
+/// later page returns the results gathered so far; a failure on the first page propagates.
+pub fn search_tracks(token: str, query: str) -> Vec<Track> needs { http.Client } fails { Error } {
+    let out: Vec<Track> = []
+    let offset: u64 = 0
+    let page_index: u64 = 0
+    while page_index < SEARCH_MAX_PAGES {
+        let page = search_page(token, query, offset) catch {
+            err => {
+                if out.len() > 0 { return out }
+                fail err
+            }
+        }
+        let page_len = page.len()
+        for t in move page { out.push(t) }
+        if page_len < SEARCH_PAGE_SIZE { return out }
+        offset += SEARCH_PAGE_SIZE
+        page_index += 1
+    }
+    out
+}
+
+/// One `/v1/search` page at `offset`.
+priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { http.Client } fails { Error } {
+    let url: str = "${SEARCH_URL}${offset}&q="
+    std.url.encode_component(mut url, query)
+    let req = http.ClientRequest.get(url)
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch {
+        err => { let _ = err; fail .Network }
+    }
+    if resp.status != 200u16 {
+        fail .Api { status: resp.status, message: api_error_message(resp) }
+    }
+    let body: SearchBody = std.json.decode_bytes<SearchBody>(resp.body.view_of()) catch {
+        err => { let _ = err; fail .Decode }
+    }
+    let out: Vec<Track> = []
+    for t in move body.tracks.items {
+        out.push(track_from_api(t))
+    }
+    move out
+}
+
+/// Maps one Web API track object into the app's Track (artist join, smallest album art
+/// at least 64px wide, falling back to the largest available when none reach 64px).
+priv fn track_from_api(move t: ApiTrack) -> Track {
+    let artists: str = ""
+    let first = true
+    for a in t.artists {
+        if !first { artists.push(", ") }
+        artists.push(a.name)
+        first = false
+    }
+    let art_url: str = ""
+    let best_w: u64 = 0
+    for img in t.album.images {
+        if img.width >= 64u64 && (best_w == 0u64 || img.width < best_w) {
+            art_url = img.url.clone()
+            best_w = img.width
+        }
+    }
+    if art_url.len() == 0 {
+        let largest_w: u64 = 0
+        for img in t.album.images {
+            if img.width > largest_w {
+                art_url = img.url.clone()
+                largest_w = img.width
+            }
+        }
+    }
+    Track {
+        id: t.id
+        name: t.name
+        artists: move artists
+        album: t.album.name
+        duration_ms: t.duration_ms
+        uri: t.uri
+        art_url
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// User authorization (PKCE) and library: playlists and their tracks
+// ---------------------------------------------------------------------------------------------
+
+/// A Spotify user access token from the Authorization Code + PKCE flow.
+@derive(std.Json)
+pub struct UserToken {
+    pub access_token: str
+    pub refresh_token: str = ""
+    pub expires_at_ns: u64 = 0
+}
+
+/// One-time PKCE authorization code exchange request.
+pub struct CodeExchange {
+    pub client_id: str
+    pub code: str
+    pub verifier: str
+    pub redirect_uri: str
+}
+
+/// One playlist in the user's library.
+pub struct Playlist {
+    pub id: str
+    pub name: str
+    pub uri: str = ""
+    pub track_count: u64 = 0
+    pub owner: str = ""
+}
+
+const AUTHORIZE_URL: str = "https://accounts.spotify.com/authorize"
+const ME_PLAYLISTS_URL: str = "https://api.spotify.com/v1/me/playlists?limit=50&offset="
+const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read"
+
+/// A fresh PKCE code verifier (86 chars, base64url of 64 random bytes).
+pub fn pkce_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(64)?
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+/// S256 code challenge for a verifier: base64url(SHA-256(verifier)), unpadded.
+pub fn pkce_challenge(verifier: str) -> str {
+    let bytes = std.bytes.of_str(verifier)
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// The browser URL that asks the user to approve playlist access and redirects back to
+/// `redirect_uri` with a one-time code.
+pub fn auth_url(client_id: str, redirect_uri: str, challenge: str) -> str {
+    let url: str = "${AUTHORIZE_URL}?response_type=code&client_id="
+    std.url.encode_component(mut url, client_id)
+    url.push("&redirect_uri=")
+    std.url.encode_component(mut url, redirect_uri)
+    url.push("&scope=")
+    std.url.encode_component(mut url, AUTH_SCOPES)
+    url.push("&code_challenge_method=S256&code_challenge=")
+    std.url.encode_component(mut url, challenge)
+    url
+}
+
+@derive(std.Json)
+priv struct UserTokenBody {
+    access_token: str = ""
+    refresh_token: str = ""
+    expires_in: u64 = 3600
+}
+
+priv fn user_token_from_body(move body: UserTokenBody) -> UserToken needs { std.sys.Clock } {
+    let lifetime_ns = body.expires_in * 1_000_000_000u64
+    let valid_ns = if lifetime_ns > TOKEN_EARLY_NS { lifetime_ns - TOKEN_EARLY_NS } else { 0u64 }
+    UserToken { access_token: move body.access_token, refresh_token: move body.refresh_token, expires_at_ns: std.sys.Clock.now() + valid_ns }
+}
+
+/// Exchanges the one-time authorization code (plus the PKCE verifier) for user tokens.
+pub fn exchange_code(exchange: CodeExchange) -> UserToken needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: str = "grant_type=authorization_code&client_id="
+    std.url.encode_component(mut body, exchange.client_id)
+    body.push("&code=")
+    std.url.encode_component(mut body, exchange.code)
+    body.push("&redirect_uri=")
+    std.url.encode_component(mut body, exchange.redirect_uri)
+    body.push("&code_verifier=")
+    std.url.encode_component(mut body, exchange.verifier)
+    let req = http.ClientRequest.post(TOKEN_URL)
+    req = req.with_header("Content-Type", "application/x-www-form-urlencoded") ?? fail Error.Request
+    req = req.with_text_body(body)
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let decoded: UserTokenBody = std.json.decode_bytes<UserTokenBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    if decoded.access_token.len() == 0 { fail .Decode }
+    user_token_from_body(decoded)
+}
+
+/// Refreshes an access token from a stored refresh token.
+pub fn refresh_user_token(client_id: str, refresh_token: str) -> UserToken needs { http.Client, std.sys.Clock } fails { Error } {
+    let body: str = "grant_type=refresh_token&client_id="
+    std.url.encode_component(mut body, client_id)
+    body.push("&refresh_token=")
+    std.url.encode_component(mut body, refresh_token)
+    let req = http.ClientRequest.post(TOKEN_URL)
+    req = req.with_header("Content-Type", "application/x-www-form-urlencoded") ?? fail Error.Request
+    req = req.with_text_body(body)
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let decoded: UserTokenBody = std.json.decode_bytes<UserTokenBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    if decoded.access_token.len() == 0 { fail .Decode }
+    user_token_from_body(decoded)
+}
+
+@derive(std.Json)
+priv struct PlaylistOwner {
+    display_name: str = ""
+}
+
+@derive(std.Json, Copy)
+priv struct PlaylistTracksInfo {
+    total: u64 = 0
+}
+
+@derive(std.Json, Copy)
+priv struct PlaylistItemsInfo {
+    total: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ApiPlaylist {
+    id: str = ""
+    name: str = ""
+    uri: str = ""
+    /// Legacy (`tracks.total`); the 2026 API renamed this to `items.total`.
+    tracks: PlaylistTracksInfo = PlaylistTracksInfo {}
+    items: PlaylistItemsInfo = PlaylistItemsInfo {}
+    owner: PlaylistOwner = PlaylistOwner {}
+}
+
+@derive(std.Json)
+priv struct PlaylistsPage {
+    items: Vec<ApiPlaylist> = []
+}
+
+/// Fetches the signed-in user's playlists, paging 50 at a time (capped at 200).
+pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails { Error } {
+    let out: Vec<Playlist> = []
+    let offset: u64 = 0
+    let pages: u64 = 0
+    while pages < 4u64 {
+        let url = "${ME_PLAYLISTS_URL}${offset}"
+        let req = http.ClientRequest.get(url)
+        req = req.with_bearer(token) ?? fail Error.Request
+        req = req.with_header("Accept", "application/json") ?? fail Error.Request
+        req = req.with_timeout(timeout())
+        req = req.with_max_response_bytes(MAX_BODY_BYTES)
+        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+        if resp.status != 200u16 {
+            if out.len() > 0 { return out }
+            fail .Api { status: resp.status, message: api_error_message(resp) }
+        }
+        let page: PlaylistsPage = std.json.decode_bytes<PlaylistsPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+        let count = page.items.len()
+        for p in move page.items {
+            // 2026 API: `items.total`; older responses carry `tracks.total`.
+            let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
+            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name })
+        }
+        if count < 50u64 { return out }
+        offset += 50u64
+        pages += 1u64
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct PlaylistEntry {
+    track: Option<ApiTrack> = .None
+    item: Option<ApiTrack> = .None
+}
+
+@derive(std.Json)
+priv struct PlaylistItemsPage {
+    items: Vec<PlaylistEntry> = []
+}
+
+/// Synthetic playlist id for the user's Liked Songs (Web API `/v1/me/tracks`).
+pub const LIKED_PLAYLIST_ID: str = "__liked__"
+
+@derive(std.Json)
+priv struct LikedPage {
+    items: Vec<PlaylistEntry> = []
+    total: u64 = 0
+}
+
+/// The number of Liked Songs in `/v1/me/tracks` (needs the `user-library-read` scope).
+pub fn fetch_liked_total(token: str) -> u64 needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.get("https://api.spotify.com/v1/me/tracks?limit=1&offset=0")
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let page: LikedPage = std.json.decode_bytes<LikedPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    page.total
+}
+
+/// Fetches the user's Liked Songs as tracks (pages of 50, capped at 300).
+pub fn fetch_liked_tracks(token: str) -> Vec<Track> needs { http.Client } fails { Error } {
+    let out: Vec<Track> = []
+    let offset: u64 = 0
+    let pages: u64 = 0
+    while pages < 6u64 {
+        let req = http.ClientRequest.get("https://api.spotify.com/v1/me/tracks?limit=50&offset=${offset}")
+        req = req.with_bearer(token) ?? fail Error.Request
+        req = req.with_header("Accept", "application/json") ?? fail Error.Request
+        req = req.with_timeout(timeout())
+        req = req.with_max_response_bytes(MAX_BODY_BYTES)
+        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+        if resp.status != 200u16 {
+            if out.len() > 0 { return out }
+            fail .Api { status: resp.status, message: api_error_message(resp) }
+        }
+        let page: LikedPage = std.json.decode_bytes<LikedPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+        let count = page.items.len()
+        for entry in move page.items {
+            match entry.track {
+                .Some(t) => { out.push(track_from_api(t)) }
+                .None => match entry.item {
+                    .Some(t) => { out.push(track_from_api(t)) }
+                    .None => {}
+                }
+            }
+        }
+        if count < 50u64 { return out }
+        offset += 50u64
+        pages += 1u64
+    }
+    out
+}
+
+/// Fetches a playlist's tracks (pages of 100, capped at 300). Handles the current
+/// `/items` response (each entry's `item` or `track`) and falls back to legacy `/tracks`.
+/// The synthetic liked-songs id routes to `/v1/me/tracks`.
+pub fn fetch_playlist_tracks(token: str, playlist_id: str) -> Vec<Track> needs { http.Client } fails { Error } {
+    if playlist_id == LIKED_PLAYLIST_ID { return fetch_liked_tracks(token)? }
+    let out: Vec<Track> = []
+    let offset: u64 = 0
+    let pages: u64 = 0
+    let use_items = true
+    while pages < 3u64 {
+        let url = if use_items {
+            "https://api.spotify.com/v1/playlists/${playlist_id}/items?limit=100&offset=${offset}"
+        } else {
+            "https://api.spotify.com/v1/playlists/${playlist_id}/tracks?limit=100&offset=${offset}"
+        }
+        let req = http.ClientRequest.get(url)
+        req = req.with_bearer(token) ?? fail Error.Request
+        req = req.with_header("Accept", "application/json") ?? fail Error.Request
+        req = req.with_timeout(timeout())
+        req = req.with_max_response_bytes(MAX_BODY_BYTES)
+        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+        if resp.status == 404u16 && use_items && pages == 0u64 {
+            use_items = false
+            continue
+        }
+        if resp.status != 200u16 {
+            if out.len() > 0 { return out }
+            fail .Api { status: resp.status, message: api_error_message(resp) }
+        }
+        let page: PlaylistItemsPage = std.json.decode_bytes<PlaylistItemsPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+        let count = page.items.len()
+        for entry in move page.items {
+            match entry.item {
+                .Some(t) => { out.push(track_from_api(t)) }
+                .None => match entry.track {
+                    .Some(t) => { out.push(track_from_api(t)) }
+                    .None => {}
+                }
+            }
+        }
+        if count < 100u64 { return out }
+        offset += 100u64
+        pages += 1u64
+    }
+    out
+}

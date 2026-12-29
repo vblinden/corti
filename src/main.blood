@@ -1,0 +1,43 @@
+/// Entry point: hands the app the window host, the HTTP/host services, the built-in player
+/// engine and the background search worker, then runs one window. The engine settings live in
+/// a shared cell held by the player layer, so onboarding saves can update them (via
+/// `Player.reconfigure`) without a restart. The search worker is a long-lived forked loop
+/// (joined when the window closes) so search HTTP never blocks the UI thread.
+namespace corti
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, http.Client.Host } {
+        let player_cfg = engine_config(config_load())
+        let cell = std.sync.Shared.new_mutex<corti.engine.Config>(player_cfg)
+        let (tx, rx) = make_search_channels()
+        let inner = make_search_inner(move tx)
+        let cache_dir = art_cache_dir()
+        scope {
+            let worker_task = fork { search_worker_loop(rx, inner.share(), cache_dir) }
+            provide { player.Player.Engine(cell), SearchWorker.Live(inner) } {
+                let runner = ui.app.Runner.open<Win, Msg>()
+                defer runner.close()
+                let state = boot()
+                while runner.next(mut state, shell, draw_window, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
+                    drain_art_uploads(mut state, runner.window_handle(.Main))
+                }
+                // Closing the window via the traffic lights ends the runner loop without
+                // delivering Msg.Quit, so shut the engine (and Soloist) down here too —
+                // otherwise music keeps playing with no app window. Guarded to match Quit:
+                // demo/no-credentials never started an engine, and Quit may have done it.
+                if !state.demo && state.config.is_complete() && !state.engine_stopped {
+                    player.Player.shutdown() catch { err => { let _ = err } }
+                }
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move worker_task)
+            std.sync.Channel.release(move rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
+        }
+        std.sync.Shared.release_mutex<corti.engine.Config>(move cell)
+    }
+    0u8
+}

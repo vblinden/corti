@@ -1,0 +1,183 @@
+/// Playback: what the app asks of whatever plays music, and the built-in engine layer.
+///
+/// `Player` is the seam. The app depends on `needs { player.Player }`; `Player.Engine` drives
+/// `corti-engine` (Rust, which runs Spotify's official Soloist player locally — no Spotify
+/// desktop app needed), and tests swap in an in-memory recording layer.
+namespace corti.player
+
+@derive(Copy, Eq, Show) pub enum PlaybackState { Stopped, Playing, Paused }
+
+@derive(Copy, Eq, Show) pub enum AccountState { NeedsLogin, SigningIn, Ready, Failed }
+
+pub struct NowPlaying {
+    pub state: PlaybackState = .Stopped
+    pub name: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub uri: str = ""
+    pub duration_ms: u64 = 0
+    pub position_ms: u64 = 0
+    /// Output volume 0-100.
+    pub volume: u64 = 40
+    pub art_url: str = ""
+}
+
+/// One reading of the player: account state, any error, and what is playing.
+pub struct Snapshot {
+    pub account: AccountState = .NeedsLogin
+    pub error: str = ""
+    pub now: NowPlaying = NowPlaying {}
+    /// Onboarding diagnostics from the engine: the installed Soloist build ("" if none ran),
+    /// its expiry in days (0 = unknown), and whether its API key is saved.
+    pub soloist_version: str = ""
+    pub soloist_expiry_days: u64 = 0
+    pub soloist_key_saved: bool = false
+}
+
+pub struct PlayerError {
+    pub message: str
+}
+
+/// A captured OAuth redirect (Playlists tab): the authorization code or an error.
+pub struct OAuthPoll {
+    pub code: str = ""
+    pub error: str = ""
+}
+
+/// Playback and account control for the sign-in card, track rows and now-playing bar.
+pub service Player {
+    fn snapshot() -> Snapshot fails { PlayerError }
+    /// Re-checks the Soloist session (the user signs in by picking the Corti device in
+    /// Spotify's device picker; the next snapshot reflects it).
+    fn login() -> () fails { PlayerError }
+    /// Re-reads the engine settings from the config file; when the Soloist settings changed,
+    /// swaps them in and restarts a running engine so they apply without relaunching Corti.
+    fn reconfigure() -> () fails { PlayerError }
+    /// Arms the engine's local OAuth redirect listener on `port` (Playlists sign-in).
+    fn oauth_arm(port: u64) -> () fails { PlayerError }
+    /// Polls the engine for a captured OAuth code/error.
+    fn oauth_poll() -> OAuthPoll fails { PlayerError }
+    /// Clears a captured OAuth code/error.
+    fn oauth_clear() -> () fails { PlayerError }
+    /// Plays `uris[start]` and keeps `uris` as the queue for next/previous.
+    fn play_tracks(uris: Vec<str>, start: u64) -> () fails { PlayerError }
+    fn toggle() -> () fails { PlayerError }
+    fn next() -> () fails { PlayerError }
+    fn previous() -> () fails { PlayerError }
+    /// Seeks the current track to `position_ms`.
+    fn seek(position_ms: u64) -> () fails { PlayerError }
+    /// Sets the output volume (0-100).
+    fn set_volume(volume: u64) -> () fails { PlayerError }
+    /// Stops playback and exits the engine (best effort; called when the window closes).
+    fn shutdown() -> () fails { PlayerError }
+}
+
+/// Maps the engine's `GET /status` JSON into the app's view of the player.
+pub fn snapshot_from_status(move st: corti.engine.Status) -> Snapshot {
+    let account = if st.auth == "ready" {
+        AccountState.Ready
+    } else if st.auth == "logging_in" || st.auth == "connecting" {
+        AccountState.SigningIn
+    } else if st.auth == "error" {
+        AccountState.Failed
+    } else {
+        AccountState.NeedsLogin
+    }
+    let state = if st.playback == "playing" {
+        PlaybackState.Playing
+    } else if st.playback == "paused" {
+        PlaybackState.Paused
+    } else {
+        PlaybackState.Stopped
+    }
+    Snapshot {
+        account
+        error: st.error
+        soloist_version: st.soloist_version
+        soloist_expiry_days: st.soloist_expiry_days
+        soloist_key_saved: st.soloist_key_saved
+        now: NowPlaying {
+            state
+            name: st.name
+            artist: st.artist
+            album: st.album
+            uri: st.uri
+            duration_ms: st.duration_ms
+            position_ms: st.position_ms
+            volume: st.volume
+            art_url: st.art_url
+        }
+    }
+}
+
+/// The current engine settings out of the shared cell (the onboarding wizard updates the cell
+/// when it saves new settings, so the next engine spawn uses them without restarting Corti).
+priv fn cfg_of(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>) -> corti.engine.Config {
+    std.sync.Shared.with_mutex<corti.engine.Config, corti.engine.Config>(cell, |mut c: corti.engine.Config| -> corti.engine.Config { c.clone() })
+}
+
+/// The real player: corti-engine (Soloist) on its localhost HTTP API. Settings live in the
+/// shared cell (not app state, whose type must stay droppable for the UI scene); the
+/// onboarding wizard reaches it through `Player.reconfigure`.
+pub layer Player.Engine(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>): Player needs { std.sys.Host, std.sys.Env, std.sys.Fs, http.HostLookup } {
+    fn snapshot() -> Snapshot fails { PlayerError } {
+        let st = corti.engine.status(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+        snapshot_from_status(move st)
+    }
+
+    fn login() -> () fails { PlayerError } {
+        corti.engine.login(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn oauth_arm(port: u64) -> () fails { PlayerError } {
+        corti.engine.oauth_arm(cfg_of(cell), port) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn oauth_poll() -> OAuthPoll fails { PlayerError } {
+        let st = corti.engine.oauth_result(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+        OAuthPoll { code: st.code, error: st.error }
+    }
+
+    fn oauth_clear() -> () fails { PlayerError } {
+        corti.engine.oauth_clear(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn reconfigure() -> () fails { PlayerError } {
+        let fresh = corti.engine_config(corti.config_load())
+        let current = cfg_of(cell)
+        if fresh.soloist_path == current.soloist_path && fresh.soloist_api_key == current.soloist_api_key && fresh.soloist_device == current.soloist_device { return }
+        let live = corti.engine.is_live(current)
+        std.sync.Shared.with_mutex<corti.engine.Config, ()>(cell, |mut stored: corti.engine.Config| -> () { stored = move fresh })
+        if live {
+            corti.engine.control(current, "shutdown") catch { err => { let _ = err } }
+        }
+    }
+
+    fn play_tracks(uris: Vec<str>, start: u64) -> () fails { PlayerError } {
+        corti.engine.play(cfg_of(cell), uris, start) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn toggle() -> () fails { PlayerError } {
+        corti.engine.control(cfg_of(cell), "toggle") catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn next() -> () fails { PlayerError } {
+        corti.engine.control(cfg_of(cell), "next") catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn previous() -> () fails { PlayerError } {
+        corti.engine.control(cfg_of(cell), "previous") catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn seek(position_ms: u64) -> () fails { PlayerError } {
+        corti.engine.seek(cfg_of(cell), position_ms) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn set_volume(volume: u64) -> () fails { PlayerError } {
+        corti.engine.set_volume(cfg_of(cell), volume) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn shutdown() -> () fails { PlayerError } {
+        corti.engine.control(cfg_of(cell), "shutdown") catch { err => fail PlayerError { message: err.message } }
+    }
+}

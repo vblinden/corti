@@ -1,0 +1,80 @@
+/// Tests for credential parsing and the env-over-file lookup.
+namespace corti
+
+test "config parses key/value lines and skips comments" {
+    let cfg = config_parse("""
+# Corti credentials
+client_id = my-id
+client_secret=my-secret
+
+unrelated=ignored
+""")
+    assert cfg.client_id == "my-id"
+    assert cfg.client_secret == "my-secret"
+    assert cfg.is_complete()
+}
+
+test "config accepts environment-style keys" {
+    let cfg = config_parse("SPOTIFY_CLIENT_ID=env-id\nSPOTIFY_CLIENT_SECRET=env-secret\n")
+    assert cfg.client_id == "env-id"
+    assert cfg.client_secret == "env-secret"
+    assert cfg.is_complete()
+}
+
+test "config parses soloist settings" {
+    let cfg = config_parse("soloist_path=/opt/soloist\nsoloist_api_key=spak_test\nsoloist_device=Living Room\n")
+    assert cfg.soloist_path == "/opt/soloist"
+    assert cfg.soloist_api_key == "spak_test"
+    assert cfg.soloist_device == "Living Room"
+    let blank = config_parse("soloist_device=\n")
+    assert blank.soloist_device == "Corti"
+}
+
+test "SOLOIST_API_KEY overrides the config file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("SOLOIST_API_KEY", "env-key")
+        std.sys.Fs.make_dir_all("/home/tester/.config/corti")?
+        std.sys.write_text("/home/tester/.config/corti/config", "soloist_api_key=file-key\n")?
+        let cfg = config_load()
+        assert cfg.soloist_api_key == "env-key"
+    }
+}
+
+test "incomplete config is not complete" {
+    let cfg = config_parse("client_id=only-id\n")
+    assert !cfg.is_complete()
+    let empty = config_parse("")
+    assert empty.client_id == "" && empty.client_secret == ""
+    assert !empty.is_complete()
+}
+
+test "credentials carry both config fields" {
+    let creds = config_parse("client_id=abc\nclient_secret=xyz\n").to_credentials()
+    assert creds.client_id == "abc"
+    assert creds.client_secret == "xyz"
+}
+
+test "environment variables override the config file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("SPOTIFY_CLIENT_ID", "env-id")
+        std.sys.Env.Test.unset("SPOTIFY_CLIENT_SECRET")
+        std.sys.Fs.make_dir_all("/home/tester/.config/corti")?
+        std.sys.write_text("/home/tester/.config/corti/config", "client_id=file-id\nclient_secret=file-secret\n")?
+        let cfg = config_load()
+        assert cfg.client_id == "env-id"
+        assert cfg.client_secret == "file-secret"
+        assert cfg.is_complete()
+    }
+}
+
+test "a missing config file and environment give an empty config" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let cfg = config_load()
+        assert cfg.client_id == ""
+        assert cfg.client_secret == ""
+        assert !cfg.is_complete()
+    }
+}

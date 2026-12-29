@@ -1,0 +1,450 @@
+/// Background Spotify search and album-art fetching: a long-lived worker task (forked once
+/// in `main`, on `std.tasks.PoolTasks` threads) that owns the blocking token+search+image
+/// HTTP work so `update()` never waits on the network. The app sends commands over a channel
+/// and polls the shared outcome queue from its tick/search-poll messages; a generation
+/// counter discards superseded searches. Album art is fetched and decoded here (RGBA pixels
+/// travel back in outcomes); the app uploads pixels to textures between runner turns.
+namespace corti
+
+/// Decoded album art (straight-alpha RGBA8), empty when a fetch/decode failed.
+pub struct ArtPixels {
+    pub rgba: Vec<u8> = []
+    pub w: u64 = 0
+    pub h: u64 = 0
+}
+
+/// One decoded image awaiting upload to a texture, keyed by track URI.
+pub struct ArtJob {
+    pub uri: str = ""
+    pub px: ArtPixels = ArtPixels {}
+}
+
+/// One worker command: `kind` 0 = search, 1 = fetch one artwork image, 2 = fetch user
+/// playlists, 3 = fetch a playlist's tracks, 4 = exchange an OAuth code and fetch playlists.
+pub struct SearchCmd {
+    pub kind: u64 = 0
+    pub generation: u64 = 0
+    pub query: str = ""
+    pub creds: spotify.Credentials
+    pub art_uri: str = ""
+    pub art_url: str = ""
+    pub token: str = ""
+    pub playlist_id: str = ""
+    pub code: str = ""
+    pub verifier: str = ""
+    pub client_id: str = ""
+    pub redirect_uri: str = ""
+}
+
+/// One worker outcome: search results / playlist tracks (`tracks`), playlists (`playlists`),
+/// an OAuth completion (`user_token`), or one artwork image (`art_uri` set). `kind` echoes
+/// the command kind (0 for search and art).
+pub struct SearchOutcome {
+    pub kind: u64 = 0
+    pub generation: u64 = 0
+    pub tracks: Vec<spotify.Track> = []
+    pub error: Option<spotify.Error> = .None
+    pub art_uri: str = ""
+    pub art: ArtPixels = ArtPixels {}
+    pub playlists: Vec<spotify.Playlist> = []
+    pub user_token: Option<spotify.UserToken> = .None
+    /// Liked Songs count from `/v1/me/tracks` (0 when unavailable) and its error, e.g. a
+    /// 403 "Insufficient client scope" for tokens granted before `user-library-read`.
+    pub liked_total: u64 = 0
+    pub liked_error: Option<spotify.Error> = .None
+}
+
+/// Background search/art control for the app.
+pub service SearchWorker {
+    /// Queues a search and returns its generation (superseding any in-flight search).
+    fn start(query: str, creds: spotify.Credentials) -> u64
+    /// Queues a single artwork fetch for `uri` from `url` (now-playing art).
+    fn fetch_art(uri: str, url: str) -> ()
+    /// Exchanges an OAuth authorization code (PKCE) and loads the user's playlists.
+    fn complete_oauth(client_id: str, code: str, verifier: str, redirect_uri: str) -> ()
+    /// Loads the signed-in user's playlists with an access token.
+    fn fetch_playlists(token: str) -> ()
+    /// Loads one playlist's tracks with an access token.
+    fn fetch_playlist_tracks(token: str, playlist_id: str) -> ()
+    /// Refreshes an expired/revoked user access token from its refresh token.
+    fn refresh_token(client_id: str, refresh_token: str) -> ()
+    /// Takes the next finished outcome (FIFO), if one has landed.
+    fn poll() -> Option<SearchOutcome>
+    fn is_running() -> bool
+    /// Invalidates any in-flight search and closes the command channel (worker exits).
+    fn close() -> ()
+}
+
+priv struct SearchSlot {
+    generation: u64 = 0
+    running: bool = false
+    outcomes: std.VecDeque<SearchOutcome> = std.VecDeque.new()
+}
+
+pub struct SearchInner {
+    tx: std.sync.Sink<SearchCmd>
+    slot: std.sync.Shared<std.sync.Mutex<SearchSlot>>
+}
+
+/// Creates the command channel's two ends (sender for the layer, receiver for the loop).
+pub fn make_search_channels() -> (std.sync.Sink<SearchCmd>, std.sync.Channel<SearchCmd>) {
+    let ch = std.sync.Channel.new<SearchCmd>(0u64)
+    let tx = ch.sink()
+    (tx, ch)
+}
+
+/// Bundles the command sender and the shared outcome slot the layer and loop share.
+pub fn make_search_inner(move tx: std.sync.Sink<SearchCmd>) -> std.sync.Shared<SearchInner> {
+    let slot = std.sync.Shared.new_mutex<SearchSlot>(SearchSlot {})
+    std.sync.Shared.new(SearchInner { tx: move tx, slot })
+}
+
+priv fn slot_of(inner: std.sync.Shared<SearchInner>) -> std.sync.Shared<std.sync.Mutex<SearchSlot>> {
+    std.sync.Shared.with<SearchInner, std.sync.Shared<std.sync.Mutex<SearchSlot>>>(inner) { inn => inn.slot.share() }
+}
+
+priv fn tx_of(inner: std.sync.Shared<SearchInner>) -> std.sync.Sink<SearchCmd> {
+    std.sync.Shared.with<SearchInner, std.sync.Sink<SearchCmd>>(inner, |inn: SearchInner| -> std.sync.Sink<SearchCmd> { std.sync.Sink.share(inn.tx) })
+}
+
+/// The real worker: hands searches/art fetches to the background loop, collects outcomes.
+pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker needs { std.tasks.Tasks } {
+    fn start(query: str, creds: spotify.Credentials) -> u64 {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 {
+            s.generation += 1
+            s.running = true
+            s.outcomes.clear()
+            s.generation
+        })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { generation, query: query.clone(), creds: creds.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        generation
+    }
+
+    fn fetch_art(uri: str, url: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 1, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, art_uri: uri.clone(), art_url: url.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn complete_oauth(client_id: str, code: str, verifier: str, redirect_uri: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 4, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, code: code.clone(), verifier: verifier.clone(), client_id: client_id.clone(), redirect_uri: redirect_uri.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn fetch_playlists(token: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 2, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn fetch_playlist_tracks(token: str, playlist_id: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 3, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), playlist_id: playlist_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn refresh_token(client_id: str, refresh_token: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 5, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, client_id: client_id.clone(), token: refresh_token.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn poll() -> Option<SearchOutcome> {
+        let slot = slot_of(inner)
+        let outcome = std.sync.Shared.with_mutex<SearchSlot, Option<SearchOutcome>>(slot, |mut s: SearchSlot| -> Option<SearchOutcome> { s.outcomes.pop_front() })
+        std.sync.Shared.release_mutex(move slot)
+        outcome
+    }
+
+    fn is_running() -> bool {
+        let slot = slot_of(inner)
+        let running = std.sync.Shared.with_mutex<SearchSlot, bool>(slot, |mut s: SearchSlot| -> bool { s.running })
+        std.sync.Shared.release_mutex(move slot)
+        running
+    }
+
+    fn close() -> () {
+        let slot = slot_of(inner)
+        std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
+            s.generation += 1
+            s.running = false
+        })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        std.sync.Sink.close(tx)
+        std.sync.Sink.release(move tx)
+    }
+}
+
+/// A still-valid cached token as `(bearer string, token to cache)`, fetching when needed.
+priv fn worker_token(creds: spotify.Credentials, cached: Option<spotify.Token>) -> (str, spotify.Token) needs { http.Client, std.sys.Clock } fails { spotify.Error } {
+    if cached is .Some(t) {
+        if !t.is_expired(std.sys.Clock.now()) { return (t.access_token.clone(), t.clone()) }
+    }
+    let fresh = spotify.fetch_token(creds)?
+    let access = fresh.access_token.clone()
+    (access, fresh)
+}
+
+/// One search against a token, refetching the token once on a 401 (the app-level retry
+/// from the synchronous era, now inside the worker). Returns the updated token cache.
+priv fn worker_search(creds: spotify.Credentials, query: str, cached: Option<spotify.Token>) -> (Result<Vec<spotify.Track>, spotify.Error>, Option<spotify.Token>) needs { http.Client, std.sys.Clock } {
+    let token_result: Result<(str, spotify.Token), spotify.Error> = try worker_token(creds, cached)
+    let (token_str, cache) = match token_result {
+        .Ok((token_str, token_obj)) => (token_str, Option.Some(token_obj)),
+        .Err(err) => return (.Err(err), cached.clone()),
+    }
+    let first: Result<Vec<spotify.Track>, spotify.Error> = try spotify.search_tracks(token_str, query)
+    match first {
+        .Ok(tracks) => (.Ok(tracks), cache),
+        .Err(err) => {
+            if err is .Api { status: 401u16, .. } {
+                match try spotify.fetch_token(creds) {
+                    .Ok(fresh) => {
+                        let access = fresh.access_token.clone()
+                        let cache2: Option<spotify.Token> = .Some(fresh)
+                        (try spotify.search_tracks(access, query), cache2)
+                    }
+                    .Err(e2) => (.Err(e2), cache),
+                }
+            } else {
+                (.Err(err), cache)
+            }
+        }
+    }
+}
+
+/// The on-disk artwork cache directory (`~/.cache/corti/art`): encoded images keyed by
+/// track URI + URL hash, so repeat searches and relaunches skip the network entirely.
+pub fn art_cache_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".cache/corti"), "art")
+}
+
+/// FNV-1a hash of `uri|url` (wrapping), used to key cache files by artwork identity.
+@overflow(wrap)
+priv fn art_hash(uri: str, url: str) -> u64 {
+    let seed: str = "${uri}|${url}"
+    let hash: u64 = 1469598103934665603u64
+    for i in 0..seed.len() {
+        hash = hash ^ seed.byte(i).to_u64()
+        hash = hash * 1099511628211u64
+    }
+    hash
+}
+
+/// Cache file path for one track's artwork: sanitized track id + content hash, so a
+/// changed URL (remaster) never serves stale art. Empty `dir` disables the cache ("").
+pub fn art_cache_path(dir: str, uri: str, url: str) -> str {
+    if dir.len() == 0 { return "" }
+    let id = if uri.starts_with("spotify:track:") { uri[14..] } else { uri }
+    let safe: str = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 {
+            safe.push(id[i..i + 1])
+        } else {
+            safe.push("_")
+        }
+    }
+    let stem = if safe.len() > 0 { safe } else { "art" }
+    std.path.join(dir, "${stem}-${art_hash(uri, url)}.img")
+}
+
+/// Fetches one artwork URL (disk cache first when `cache_path` is non-empty) and decodes
+/// it to RGBA8 pixels; empty pixels on any failure (network, status, decode) so callers
+/// can treat failure as just another outcome. Successful network fetches are written to
+/// the cache (encoded bytes) for next time.
+priv fn fetch_art_pixels(url: str, cache_path: str) -> ArtPixels needs { http.Client, std.sys.Fs } {
+    if cache_path.len() > 0 {
+        if std.sys.Fs.exists(cache_path) ?? false {
+            let cached_bytes: Vec<u8> = std.sys.Fs.read(cache_path) ?? []
+            match try image.decode(cached_bytes.view_of(), image.Caps.default()) {
+                .Ok(img) => return ArtPixels { rgba: img.pixels, w: img.w.to_u64(), h: img.h.to_u64() },
+                .Err(_) => {}
+            }
+        }
+    }
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 3_000, total_ms: 5_000, idle_ms: 3_000 })
+    req = req.with_max_response_bytes(512_000u64)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; return ArtPixels {} } }
+    if resp.status != 200u16 { return ArtPixels {} }
+    let encoded = resp.body
+    match try image.decode(encoded.view_of(), image.Caps.default()) {
+        .Ok(img) => {
+            if cache_path.len() > 0 {
+                std.sys.Fs.write(cache_path, encoded) catch { err => { let _ = err } }
+            }
+            ArtPixels { rgba: img.pixels, w: img.w.to_u64(), h: img.h.to_u64() }
+        }
+        .Err(_) => ArtPixels {},
+    }
+}
+
+/// `(liked total, optional error)` from `/v1/me/tracks`; a 0 with error marks a token without
+/// the `user-library-read` scope (or a failed fetch) without failing the playlist load.
+priv fn liked_count(token: str) -> (u64, Option<spotify.Error>) needs { http.Client } {
+    let result: Result<u64, spotify.Error> = try spotify.fetch_liked_total(token)
+    match result {
+        .Ok(total) => (total, .None),
+        .Err(err) => (0u64, .Some(err)),
+    }
+}
+
+/// After an OAuth exchange/refresh: load the playlists and the Liked Songs count.
+priv fn library_outcome(kind: u64, generation: u64, move tok: spotify.UserToken) -> SearchOutcome needs { http.Client } {
+    let pl_result: Result<Vec<spotify.Playlist>, spotify.Error> = try spotify.fetch_playlists(tok.access_token)
+    match pl_result {
+        .Ok(playlists) => {
+            let liked = liked_count(tok.access_token)
+            SearchOutcome { kind, generation, user_token: .Some(tok), playlists, liked_total: liked.0, liked_error: liked.1 }
+        }
+        .Err(_) => SearchOutcome { kind, generation, user_token: .Some(tok) },
+    }
+}
+
+/// The long-lived worker loop forked in `main`: receives commands until the channel
+/// closes. Searches publish their outcome, then preload artwork for the result tracks
+/// (in order); single-art commands (now-playing) publish one image outcome. Anything
+/// superseded by a newer generation is skipped before touching the network.
+pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.Shared<SearchInner>, art_cache_dir: str) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let slot = slot_of(inner)
+    if art_cache_dir.len() > 0 {
+        std.sys.Fs.make_dir_all(art_cache_dir) catch { err => { let _ = err } }
+    }
+    let cached: Option<spotify.Token> = .None
+    let alive = true
+    while alive {
+        let cmd = try { rx.recv()? } catch { std.sync.ChannelClosed { .. } => { alive = false; SearchCmd { generation: 0, query: "", creds: spotify.Credentials { client_id: "", client_secret: "" } } } }
+        if alive {
+            if cmd.kind == 1u64 {
+                let px = fetch_art_pixels(cmd.art_url, art_cache_path(art_cache_dir, cmd.art_uri, cmd.art_url))
+                let outcome = SearchOutcome { generation: cmd.generation, art_uri: cmd.art_uri, art: px }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 5u64 {
+                let refresh_result: Result<spotify.UserToken, spotify.Error> = try spotify.refresh_user_token(cmd.client_id, cmd.token)
+                let outcome = match refresh_result {
+                    .Ok(tok) => library_outcome(4u64, cmd.generation, tok),
+                    .Err(err) => SearchOutcome { kind: 4, generation: cmd.generation, error: .Some(err) },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 2u64 {
+                let result: Result<Vec<spotify.Playlist>, spotify.Error> = try spotify.fetch_playlists(cmd.token)
+                let outcome = match result {
+                    .Ok(playlists) => {
+                        let liked = liked_count(cmd.token)
+                        SearchOutcome { kind: 2, generation: cmd.generation, playlists, liked_total: liked.0, liked_error: liked.1 }
+                    }
+                    .Err(err) => SearchOutcome { kind: 2, generation: cmd.generation, error: .Some(err) },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 4u64 {
+                let code_result: Result<spotify.UserToken, spotify.Error> = try spotify.exchange_code(spotify.CodeExchange { client_id: cmd.client_id, code: cmd.code, verifier: cmd.verifier, redirect_uri: cmd.redirect_uri })
+                let outcome = match code_result {
+                    .Ok(tok) => library_outcome(4u64, cmd.generation, tok),
+                    .Err(err) => SearchOutcome { kind: 4, generation: cmd.generation, error: .Some(err) },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 3u64 {
+                let tracks_result: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_playlist_tracks(cmd.token, cmd.playlist_id)
+                let outcome = match tracks_result {
+                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks },
+                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err) },
+                }
+                let jobs: Vec<(str, str)> = []
+                for t in outcome.tracks {
+                    if t.art_url.len() > 0 { jobs.push((t.uri.clone(), t.art_url.clone())) }
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+                for (uri, url) in move jobs {
+                    let now_gen = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+                    if now_gen != cmd.generation { break }
+                    let px = fetch_art_pixels(url, art_cache_path(art_cache_dir, uri, url))
+                    let art_outcome = SearchOutcome { generation: cmd.generation, art_uri: uri, art: px }
+                    std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move art_outcome) })
+                }
+            } else {
+                let current = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+                if cmd.generation == current {
+                    let (result, new_cached) = worker_search(cmd.creds, cmd.query, cached)
+                    cached = new_cached
+                    let outcome = match result {
+                        .Ok(tracks) => SearchOutcome { generation: cmd.generation, tracks }
+                        .Err(err) => SearchOutcome { generation: cmd.generation, error: .Some(err) },
+                    }
+                    let jobs: Vec<(str, str)> = []
+                    for t in outcome.tracks {
+                        if t.art_url.len() > 0 { jobs.push((t.uri.clone(), t.art_url.clone())) }
+                    }
+                    let stored = std.sync.Shared.with_mutex<SearchSlot, bool>(slot, |mut s: SearchSlot| -> bool {
+                        if s.generation == cmd.generation {
+                            s.outcomes.push_back(move outcome)
+                            s.running = false
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    if stored {
+                        for (uri, url) in move jobs {
+                            let now_gen = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+                            if now_gen != cmd.generation { break }
+                            let px = fetch_art_pixels(url, art_cache_path(art_cache_dir, uri, url))
+                            let art_outcome = SearchOutcome { generation: cmd.generation, art_uri: uri, art: px }
+                            std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move art_outcome) })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move slot)
+    std.sync.Shared.release_with(move inner) { move v =>
+        std.sync.Sink.release(move v.tx)
+        std.sync.Shared.release_mutex(move v.slot)
+    }
+}

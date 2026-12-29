@@ -1,0 +1,100 @@
+/// Offline sample data for `CORTI_DEMO`: lets the README and headless renders show every screen
+/// without Spotify credentials, network access or the player engine.
+///
+/// Modes: `1` / `results` (populated results with a playing row), `welcome` (first-run setup card),
+/// `signin` (sign-in card), `signingin` (waiting for Spotify), `ready` (empty catalogue prompt),
+/// `empty` (no search matches), `failed` (search error card).
+namespace corti
+
+pub fn sample_state(mode: str) -> State {
+    let s = State {}
+    s.demo = true
+    if mode == "welcome" {
+        s.phase = Phase.Welcome
+        return s
+    }
+    s.config = Config { client_id: "demo", client_secret: "demo" }
+    s.file_config = s.config.clone()
+    s.soloist_version = "soloist 2.1.1.18 (demo)"
+    s.soloist_expiry_days = 42
+    s.soloist_key_saved = true
+    s.soloist_found = true
+    s.account = player.AccountState.Ready
+    if mode == "signin" {
+        s.account = player.AccountState.NeedsLogin
+        s.phase = Phase.SignIn
+        return s
+    }
+    if mode == "signingin" {
+        s.account = player.AccountState.SigningIn
+        s.phase = Phase.SignIn
+        return s
+    }
+    if mode == "ready" {
+        s.phase = Phase.Ready
+        return s
+    }
+    if mode == "failed" {
+        s.phase = Phase.Failed
+        s.error = "Spotify answered 401: Invalid access token"
+        return s
+    }
+    s.query = "daft punk"
+    s.phase = Phase.Results
+    if mode == "empty" {
+        s.query = "zzzz"
+        return s
+    }
+    s.tracks = [
+        spotify.Track {
+            id: "demo-1"
+            name: "One More Time"
+            artists: "Daft Punk"
+            album: "Discovery"
+            duration_ms: 320_000
+            uri: "spotify:track:demo-1"
+        }
+        spotify.Track {
+            id: "demo-2"
+            name: "Harder, Better, Faster, Stronger"
+            artists: "Daft Punk"
+            album: "Discovery"
+            duration_ms: 224_000
+            uri: "spotify:track:demo-2"
+        }
+        spotify.Track {
+            id: "demo-3"
+            name: "Get Lucky (feat. Pharrell Williams & Nile Rodgers)"
+            artists: "Daft Punk, Pharrell Williams, Nile Rodgers"
+            album: "Random Access Memories"
+            duration_ms: 369_000
+            uri: "spotify:track:demo-3"
+        }
+        spotify.Track {
+            id: "demo-4"
+            name: "Instant Crush (feat. Julian Casablancas)"
+            artists: "Daft Punk, Julian Casablancas"
+            album: "Random Access Memories"
+            duration_ms: 337_000
+            uri: "spotify:track:demo-4"
+        }
+        spotify.Track {
+            id: "demo-5"
+            name: "Around the World"
+            artists: "Daft Punk"
+            album: "Homework"
+            duration_ms: 429_000
+            uri: "spotify:track:demo-5"
+        }
+    ]
+    s.now = player.NowPlaying {
+        state: .Playing
+        name: "Get Lucky (feat. Pharrell Williams & Nile Rodgers)"
+        artist: "Daft Punk"
+        album: "Random Access Memories"
+        uri: "spotify:track:demo-3"
+        duration_ms: 369_000
+        position_ms: 83_000
+    }
+    s
+}
