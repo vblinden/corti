@@ -46,8 +46,8 @@ pub fn Palette.dark() -> Palette {
     }
 }
 
-/// The blood theme (Corti's dev default): the same flat chrome with #cf1020 in place of
-/// Spotify green. `CORTI_THEME=green` selects `Palette.dark()` instead.
+/// The dev-only blood theme: the same flat chrome with #cf1020 in place of Spotify green.
+/// Release/default builds use `Palette.dark()`; `CORTI_THEME=blood` selects this palette.
 pub fn Palette.blood() -> Palette {
     Palette {
         // OpenCode-style neutral chrome: gray titlebar over a black rounded content shell,

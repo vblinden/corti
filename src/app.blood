@@ -254,9 +254,9 @@ pub struct State {
     /// Recently played tracks (History tab), newest first.
     pub history: Vec<HistoryEntry> = []
     pub history_last_uri: str = ""
-    /// True for the blood theme (#cf1020); false for Spotify green. Dev default: blood
-    /// (`CORTI_THEME=green` opts back into green).
-    pub blood_theme: bool = true
+    /// True for the dev blood theme (#cf1020); false for the default Spotify green.
+    /// `CORTI_THEME=blood` opts into the crimson dev palette.
+    pub blood_theme: bool = false
     /// Command palette overlay (opened by the search icon before the tabs).
     pub palette_open: bool = false
     pub palette_query: str = ""
@@ -309,7 +309,8 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     let cfg = config_load()
     let s = State { config: cfg.clone() }
     s.file_config = move cfg
-    s.blood_theme = (std.sys.Env.var("CORTI_THEME") ?? "") != "green"
+    let theme_env = std.sys.Env.var("CORTI_THEME") ?? ""
+    s.blood_theme = theme_env == "blood" || theme_env == "red"
     s.history = history_load()
     s.user_token = user_token_load()
     session_restore(mut s)
