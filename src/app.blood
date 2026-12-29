@@ -65,6 +65,9 @@ pub enum Msg {
     PaletteSearch(u64)
     PalettePlayTrack(u64)
     PaletteOpenPlaylist(u64)
+    PaletteUp
+    PaletteDown
+    PaletteClick(u64)
     ClientIdChanged(str)
     ClientSecretChanged(str)
     SoloistKeyChanged(str)
@@ -158,6 +161,7 @@ pub struct State {
     pub palette_results: Vec<spotify.Track> = []
     pub palette_searching: bool = false
     pub palette_search_seq: u64 = 0
+    pub palette_selected: u64 = 0
     /// True while the in-flight worker search belongs to the palette (results go to
     /// `palette_results` instead of opening its own tab).
     pub search_is_palette: bool = false
@@ -275,6 +279,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .PaletteQueryChanged(text) => {
             s.palette_query = move text
+            s.palette_selected = 0
             s.palette_search_seq += 1
             s.palette_results = []
             s.palette_searching = false
@@ -300,22 +305,31 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .PaletteRun => {
-            let has_query = s.palette_query.trim().len() > 0
-            if has_query && s.palette_results.len() > 0 {
-                palette_play_track(mut s, 0u64, mut cmds)
-            } else if has_query {
-                let pls = palette_playlist_matches(s, s.palette_query.trim())
-                if pls.len() > 0 {
-                    s.palette_open = false
-                    open_playlist(mut s, pls[0])
-                    cmds.after(std.time.millis(80), Msg.SearchPoll)
-                } else {
-                    let actions = palette_actions(s)
-                    if actions.len() > 0 { run_palette_action(mut s, actions[0].code, mut cmds) }
-                }
-            } else {
-                let actions = palette_actions(s)
-                if actions.len() > 0 { run_palette_action(mut s, actions[0].code, mut cmds) }
+            let entries = palette_entries(s)
+            if entries.len() > 0 {
+                let sel = if s.palette_selected < entries.len() { s.palette_selected } else { entries.len() - 1 }
+                let e = entries[sel]
+                dispatch_palette_entry(mut s, e.kind, e.index, mut cmds)
+            }
+        }
+        .PaletteUp => {
+            let n = palette_entries(s).len()
+            if n > 0 {
+                if s.palette_selected == 0u64 { s.palette_selected = n - 1 } else { s.palette_selected -= 1 }
+            }
+        }
+        .PaletteDown => {
+            let n = palette_entries(s).len()
+            if n > 0 {
+                s.palette_selected += 1
+                if s.palette_selected >= n { s.palette_selected = 0 }
+            }
+        }
+        .PaletteClick(i) => {
+            let entries = palette_entries(s)
+            if i < entries.len() {
+                let e = entries[i]
+                dispatch_palette_entry(mut s, e.kind, e.index, mut cmds)
             }
         }
         .PaletteClose => {
@@ -1085,6 +1099,7 @@ priv fn open_palette(mut s: State) {
     s.palette_results = []
     s.palette_searching = false
     s.palette_search_seq += 1
+    s.palette_selected = 0
     s.search_is_palette = false
 }
 
@@ -1141,6 +1156,58 @@ priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
         if !queued { s.art_pending.push(t.uri.clone()) }
     }
     play_track_list(mut s, list, i, mut cmds)
+}
+
+/// One selectable row in the command palette. `kind`: 0 song, 1 playlist, 2 command.
+priv struct PaletteEntry {
+    pub kind: u8
+    pub index: u64
+    pub label: str
+    pub hint: str
+    pub section: str
+}
+
+/// Unified palette entries for the current query: songs, playlists, then commands.
+pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    let q = s.palette_query.trim()
+    let has_q = q.len() > 0
+    if has_q {
+        let song_n = if s.palette_results.len() > 6u64 { 6u64 } else { s.palette_results.len() }
+        for i in 0..song_n {
+            let t = s.palette_results[i]
+            out.push(PaletteEntry { kind: 0, index: i, label: t.name.clone(), hint: "${t.artists} · ${format_duration(t.duration_ms / 1000)}", section: "SONGS" })
+        }
+        let pls = palette_playlist_matches(s, q)
+        let pl_n = if pls.len() > 4u64 { 4u64 } else { pls.len() }
+        for k in 0..pl_n {
+            let pi = pls[k]
+            let pl = s.playlists[pi]
+            let hint = if pl.id == spotify.LIKED_PLAYLIST_ID { "${pl.track_count} liked songs" } else { "${pl.track_count} tracks" }
+            out.push(PaletteEntry { kind: 1, index: pi, label: pl.name.clone(), hint, section: "PLAYLISTS" })
+        }
+    }
+    let acts = palette_actions(s)
+    let act_n = if has_q { if acts.len() > 4u64 { 4u64 } else { acts.len() } } else { if acts.len() > 8u64 { 8u64 } else { acts.len() } }
+    for k in 0..act_n {
+        let a = acts[k]
+        out.push(PaletteEntry { kind: 2, index: a.code, label: a.label.clone(), hint: a.hint.clone(), section: "COMMANDS" })
+    }
+    out
+}
+
+priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+    if kind == 0u8 {
+        palette_play_track(mut s, index, mut cmds)
+    } else if kind == 1u8 {
+        s.palette_open = false
+        s.palette_results = []
+        s.palette_searching = false
+        open_playlist(mut s, index)
+        cmds.after(std.time.millis(80), Msg.SearchPoll)
+    } else {
+        run_palette_action(mut s, index, mut cmds)
+    }
 }
 
 /// All palette commands matching `palette_query` (case-insensitive substring of label or hint).
@@ -1210,12 +1277,13 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
 }
 
 priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let actions = palette_actions(s)
-    let q = s.palette_query.trim()
-    let has_query = q.len() > 0
-    let playlist_matches = palette_playlist_matches(s, q)
+    let entries = palette_entries(s)
+    let has_query = s.palette_query.trim().len() > 0
+    let selected = if entries.len() > 0 {
+        if s.palette_selected < entries.len() { s.palette_selected } else { entries.len() - 1 }
+    } else { 0u64 }
     let scrim_st = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.5))
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
         corners: .Rounded
         radius: 10.0
     })
@@ -1224,8 +1292,8 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
         border_w: 1.0
         border: .Some(p.line)
         corners: .Rounded
-        radius: 12.0
-        pad: ui.Insets.all(10.0)
+        radius: 14.0
+        pad: ui.Insets.all(12.0)
     })
     let field_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -1233,7 +1301,7 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
         pressed_bg: .Some(ui.Color.clear())
         color: .Some(p.text)
         caret_ink: .Some(p.accent)
-        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(15.0, ui.FACE_REGULAR)
         pad: ui.Insets { left: 0.0, right: 0.0, top: 11.0, bottom: 11.0 }
     })
     let row_st = v.style(ui.Style {
@@ -1244,94 +1312,68 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
         radius: 8.0
         pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 }
     })
-    let label_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 }
+    })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
-    let sec_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 8.0, top: 4.0, bottom: 2.0 } })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 8.0, top: 6.0, bottom: 2.0 } })
     let foot_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
     v.col("palette", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
-        v.col("card", ui.Box { w: .Fill, max_w: 580.0, h: .Hug, style: card_st, gap: 4.0 }) { mut v =>
-            v.row("input", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, max_w: 640.0, h: .Hug, style: card_st, gap: 4.0 }) { mut v =>
+            v.row("input", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
-                lucide_search(p.muted, 16.0, "find", mut v)
+                lucide_search(p.muted, 17.0, "find", mut v)
                 v.field("query", "Search songs, playlists, liked songs…", s.palette_query, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: field_st }, { move text => .PaletteQueryChanged(move text) })
                 v.on_key(.Enter, ui.Mods {}, .PaletteRun)
+                v.on_key(.Down, ui.Mods {}, .PaletteDown)
+                v.on_key(.Up, ui.Mods {}, .PaletteUp)
             }
-            if !has_query {
-                if actions.len() == 0 {
-                    v.text("empty", "No matching commands", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets.xy(10.0, 10.0) }))
-                } else {
-                    let shown = if actions.len() > 8u64 { 8u64 } else { actions.len() }
-                    for i in 0..shown {
-                        let a = actions[i]
-                        v.row_ix(200u64 + i, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
-                            v.on_click(.PaletteAction(a.code))
-                            v.row("l", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                                v.decorative()
-                                if i == 0u64 {
-                                    v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule }) })
-                                }
-                                v.text("label", a.label, label_st)
-                            }
-                            v.text("hint", a.hint, hint_st)
-                        }
-                    }
-                }
+            if has_query && s.palette_searching && s.palette_results.len() == 0 {
+                v.text("ssearching", "Searching Spotify…", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 8.0, bottom: 8.0 } }))
+            }
+            if entries.len() == 0 && !(has_query && s.palette_searching) {
+                v.text("empty", "No matching songs, playlists or commands", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 8.0, bottom: 8.0 } }))
             } else {
-                // Songs from the live Spotify search.
-                v.text("songshead", "SONGS", sec_st)
-                if s.palette_searching && s.palette_results.len() == 0 {
-                    v.text("ssearching", "Searching Spotify…", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 6.0, bottom: 6.0 } }))
-                } else if s.palette_results.len() == 0 {
-                    v.text("snone", "No songs found", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 6.0, bottom: 6.0 } }))
-                } else {
-                    let shown = if s.palette_results.len() > 5u64 { 5u64 } else { s.palette_results.len() }
-                    for i in 0..shown {
-                        let tr = s.palette_results[i]
-                        let meta = "${tr.artists} · ${tr.album}"
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
-                            v.on_click(.PalettePlayTrack(i))
-                            cover_art("art", tr.uri, tr.id, 30.0, s.art, mut v)
-                            v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
-                                v.text_box("name", truncate(tr.name, 46), .Fill, .Fixed(18.0), label_st)
-                                v.text_box("meta", truncate(meta, 64), .Fill, .Fixed(15.0), hint_st)
+                let last_sec = ""
+                for i in 0..entries.len() {
+                    let e = entries[i]
+                    if e.section != last_sec {
+                        v.text("sec_${i}", e.section, sec_st)
+                        last_sec = e.section.clone()
+                    }
+                    let is_sel = i == selected
+                    let row_style = if is_sel { sel_st } else { row_st }
+                    v.row_ix(1000u64 + i, ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 10.0, style: row_style }) { mut v =>
+                        v.on_click(.PaletteClick(i))
+                        v.row("l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            v.decorative()
+                            if is_sel {
+                                v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule }) })
+                            } else {
+                                v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Capsule }) })
                             }
-                            v.text("dur", format_duration(tr.duration_ms / 1000), hint_st)
+                            if e.kind == 0u8 {
+                                let tr = s.palette_results[e.index]
+                                cover_art("art", tr.uri, tr.id, 28.0, s.art, mut v)
+                            } else {
+                                v.text("glyph", if e.kind == 1u8 { "♪" } else { "⌘" }, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(if is_sel { p.accent } else { p.muted }) }))
+                            }
+                            v.text_box("label", truncate(e.label, 48), .Fill, .Fixed(19.0), label_st)
                         }
-                    }
-                }
-                // Playlists (including Liked Songs) matching the query.
-                if playlist_matches.len() > 0 {
-                    v.text("plhead", "PLAYLISTS", sec_st)
-                    let shown = if playlist_matches.len() > 4u64 { 4u64 } else { playlist_matches.len() }
-                    for k in 0..shown {
-                        let pi = playlist_matches[k]
-                        let pl = s.playlists[pi]
-                        let meta = if pl.id == spotify.LIKED_PLAYLIST_ID { "${pl.track_count} liked songs" } else { "${pl.track_count} tracks" }
-                        v.row_ix(100u64 + k, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, style: row_st }) { mut v =>
-                            v.on_click(.PaletteOpenPlaylist(pi))
-                            v.text("mark", "♪", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.accent) }))
-                            v.text("name", truncate(pl.name, 50), label_st)
-                            v.text("meta", meta, hint_st)
-                        }
-                    }
-                }
-                // Matching commands.
-                if actions.len() > 0 {
-                    v.text("cmdhead", "COMMANDS", sec_st)
-                    let shown = if actions.len() > 4u64 { 4u64 } else { actions.len() }
-                    for k in 0..shown {
-                        let a = actions[k]
-                        v.row_ix(200u64 + k, ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
-                            v.on_click(.PaletteAction(a.code))
-                            v.text("label", a.label, label_st)
-                            v.text("hint", a.hint, hint_st)
-                        }
+                        v.text("hint", truncate(e.hint, 34), hint_st)
                     }
                 }
             }
-            v.row("foot", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 2.0 } }) { mut v =>
+            v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 2.0 } }) { mut v =>
                 v.decorative()
-                v.text("keys", "↵ play first · esc close", foot_st)
+                v.text("keys", "↑↓ move · ↵ run · esc close", foot_st)
+                if has_query && !s.palette_searching && s.palette_results.len() > 0 {
+                    v.text("cnt", "${s.palette_results.len()} songs from Spotify", foot_st)
+                }
             }
         }
     }
@@ -1351,7 +1393,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, Msg.FocusSearch)
         v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.OpenPalette)
-        if s.palette_open { v.key(.Escape, ui.Mods {}, Msg.PaletteClose) }
+        if s.palette_open {
+            v.key(.Escape, ui.Mods {}, Msg.PaletteClose)
+            v.key(.Up, ui.Mods {}, Msg.PaletteUp)
+            v.key(.Down, ui.Mods {}, Msg.PaletteDown)
+        }
         draw_top(s, p, mut v)
         // OpenCode-style shell in a shell: the gray titlebar sits over an inset rounded black
         // content frame (the command palette overlays this frame when open).
