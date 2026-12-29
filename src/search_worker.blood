@@ -138,10 +138,14 @@ priv struct SearchSlot {
     generation: u64 = 0
     running: bool = false
     outcomes: std.VecDeque<SearchOutcome> = std.VecDeque.new()
+    /// Latest user auth known to the worker loops (shared by main + background loops).
+    user_client_id: str = ""
+    user_refresh_token: str = ""
 }
 
 pub struct SearchInner {
     tx: std.sync.Sink<SearchCmd>
+    bg_tx: std.sync.Sink<SearchCmd>
     slot: std.sync.Shared<std.sync.Mutex<SearchSlot>>
 }
 
@@ -152,10 +156,10 @@ pub fn make_search_channels() -> (std.sync.Sink<SearchCmd>, std.sync.Channel<Sea
     (tx, ch)
 }
 
-/// Bundles the command sender and the shared outcome slot the layer and loop share.
-pub fn make_search_inner(move tx: std.sync.Sink<SearchCmd>) -> std.sync.Shared<SearchInner> {
+/// Bundles the interactive + background command senders and the shared outcome slot.
+pub fn make_search_inner(move tx: std.sync.Sink<SearchCmd>, move bg_tx: std.sync.Sink<SearchCmd>) -> std.sync.Shared<SearchInner> {
     let slot = std.sync.Shared.new_mutex<SearchSlot>(SearchSlot {})
-    std.sync.Shared.new(SearchInner { tx: move tx, slot })
+    std.sync.Shared.new(SearchInner { tx: move tx, bg_tx: move bg_tx, slot })
 }
 
 priv fn slot_of(inner: std.sync.Shared<SearchInner>) -> std.sync.Shared<std.sync.Mutex<SearchSlot>> {
@@ -164,6 +168,26 @@ priv fn slot_of(inner: std.sync.Shared<SearchInner>) -> std.sync.Shared<std.sync
 
 priv fn tx_of(inner: std.sync.Shared<SearchInner>) -> std.sync.Sink<SearchCmd> {
     std.sync.Shared.with<SearchInner, std.sync.Sink<SearchCmd>>(inner, |inn: SearchInner| -> std.sync.Sink<SearchCmd> { std.sync.Sink.share(inn.tx) })
+}
+
+priv fn bg_tx_of(inner: std.sync.Shared<SearchInner>) -> std.sync.Sink<SearchCmd> {
+    std.sync.Shared.with<SearchInner, std.sync.Sink<SearchCmd>>(inner, |inn: SearchInner| -> std.sync.Sink<SearchCmd> { std.sync.Sink.share(inn.bg_tx) })
+}
+
+priv fn slot_set_auth(slot: std.sync.Shared<std.sync.Mutex<SearchSlot>>, client_id: str, refresh_token: str) {
+    std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
+        s.user_client_id = client_id.clone()
+        s.user_refresh_token = refresh_token.clone()
+    })
+}
+
+priv fn slot_auth(inner: std.sync.Shared<SearchInner>) -> (str, str) {
+    let slot = slot_of(inner)
+    let pair = std.sync.Shared.with_mutex<SearchSlot, (str, str)>(slot, |mut s: SearchSlot| -> (str, str) {
+        (s.user_client_id.clone(), s.user_refresh_token.clone())
+    })
+    std.sync.Shared.release_mutex(move slot)
+    pair
 }
 
 /// The real worker: hands searches/art fetches to the background loop, collects outcomes.
@@ -269,7 +293,7 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         let slot = slot_of(inner)
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
         std.sync.Shared.release_mutex(move slot)
-        let tx = tx_of(inner)
+        let tx = bg_tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 8, generation, creds: spotify.Credentials { client_id: "", client_secret: "" } })
         std.sync.Sink.release(move tx)
         match sent {
@@ -308,7 +332,7 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         let slot = slot_of(inner)
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
         std.sync.Shared.release_mutex(move slot)
-        let tx = tx_of(inner)
+        let tx = bg_tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 12, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone() })
         std.sync.Sink.release(move tx)
         match sent {
@@ -321,7 +345,7 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         let slot = slot_of(inner)
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
         std.sync.Shared.release_mutex(move slot)
-        let tx = tx_of(inner)
+        let tx = bg_tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 13, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, query: prompt.clone(), ai_api_key: cfg.api_key.clone(), ai_base_url: cfg.base_url.clone(), ai_model: cfg.model.clone() })
         std.sync.Sink.release(move tx)
         match sent {
@@ -380,6 +404,9 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         let tx = tx_of(inner)
         std.sync.Sink.close(tx)
         std.sync.Sink.release(move tx)
+        let bg_tx = bg_tx_of(inner)
+        std.sync.Sink.close(bg_tx)
+        std.sync.Sink.release(move bg_tx)
     }
 }
 
@@ -620,6 +647,92 @@ priv fn refresh_worker_user(client_id: str, refresh_token: str) -> Option<spotif
     }
 }
 
+/// Background worker loop for slow, non-interactive jobs (For You data, AI curation and
+/// update checks). Keeping these off the interactive worker means opening a playlist or
+/// loading artwork never waits behind a multi-request For You refresh or an AI call.
+pub fn background_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.Shared<SearchInner>) needs { http.Client, std.sys.Clock } {
+    let slot = slot_of(inner)
+    let alive = true
+    while alive {
+        let cmd = try { rx.recv()? } catch { std.sync.ChannelClosed { .. } => { alive = false; SearchCmd { generation: 0, query: "", creds: spotify.Credentials { client_id: "", client_secret: "" } } } }
+        if alive {
+            if cmd.kind == 12u64 {
+                let access = cmd.token.clone()
+                let refreshed: Option<spotify.UserToken> = .None
+                let result: Result<ForYouBundle, spotify.Error> = fetch_for_you_bundle(access)
+                let unauthorized = match result {
+                    .Err(err) => is_unauthorized(err),
+                    .Ok(_) => false,
+                }
+                if unauthorized {
+                    let auth = slot_auth(inner)
+                    let (cid, rt) = auth
+                    match refresh_worker_user(cid, rt) {
+                        .Some(tok) => {
+                            access = tok.access_token.clone()
+                            if tok.refresh_token.len() > 0u64 {
+                                let auth2 = slot_auth(inner)
+                                let (cid2, _rt2) = auth2
+                                slot_set_auth(slot, cid2, tok.refresh_token)
+                            }
+                            refreshed = .Some(tok)
+                            result = fetch_for_you_bundle(access)
+                        }
+                        .None => {}
+                    }
+                }
+                let outcome = match result {
+                    .Ok(b) => SearchOutcome { kind: 9, generation: cmd.generation, for_you_recent: b.recent, for_you_top_short: b.top_short, for_you_top_medium: b.top_medium, for_you_top_long: b.top_long, user_token: refreshed },
+                    .Err(err) => SearchOutcome { kind: 9, generation: cmd.generation, error: .Some(err), user_token: refreshed },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 13u64 {
+                let cfg = ai.Config { api_key: cmd.ai_api_key.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
+                let prompt = cmd.query.clone()
+                let norm = ai.Config.normalized(cfg)
+                let provider = ai.PROVIDER_OPENCODE.clone()
+                let model = norm.model.clone()
+                let result: Result<ai.Curation, ai.Error> = try ai.curate(norm, prompt)
+                let outcome = match result {
+                    .Ok(cur) => {
+                        let pt = cur.prompt_tokens
+                        let ct = cur.completion_tokens
+                        let tt = cur.total_tokens
+                        let cost_ok = cur.cost_available
+                        let cost = cur.cost_usd
+                        let cost_est = cur.cost_estimated
+                        let billing = cur.billing_source.clone()
+                        let list_ok = cur.list_cost_available
+                        let list = cur.list_cost_usd
+                        let allow_ok = cur.allowance_available
+                        let allow = cur.allowance_usd
+                        SearchOutcome { kind: 10, generation: cmd.generation, ai_mixes: cur.mixes, ai_provider: provider, ai_model: model, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_list_cost_available: list_ok, ai_list_cost_usd: list, ai_allowance_available: allow_ok, ai_allowance_usd: allow }
+                    }
+                    .Err(err) => SearchOutcome { kind: 10, generation: cmd.generation, ai_error: ai.Error.message(err), ai_provider: provider, ai_model: model },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 8u64 {
+                let outcome = match fetch_latest_release() {
+                    .Ok(rel) => {
+                        let tag = rel.tag_name.clone()
+                        let page = rel.html_url.clone()
+                        let url = pick_update_asset(rel)
+                        SearchOutcome { kind: 6, update_version: tag, update_url: url, update_page_url: page }
+                    }
+                    .Err(msg) => SearchOutcome { kind: 6, update_error: msg },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move slot)
+    std.sync.Shared.release_with(move inner) { move v =>
+        std.sync.Sink.release(move v.tx)
+        std.sync.Sink.release(move v.bg_tx)
+        std.sync.Shared.release_mutex(move v.slot)
+    }
+}
+
 /// The long-lived worker loop forked in `main`: receives commands until the channel
 /// closes. Searches publish their outcome, then preload artwork for the result tracks
 /// (in order); single-art commands (now-playing) publish one image outcome. Anything
@@ -643,6 +756,7 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
             } else if cmd.kind == 9u64 {
                 user_client_id = cmd.client_id.clone()
                 user_refresh_token = cmd.token.clone()
+                slot_set_auth(slot, user_client_id, user_refresh_token)
             } else if cmd.kind == 5u64 {
                 let refresh_result: Result<spotify.UserToken, spotify.Error> = try spotify.refresh_user_token(cmd.client_id, cmd.token)
                 let outcome = match refresh_result {
@@ -692,55 +806,6 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                     .Err(err) => SearchOutcome { kind: 4, generation: cmd.generation, error: .Some(err) },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
-            } else if cmd.kind == 12u64 {
-                let access = cmd.token.clone()
-                let refreshed: Option<spotify.UserToken> = .None
-                let result: Result<ForYouBundle, spotify.Error> = fetch_for_you_bundle(access)
-                let unauthorized = match result {
-                    .Err(err) => is_unauthorized(err),
-                    .Ok(_) => false,
-                }
-                if unauthorized {
-                    match refresh_worker_user(user_client_id, user_refresh_token) {
-                        .Some(tok) => {
-                            access = tok.access_token.clone()
-                            if tok.refresh_token.len() > 0u64 { user_refresh_token = tok.refresh_token.clone() }
-                            refreshed = .Some(tok)
-                            result = fetch_for_you_bundle(access)
-                        }
-                        .None => {}
-                    }
-                }
-                let outcome = match result {
-                    .Ok(b) => SearchOutcome { kind: 9, generation: cmd.generation, for_you_recent: b.recent, for_you_top_short: b.top_short, for_you_top_medium: b.top_medium, for_you_top_long: b.top_long, user_token: refreshed },
-                    .Err(err) => SearchOutcome { kind: 9, generation: cmd.generation, error: .Some(err), user_token: refreshed },
-                }
-                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
-            } else if cmd.kind == 13u64 {
-                let cfg = ai.Config { api_key: cmd.ai_api_key.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
-                let prompt = cmd.query.clone()
-                let norm = ai.Config.normalized(cfg)
-                let provider = ai.PROVIDER_OPENCODE.clone()
-                let model = norm.model.clone()
-                let result: Result<ai.Curation, ai.Error> = try ai.curate(norm, prompt)
-                let outcome = match result {
-                    .Ok(cur) => {
-                        let pt = cur.prompt_tokens
-                        let ct = cur.completion_tokens
-                        let tt = cur.total_tokens
-                        let cost_ok = cur.cost_available
-                        let cost = cur.cost_usd
-                        let cost_est = cur.cost_estimated
-                        let billing = cur.billing_source.clone()
-                        let list_ok = cur.list_cost_available
-                        let list = cur.list_cost_usd
-                        let allow_ok = cur.allowance_available
-                        let allow = cur.allowance_usd
-                        SearchOutcome { kind: 10, generation: cmd.generation, ai_mixes: cur.mixes, ai_provider: provider, ai_model: model, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_list_cost_available: list_ok, ai_list_cost_usd: list, ai_allowance_available: allow_ok, ai_allowance_usd: allow }
-                    }
-                    .Err(err) => SearchOutcome { kind: 10, generation: cmd.generation, ai_error: ai.Error.message(err), ai_provider: provider, ai_model: model },
-                }
-                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 10u64 {
                 let access = cmd.token.clone()
                 let refreshed: Option<spotify.UserToken> = .None
@@ -787,17 +852,6 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let outcome = match result {
                     .Ok(_) => SearchOutcome { kind: 8, generation: cmd.generation, user_token: refreshed },
                     .Err(err) => SearchOutcome { kind: 8, generation: cmd.generation, error: .Some(err), user_token: refreshed },
-                }
-                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
-            } else if cmd.kind == 8u64 {
-                let outcome = match fetch_latest_release() {
-                    .Ok(rel) => {
-                        let tag = rel.tag_name.clone()
-                        let page = rel.html_url.clone()
-                        let url = pick_update_asset(rel)
-                        SearchOutcome { kind: 6, update_version: tag, update_url: url, update_page_url: page }
-                    }
-                    .Err(msg) => SearchOutcome { kind: 6, update_error: msg },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 7u64 {
@@ -905,6 +959,7 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
     std.sync.Shared.release_mutex(move slot)
     std.sync.Shared.release_with(move inner) { move v =>
         std.sync.Sink.release(move v.tx)
+        std.sync.Sink.release(move v.bg_tx)
         std.sync.Shared.release_mutex(move v.slot)
     }
 }

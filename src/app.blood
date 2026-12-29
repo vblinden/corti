@@ -332,6 +332,8 @@ pub struct State {
     pub restore_paused_ready: bool = false
     pub restore_volume_pending: bool = false
     pub restore_volume: u64 = 40
+    /// Throttles periodic Tick session snapshots so big playlists don't stall every second.
+    pub session_saved_ns: i64 = 0
     /// Query of the in-flight search (becomes the new search tab's title) and id of the
     /// in-flight playlist fetch (fills that playlist tab).
     pub pending_query: str = ""
@@ -884,7 +886,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     check_for_updates(mut s, false)
                 }
             }
-            session_save(s)
+            if s.session_saved_ns == 0i64 || (now_ns >= s.session_saved_ns && now_ns - s.session_saved_ns >= 5_000_000_000i64) {
+                session_save(s)
+                s.session_saved_ns = now_ns
+            }
         }
         .Quit => {
             session_save(s)
