@@ -77,8 +77,8 @@ priv struct ArtistName { name: str }
 @derive(std.Json)
 priv struct ApiImage {
     url: str
-    width: u64 = 0
-    height: u64 = 0
+    width: Option<u64> = Option.None
+    height: Option<u64> = Option.None
 }
 
 @derive(std.Json)
@@ -221,17 +221,21 @@ priv fn track_from_api(move t: ApiTrack, added_at: str) -> Track {
     let art_url: str = ""
     let best_w: u64 = 0
     for img in t.album.images {
-        if img.width >= 64u64 && (best_w == 0u64 || img.width < best_w) {
+        let w = match img.width { .Some(v) => v, .None => 0u64 }
+        if w >= 64u64 && (best_w == 0u64 || w < best_w) {
             art_url = img.url.clone()
-            best_w = img.width
+            best_w = w
         }
     }
     if art_url.len() == 0 {
         let largest_w: u64 = 0
+        let have = false
         for img in t.album.images {
-            if img.width > largest_w {
+            let w = match img.width { .Some(v) => v, .None => 0u64 }
+            if !have || w > largest_w {
                 art_url = img.url.clone()
-                largest_w = img.width
+                largest_w = w
+                have = true
             }
         }
     }
@@ -428,17 +432,21 @@ priv fn playlist_image_url(images: Vec<ApiImage>) -> str {
     let url = ""
     let best_w = 0u64
     for img in images {
-        if img.width >= 64u64 && (best_w == 0u64 || img.width < best_w) {
+        let w = match img.width { .Some(v) => v, .None => 0u64 }
+        if w >= 64u64 && (best_w == 0u64 || w < best_w) {
             url = img.url.clone()
-            best_w = img.width
+            best_w = w
         }
     }
     if url.len() == 0u64 {
         let largest_w = 0u64
+        let have = false
         for img in images {
-            if img.width > largest_w {
+            let w = match img.width { .Some(v) => v, .None => 0u64 }
+            if !have || w > largest_w {
                 url = img.url.clone()
-                largest_w = img.width
+                largest_w = w
+                have = true
             }
         }
     }

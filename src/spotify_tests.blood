@@ -80,14 +80,14 @@ test "playlists decode the 2026 items.total track count" {
 
 test "playlist search skips null entries and reads items.total" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"playlists":{"items":[null,{"id":"p1","name":"Chill Techno","uri":"spotify:playlist:p1","items":{"total":61},"owner":{"display_name":"Emma"},"images":[{"url":"https://img.example/640.jpg","width":640,"height":640},{"url":"https://img.example/64.jpg","width":64,"height":64}]},null]}}"#)
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"playlists":{"items":[null,{"id":"p1","name":"Chill Techno","uri":"spotify:playlist:p1","items":{"total":61},"owner":{"display_name":"Emma"},"images":[{"url":"https://img.example/cover.jpg","width":null,"height":null}]},null]}}"#)
         let playlists = spotify.search_playlists("tok", "chill techno")?
         assert playlists.len() == 1u64
         assert playlists[0].id == "p1"
         assert playlists[0].name == "Chill Techno"
         assert playlists[0].track_count == 61u64
         assert playlists[0].owner == "Emma"
-        assert playlists[0].image_url == "https://img.example/64.jpg"
+        assert playlists[0].image_url == "https://img.example/cover.jpg"
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
         assert sent[0].url == "https://api.spotify.com/v1/search?type=playlist&limit=10&q=chill%20techno"
