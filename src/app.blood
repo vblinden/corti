@@ -553,6 +553,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.sort_menu_open = false
             s.tab = .Settings
             s.active_tab = .None
+            s.notice = ""
             session_save(s)
         }
         .TabHistory => {
@@ -1022,7 +1023,7 @@ pub fn check_for_updates(mut s: State, manual: bool) needs { SearchWorker, std.s
     s.update_manual = manual
     s.update_error = ""
     s.update_last_check_ns = std.time.wall_ns()
-    if manual { s.notice = "Checking for updates…" }
+    if manual && !(s.tab is .Settings) { s.notice = "Checking for updates…" }
     SearchWorker.check_update()
 }
 
@@ -1123,6 +1124,7 @@ priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env
         }
         .Err(msg) => {
             s.update_installing = false
+            s.update_error = msg.clone()
             s.notice = msg
         }
     }
@@ -1309,7 +1311,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 s.update_manual = false
                 if outcome.update_error.len() > 0u64 {
                     s.update_error = outcome.update_error.clone()
-                    if manual { s.notice = "Update check failed: ${outcome.update_error}" }
+                    if manual && !(s.tab is .Settings) { s.notice = "Update check failed: ${outcome.update_error}" }
                     return true
                 }
                 if is_newer_version(outcome.update_version, APP_VERSION) {
@@ -1318,17 +1320,17 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         s.update_version = outcome.update_version.clone()
                         s.update_url = outcome.update_url.clone()
                         s.update_page_url = outcome.update_page_url.clone()
-                        s.notice = "Update available: ${outcome.update_version}. Use the Update button in the titlebar."
+                        if !(s.tab is .Settings) { s.notice = "Update available: ${outcome.update_version}. Use the Update button in the titlebar." }
                     } else {
                         s.update_error = "Release ${outcome.update_version} has no app download."
-                        if manual { s.notice = s.update_error.clone() }
+                        if manual && !(s.tab is .Settings) { s.notice = s.update_error.clone() }
                     }
                 } else {
                     s.update_error = ""
                     s.update_version = ""
                     s.update_url = ""
                     s.update_page_url = ""
-                    if manual { s.notice = "Corti ${APP_VERSION} is up to date." }
+                    if manual && !(s.tab is .Settings) { s.notice = "Corti ${APP_VERSION} is up to date." }
                 }
                 return true
             }
@@ -2646,7 +2648,6 @@ priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
             draw_history_tab(s, p, mut v)
         }
         .Settings => {
-            if s.notice.len() > 0 { draw_notice(s, p, mut v) }
             draw_settings(s, p, mut v)
         }
     }
