@@ -23,6 +23,7 @@ pub struct HistoryEntry {
     pub artists: str = ""
     pub album: str = ""
     pub duration_ms: u64 = 0
+    pub art_url: str = ""
 }
 
 /// Persisted AI-curated For You mix (~/.cache/corti/ai_mixes.json).
@@ -216,6 +217,7 @@ pub enum Msg {
     CloseTab(u64)
     PlayTabTrack(u64, u64)
     ScrollTrackList(f32)
+    ScrollHistoryList(f32)
     SetTrackScrollRatio(f32)
     ScrollbarGrab(f32, f32, f32)
     ScrollbarMove(f32, f32)
@@ -371,6 +373,11 @@ pub struct State {
     /// Recently played tracks (History tab), newest first.
     pub history: Vec<HistoryEntry> = []
     pub history_last_uri: str = ""
+    /// Virtual-list state for the History tab (base view, not a titlebar tab).
+    pub history_vlist: Option<ui.VList> = Option.None
+    pub history_vlist_len: u64 = 0
+    pub history_vlist_view: f32 = 0.0
+    pub history_list_view_h: f32 = 0.0
     /// True for the dev blood theme (#cf1020); false for the default Spotify green.
     /// `CORTI_THEME=blood` opts into the crimson dev palette.
     pub blood_theme: bool = false
@@ -465,7 +472,9 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
         return s
     }
     apply_ai_cache(mut s)
+    backfill_history_art(mut s)
     ensure_active_track_list(mut s)
+    ensure_history_track_list(mut s)
     refresh_from_player(mut s)
     queue_restored_tab_art(mut s)
     // A stored user token lets the Playlists tab load right away.
@@ -736,6 +745,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             } else {
                 s.tab = .History
                 s.active_tab = .None
+                backfill_history_art(mut s)
             }
             session_save(s)
         }
@@ -822,6 +832,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
         .ScrollTrackList(dy) => scroll_track_list(mut s, dy)
+        .ScrollHistoryList(dy) => scroll_history_list(mut s, dy)
         .SetTrackScrollRatio(ratio) => set_track_list_scroll_ratio(mut s, ratio)
         .ScrollbarGrab(ratio, bar_h, grab_off) => {
             s.scrollbar_dragging = true
@@ -952,6 +963,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
     }
     ensure_active_track_list(mut s)
+    ensure_history_track_list(mut s)
     trim_art_queue(mut s)
     queue_visible_active_art(mut s)
     pump_art_queue(mut s)
@@ -994,6 +1006,9 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
         if s.now.duration_ms == 0u64 { s.now.duration_ms = prev.duration_ms }
         if s.restore_volume_pending { s.now.volume = s.restore_volume }
     }
+    if s.now.uri.len() > 0 && s.now.uri == prev.uri && s.now.art_url.len() == 0 && prev.art_url.len() > 0 {
+        s.now.art_url = prev.art_url.clone()
+    }
     if (s.now.uri.len() > 0 || s.now.name.len() > 0) && (s.now.name.len() == 0 || s.now.artist.len() == 0 || s.now.duration_ms == 0u64) {
         for t in s.tracks {
             if t.uri == s.now.uri {
@@ -1001,6 +1016,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
                 if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
                 if s.now.album.len() == 0 { s.now.album = t.album.clone() }
                 if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                if s.now.art_url.len() == 0 && t.art_url.len() > 0 { s.now.art_url = t.art_url.clone() }
                 break
             }
         }
@@ -1011,6 +1027,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
                     if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
                     if s.now.album.len() == 0 { s.now.album = t.album.clone() }
                     if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                    if s.now.art_url.len() == 0 && t.art_url.len() > 0 { s.now.art_url = t.art_url.clone() }
                 }
             }
         }
@@ -1020,6 +1037,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
                 if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
                 if s.now.album.len() == 0 { s.now.album = t.album.clone() }
                 if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                if s.now.art_url.len() == 0 && t.art_url.len() > 0 { s.now.art_url = t.art_url.clone() }
                 break
             }
         }
@@ -1152,31 +1170,47 @@ priv fn take_art_inflight(mut s: State, uri: str) -> Option<ArtRequest> {
 /// not be evicted or have queued art dropped.
 priv fn active_art_keep(s: State) -> Vec<str> {
     let keep: Vec<str> = []
-    match s.active_tab {
-        .Some(ti) => {
-            if ti < s.tabs.len() {
-                if s.tabs[ti].kind == 1u8 {
-                    match s.tabs[ti].vlist {
-                        .Some(vl) => {
-                            let at = vl.shown()
-                            let n = s.tabs[ti].tracks.len()
-                            let end = if at.end < n { at.end } else { n }
-                            let use_sorted = s.tabs[ti].sort != 0u64 && s.tabs[ti].sorted_cache.len() == n
-                            let i = at.first
-                            while i < end {
-                                let tr = if use_sorted { s.tabs[ti].sorted_cache[i] } else { s.tabs[ti].tracks[i] }
-                                keep.push(tr.uri.clone())
-                                i += 1u64
-                            }
-                        }
-                        .None => {}
-                    }
-                } else {
-                    for tr in s.tabs[ti].tracks { keep.push(tr.uri.clone()) }
+    if history_view_active(s) {
+        match s.history_vlist {
+            .Some(vl) => {
+                let at = vl.shown()
+                let n = s.history.len()
+                let end = if at.end < n { at.end } else { n }
+                let i = at.first
+                while i < end {
+                    if s.history[i].uri.len() > 0u64 { keep.push(s.history[i].uri.clone()) }
+                    i += 1u64
                 }
             }
+            .None => {}
         }
-        .None => {}
+    } else {
+        match s.active_tab {
+            .Some(ti) => {
+                if ti < s.tabs.len() {
+                    if s.tabs[ti].kind == 1u8 {
+                        match s.tabs[ti].vlist {
+                            .Some(vl) => {
+                                let at = vl.shown()
+                                let n = s.tabs[ti].tracks.len()
+                                let end = if at.end < n { at.end } else { n }
+                                let use_sorted = s.tabs[ti].sort != 0u64 && s.tabs[ti].sorted_cache.len() == n
+                                let i = at.first
+                                while i < end {
+                                    let tr = if use_sorted { s.tabs[ti].sorted_cache[i] } else { s.tabs[ti].tracks[i] }
+                                    keep.push(tr.uri.clone())
+                                    i += 1u64
+                                }
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        for tr in s.tabs[ti].tracks { keep.push(tr.uri.clone()) }
+                    }
+                }
+            }
+            .None => {}
+        }
     }
     if s.now.uri.len() > 0u64 { keep.push(s.now.uri.clone()) }
     move keep
@@ -1224,15 +1258,31 @@ priv fn track_list_view_h(s: State) -> f32 {
         }
         .None => {}
     }
+    if history_view_active(s) && s.history_list_view_h > 1.0 {
+        return s.history_list_view_h
+    }
     let wh = if s.window_h > 0.0 { s.window_h } else { 640.0 }
-    let h = wh - 330.0
+    let deduct = if history_view_active(s) { 200.0 } else { 330.0 }
+    let h = wh - deduct
     if h < 180.0 { 180.0 } else { h }
+}
+
+/// True when the History base view is the active list (no open titlebar tab selected).
+priv fn history_view_active(s: State) -> bool {
+    s.tab is .History && s.active_tab is .None
 }
 
 /// Records the real scrollbar viewport height from a pointer event and rebuilds the virtual
 /// list for that height when it changed (preserving the scroll offset).
 priv fn set_active_list_view_h(mut s: State, h: f32) {
     if h <= 1.0 { return }
+    if history_view_active(s) {
+        if (s.history_list_view_h - h).abs() > 0.5 {
+            s.history_list_view_h = h
+            ensure_history_track_list(mut s)
+        }
+        return
+    }
     match s.active_tab {
         .Some(ti) => {
             if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && (s.tabs[ti].list_view_h - h).abs() > 0.5 {
@@ -1249,6 +1299,7 @@ priv fn clear_list_view_overrides(mut s: State) {
     for i in 0..s.tabs.len() {
         s.tabs[i].list_view_h = 0.0
     }
+    s.history_list_view_h = 0.0
 }
 
 /// Rebuilds the active playlist's virtual list when its track count changes, and keeps a
@@ -1290,6 +1341,39 @@ priv fn ensure_active_track_list(mut s: State) {
     }
 }
 
+/// Rebuilds the History tab's virtual list when its length/viewport changes.
+priv fn ensure_history_track_list(mut s: State) {
+    if !history_view_active(s) { return }
+    let n = s.history.len()
+    if n == 0u64 {
+        s.history_vlist = .None
+        s.history_vlist_len = 0u64
+        return
+    }
+    let view_h = track_list_view_h(s)
+    let need_list = match s.history_vlist {
+        .Some(_) => s.history_vlist_len != n || (s.history_vlist_view - view_h).abs() > 0.5,
+        .None => true,
+    }
+    if need_list {
+        let old_offset = match s.history_vlist {
+            .Some(vl) => vl.offset(),
+            .None => 0i64,
+        }
+        let heights: Vec<i64> = []
+        let heads: Vec<bool> = []
+        for _i in 0..n {
+            heights.push(ui.engine.units(62.0))
+            heads.push(false)
+        }
+        let fresh = ui.VList.from(n, 0, heights, heads, view_h, 600.0)
+        if old_offset > 0i64 { let _ = fresh.scroll_to(old_offset) }
+        s.history_vlist = .Some(fresh)
+        s.history_vlist_len = n
+        s.history_vlist_view = view_h
+    }
+}
+
 priv fn scroll_track_list(mut s: State, dy: f32) {
     match s.active_tab {
         .Some(ti) => {
@@ -1308,7 +1392,38 @@ priv fn scroll_track_list(mut s: State, dy: f32) {
     }
 }
 
+priv fn scroll_history_list(mut s: State, dy: f32) {
+    if !history_view_active(s) { return }
+    let vl_opt = std.mem.take(mut s.history_vlist)
+    match vl_opt {
+        .Some(vl) => {
+            let updated = vl
+            let _changed = updated.scroll_by(dy)
+            s.history_vlist = .Some(updated)
+        }
+        .None => {}
+    }
+}
+
 priv fn set_track_list_scroll_ratio(mut s: State, ratio_in: f32) {
+    if history_view_active(s) {
+        let n = s.history.len()
+        let view_h = track_list_view_h(s)
+        let max_pts = n.to_f32() * 62.0 - view_h
+        if max_pts <= 0.0 { return }
+        let ratio = if ratio_in < 0.0 { 0.0 } else if ratio_in > 1.0 { 1.0 } else { ratio_in }
+        let target = ui.engine.units(max_pts * ratio)
+        let vl_opt = std.mem.take(mut s.history_vlist)
+        match vl_opt {
+            .Some(vl) => {
+                let updated = vl
+                let _ = updated.scroll_to(target)
+                s.history_vlist = .Some(updated)
+            }
+            .None => {}
+        }
+        return
+    }
     match s.active_tab {
         .Some(ti) => {
             if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
@@ -1354,10 +1469,29 @@ priv fn queue_visible_tab_art(mut s: State, index: u64) {
     }
 }
 
+priv fn queue_visible_history_art(mut s: State) {
+    let at = match s.history_vlist {
+        .Some(vl) => vl.shown(),
+        .None => return,
+    }
+    let n = s.history.len()
+    let end = if at.end < n { at.end } else { n }
+    let i = at.first
+    while i < end {
+        let h = s.history[i]
+        if h.uri.len() > 0u64 && h.art_url.len() > 0u64 {
+            queue_art_job(mut s, h.uri.clone(), h.art_url.clone())
+        }
+        i += 1u64
+    }
+}
+
 priv fn queue_visible_active_art(mut s: State) {
     match s.active_tab {
         .Some(ti) => queue_visible_tab_art(mut s, ti),
-        .None => {}
+        .None => {
+            if history_view_active(s) { queue_visible_history_art(mut s) }
+        }
     }
 }
 
@@ -2346,6 +2480,7 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
         uri: picked.uri.clone()
         duration_ms: picked.duration_ms
         position_ms: 0
+        art_url: picked.art_url.clone()
     }
     player.Player.play_tracks(uris, i) catch { err => { s.notice = err.message; return } }
     s.queue = clone_tracks(list)
@@ -2373,7 +2508,7 @@ priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     if i >= s.history.len() { return }
     let list: Vec<spotify.Track> = []
     for h in s.history {
-        list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone() })
+        list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone() })
     }
     play_track_list(mut s, list, i, mut cmds)
 }
@@ -2893,10 +3028,10 @@ priv fn record_history(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if s.now.uri == s.history_last_uri { return }
     s.history_last_uri = s.now.uri.clone()
     let next: Vec<HistoryEntry> = []
-    next.push(HistoryEntry { uri: s.now.uri.clone(), name: s.now.name.clone(), artists: s.now.artist.clone(), album: s.now.album.clone(), duration_ms: s.now.duration_ms })
+    next.push(HistoryEntry { uri: s.now.uri.clone(), name: s.now.name.clone(), artists: s.now.artist.clone(), album: s.now.album.clone(), duration_ms: s.now.duration_ms, art_url: s.now.art_url.clone() })
     for h in s.history {
         if h.uri != s.now.uri && next.len() < 100u64 {
-            next.push(HistoryEntry { uri: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms })
+            next.push(HistoryEntry { uri: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, art_url: h.art_url.clone() })
         }
     }
     s.history = move next
@@ -3021,11 +3156,39 @@ priv fn history_tracks(s: State) -> Vec<spotify.Track> {
             album: h.album.clone()
             duration_ms: h.duration_ms
             uri: h.uri.clone()
-            art_url: ""
+            art_url: h.art_url.clone()
             added_at: ""
         })
     }
     out
+}
+
+/// Finds a known album-art URL for `uri` in the current queue/tabs/results.
+priv fn lookup_art_url(s: State, uri: str) -> str {
+    if s.now.uri == uri && s.now.art_url.len() > 0 { return s.now.art_url.clone() }
+    for t in s.tracks {
+        if t.uri == uri && t.art_url.len() > 0 { return t.art_url.clone() }
+    }
+    for t in s.queue {
+        if t.uri == uri && t.art_url.len() > 0 { return t.art_url.clone() }
+    }
+    for tab in s.tabs {
+        for t in tab.tracks {
+            if t.uri == uri && t.art_url.len() > 0 { return t.art_url.clone() }
+        }
+    }
+    ""
+}
+
+/// Fills missing art URLs on older history entries from loaded tracks/queue.
+priv fn backfill_history_art(mut s: State) {
+    for i in 0..s.history.len() {
+        if s.history[i].art_url.len() == 0 && s.history[i].uri.len() > 0 {
+            let uri = s.history[i].uri.clone()
+            let url = lookup_art_url(s, uri)
+            if url.len() > 0 { s.history[i].art_url = move url }
+        }
+    }
 }
 
 priv fn clone_for_you_mix(m: ForYouMix) -> ForYouMix {
@@ -4185,14 +4348,28 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
 priv fn draw_track_scrollbar(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     if tab_idx >= s.tabs.len() { return }
     let count = s.tabs[tab_idx].tracks.len()
-    if count == 0u64 { return }
-    let view_h = track_list_view_h(s)
-    let content_h = count.to_f32() * 62.0
-    if content_h <= view_h + 1.0 { return }
     let offset_pts = match s.tabs[tab_idx].vlist {
         .Some(vl) => ui.engine.points(vl.offset()),
         .None => 0.0,
     }
+    draw_scrollbar_ui(s, p, count, offset_pts, mut v)
+}
+
+priv fn draw_history_scrollbar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let count = s.history.len()
+    let offset_pts = match s.history_vlist {
+        .Some(vl) => ui.engine.points(vl.offset()),
+        .None => 0.0,
+    }
+    draw_scrollbar_ui(s, p, count, offset_pts, mut v)
+}
+
+/// Shared slim scrollbar for virtualized track lists (playlist tabs and History).
+priv fn draw_scrollbar_ui(s: State, p: Palette, count: u64, offset_pts: f32, mut v: ui.View<Msg>) {
+    if count == 0u64 { return }
+    let view_h = track_list_view_h(s)
+    let content_h = count.to_f32() * 62.0
+    if content_h <= view_h + 1.0 { return }
     let max_off = content_h - view_h
     let ratio = if max_off > 0.0 { offset_pts / max_off } else { 0.0 }
     let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
@@ -5885,13 +6062,27 @@ priv fn draw_history_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         v.text("label", "RECENTLY PLAYED", lab_st)
         v.text("count", "${s.history.len()} tracks", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) }))
     }
-    v.scroll("histlist", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-        for i in 0..s.history.len() {
-            let h = s.history[i]
-            let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone() }
-            let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-            draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayHistory(i), mut v)
+    let total = s.history.len()
+    let fallback_end = if total < 20u64 { total } else { 20u64 }
+    let at = match s.history_vlist {
+        .Some(vl) => vl.shown(),
+        .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
+    }
+    v.stack("histresults", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.list("histlist", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
+            for i in at.first..at.end {
+                if i >= total { break }
+                let h = s.history[i]
+                let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone() }
+                let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayHistory(i), mut v)
+            }
         }
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
+            .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollHistoryList(dy)),
+            _ => ui.Reply.Pass,
+        })
+        draw_history_scrollbar(s, p, mut v)
     }
 }
 

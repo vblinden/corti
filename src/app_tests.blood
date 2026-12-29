@@ -966,13 +966,15 @@ test "history records played tracks newest first and deduplicates" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let st = ready_state()
-        st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:1", duration_ms: 1000 }
+        st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:1", duration_ms: 1000, art_url: "https://img.example/1.jpg" }
         apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
-        st.now = player.NowPlaying { state: .Playing, name: "Two", artist: "B", album: "Y", uri: "spotify:track:2", duration_ms: 2000 }
+        st.now = player.NowPlaying { state: .Playing, name: "Two", artist: "B", album: "Y", uri: "spotify:track:2", duration_ms: 2000, art_url: "https://img.example/2.jpg" }
         apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
         assert st.history.len() == 2u64
         assert st.history[0].uri == "spotify:track:2"
+        assert st.history[0].art_url == "https://img.example/2.jpg"
         assert st.history[1].uri == "spotify:track:1"
+        assert st.history[1].art_url == "https://img.example/1.jpg"
         // Replaying track 1 moves it to the front without duplicating.
         st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:1", duration_ms: 1000 }
         apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
@@ -980,6 +982,50 @@ test "history records played tracks newest first and deduplicates" {
         assert st.history[0].uri == "spotify:track:1"
         assert (std.sys.Fs.exists(history_path()) ?? false)
     }
+}
+
+test "history virtualizes rows, loads art lazily and has a scrollbar" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let hist: Vec<HistoryEntry> = []
+        for i in 0..100u64 {
+            hist.push(HistoryEntry { uri: "spotify:track:h${i}", name: "History ${i}", artists: "Artist", album: "Album", duration_ms: 1000, art_url: "https://img.example/h${i}.jpg" })
+        }
+        st.history = move hist
+        st.tab = Tab.History
+        st.active_tab = .None
+        ensure_history_track_list(mut st)
+        queue_visible_active_art(mut st)
+        pump_art_queue(mut st)
+        assert st.history_vlist is .Some(_)
+        assert str_in(st.art_pending, "spotify:track:h0")
+        assert st.art_pending.len() < 60u64
+        assert st.art_inflight.len() == 4u64
+
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let list = ui.key("root").child("shellwrap").child("shell").child("histresults").child("histlist")
+        assert w.slab.v.decl.find(list.index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(list.index(99u64)) is .None
+        assert w.slab.v.decl.len() < 500u64
+        let bar = ui.key("root").child("shellwrap").child("shell").child("histresults").child("scrollarea").child("bar")
+        assert w.slab.v.decl.find(bar.child("rail").child("track")) is .Some(_)
+        assert w.slab.v.decl.find(bar.child("thumbpos").child("thumb")) is .Some(_)
+
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SetTrackScrollRatio(1.0), mut cmds)
+        let last_end = match st.history_vlist {
+            .Some(vl) => vl.shown().end,
+            .None => 0u64,
+        }
+        assert last_end == 100u64
+        assert str_in(st.art_pending, "spotify:track:h99")
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "palette search shows Spotify playlists and opens one" {
