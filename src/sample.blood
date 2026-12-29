@@ -20,6 +20,11 @@ pub fn sample_state(mode: str) -> State {
     s.soloist_key_saved = true
     s.soloist_found = true
     s.account = player.AccountState.Ready
+    if mode == "loading" {
+        s.account = player.AccountState.Connecting
+        s.phase = Phase.Loading
+        return s
+    }
     if mode == "signin" {
         s.account = player.AccountState.NeedsLogin
         s.phase = Phase.SignIn

@@ -123,6 +123,7 @@ pub enum Msg {
 
 @derive(Copy, Eq) pub enum Phase {
     Welcome
+    Loading
     SignIn
     Ready
     Results
@@ -558,7 +559,9 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
         return
     }
     if s.account is .Ready {
-        if s.phase is .SignIn || s.phase is .Welcome { s.phase = if s.tracks.len() == 0 { .Ready } else { .Results } }
+        if s.phase is .SignIn || s.phase is .Welcome || s.phase is .Loading { s.phase = if s.tracks.len() == 0 { .Ready } else { .Results } }
+    } else if s.account is .Connecting {
+        s.phase = .Loading
     } else {
         s.phase = .SignIn
     }
@@ -638,7 +641,7 @@ priv fn save_credentials(mut s: State) needs { std.sys.Env, std.sys.Fs, player.P
 /// open advances the wizard without a restart. Skipped when no config file exists (yet).
 priv fn reload_config(mut s: State) needs { std.sys.Env, std.sys.Fs, player.Player } {
     if s.demo { return }
-    if !(s.phase is .Welcome) && !(s.phase is .SignIn) { return }
+    if !(s.phase is .Welcome) && !(s.phase is .SignIn) && !(s.phase is .Loading) { return }
     if s.config.soloist_path.len() > 0 {
         if std.sys.Fs.exists(s.config.soloist_path) ?? false { s.soloist_found = true }
     }
@@ -775,7 +778,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
     // Searching uses the app token and would work before sign-in, but playing needs the account,
     // so keep the sign-in card in front until the player is ready.
     if !(s.account is .Ready) {
-        s.phase = Phase.SignIn
+        s.phase = if s.account is .Connecting { .Loading } else { .SignIn }
         return
     }
     s.tab = .Search
@@ -1715,8 +1718,10 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 clip_children: true
             })
             v.col("shell", ui.Box { w: .Fill, h: .Fill, style: shell_st, gap: 0.0 }) { mut v =>
-                if !(s.phase is .Welcome) && !(s.phase is .SignIn) { draw_breadcrumb(s, p, mut v) }
-                if s.active_tab is .Some(tab_idx) {
+                if !(s.phase is .Welcome) && !(s.phase is .SignIn) && !(s.phase is .Loading) { draw_breadcrumb(s, p, mut v) }
+                if s.phase is .Loading {
+                    draw_loading(p, mut v)
+                } else if s.active_tab is .Some(tab_idx) {
                     if tab_idx < s.tabs.len() {
                         if s.notice.len() > 0 { draw_notice(s, p, mut v) }
                         draw_open_tab(s, p, tab_idx, mut v)
@@ -1726,7 +1731,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 } else {
                     draw_base_view(s, p, mut v)
                 }
-                draw_now_playing(s, p, mut v)
+                if !(s.phase is .Loading) { draw_now_playing(s, p, mut v) }
             }
             if s.palette_open { draw_palette(s, p, mut v) }
         }
@@ -1923,6 +1928,16 @@ priv fn lucide_volume(tint: ui.Color, size: f32, muted: bool, key: str, mut v: u
             c.arc(icon_pt(11.0, 12.0, s), 5.0 * s, -0.85, 0.85, st)
             c.arc(icon_pt(11.0, 12.0, s), 9.0 * s, -0.85, 0.85, st)
         }
+    })
+}
+
+/// Lucide `loader-circle` spinner (rotates with frame time).
+priv fn lucide_loader(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas(key, ui.Size { w: size, h: size }, |mut c, t| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        let a0 = t.cycle_ms(900u64) * 6.2831853
+        c.arc(icon_pt(12.0, 12.0, s), 9.0 * s, a0, a0 + 4.3, st)
     })
 }
 
@@ -2248,6 +2263,7 @@ priv fn draw_notice(s: State, p: Palette, mut v: ui.View<Msg>) {
 priv fn draw_body(s: State, p: Palette, mut v: ui.View<Msg>) {
     match s.phase {
         .Welcome => draw_wizard(s, p, mut v)
+        .Loading => draw_loading(p, mut v)
         .SignIn => draw_wizard(s, p, mut v)
         .Ready => draw_ready(p, mut v)
         .Failed => draw_failed(s.error, p, mut v)
@@ -2443,6 +2459,18 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
         }
       }
+    }
+}
+
+/// Startup splash shown while Soloist connects; the wizard appears once auth resolves.
+priv fn draw_loading(p: Palette, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    v.col("loading", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        v.decorative()
+        lucide_loader(p.accent, 28.0, "spin", mut v)
+        v.text("title", "Loading Spotify connection…", title_st)
+        v.text("sub", "Starting Soloist", sub_st)
     }
 }
 

@@ -7,7 +7,7 @@ namespace corti.player
 
 @derive(Copy, Eq, Show) pub enum PlaybackState { Stopped, Playing, Paused }
 
-@derive(Copy, Eq, Show) pub enum AccountState { NeedsLogin, SigningIn, Ready, Failed }
+@derive(Copy, Eq, Show) pub enum AccountState { Connecting, NeedsLogin, SigningIn, Ready, Failed }
 
 pub struct NowPlaying {
     pub state: PlaybackState = .Stopped
@@ -76,7 +76,9 @@ pub service Player {
 pub fn snapshot_from_status(move st: corti.engine.Status) -> Snapshot {
     let account = if st.auth == "ready" {
         AccountState.Ready
-    } else if st.auth == "logging_in" || st.auth == "connecting" {
+    } else if st.auth == "connecting" {
+        AccountState.Connecting
+    } else if st.auth == "logging_in" {
         AccountState.SigningIn
     } else if st.auth == "error" {
         AccountState.Failed

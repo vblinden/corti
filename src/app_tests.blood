@@ -493,7 +493,7 @@ test "an engine failure puts the app on the sign-in card with the error" {
 }
 
 test "every sample screen draws in a headless scene" {
-    for mode in ["welcome", "signin", "signingin", "ready", "failed", "empty", "results"] {
+    for mode in ["welcome", "loading", "signin", "signingin", "ready", "failed", "empty", "results"] {
         let st = sample_state(mode)
         let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
         w.prefer(.Instant)

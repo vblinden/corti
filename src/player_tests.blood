@@ -12,11 +12,11 @@ test "engine status needs_login maps to the sign-in screen state" {
     assert snap.now.name == ""
 }
 
-test "engine status logging_in and connecting both mean signing in" {
+test "engine status logging_in means signing in and connecting means starting up" {
     let a = player.snapshot_from_status(engine.Status { auth: "logging_in" })
     assert a.account is .SigningIn
     let b = player.snapshot_from_status(engine.Status { auth: "connecting" })
-    assert b.account is .SigningIn
+    assert b.account is .Connecting
 }
 
 test "engine status ready and playing maps the whole track" {
