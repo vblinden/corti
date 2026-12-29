@@ -25,6 +25,22 @@ pub struct HistoryEntry {
     pub duration_ms: u64 = 0
 }
 
+/// One AI curation call shown in Settings call history (~/.cache/corti/ai_history.json).
+@derive(std.Json)
+pub struct AiCall {
+    pub time_ns: i64 = 0
+    pub time_text: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub ok: bool = false
+    pub summary: str = ""
+    pub mix_count: u64 = 0
+    pub track_count: u64 = 0
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
 /// Persisted track shape for session restore (mirrors spotify.Track without requiring Json on it).
 @derive(std.Json)
 pub struct SessionTrack {
@@ -142,6 +158,7 @@ pub enum Msg {
     AiOpencodeModelChanged(str)
     AiOpencodeBaseChanged(str)
     SaveAiSettings
+    ClearAiHistory
     ClosePlaylist
     PlayHistory(u64)
     ActivateTab(u64)
@@ -342,6 +359,8 @@ pub struct State {
     pub for_you_candidates: Vec<spotify.Track> = []
     pub for_you_prompt: str = ""
     pub ai_save_msg: str = ""
+    /// Recent AI curation calls (newest first, persisted).
+    pub ai_history: Vec<AiCall> = []
     /// Active Settings section: 0 = General, 1 = AI.
     pub settings_tab: u64 = 0
     /// Open playlist tab to restore when leaving Settings (else History).
@@ -360,6 +379,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     let theme_env = std.sys.Env.var("CORTI_THEME") ?? ""
     s.blood_theme = theme_env == "blood" || theme_env == "red"
     s.history = history_load()
+    s.ai_history = ai_history_load()
     s.user_token = user_token_load()
     session_restore(mut s)
     if !s.config.is_complete() {
@@ -665,6 +685,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .SaveAiSettings => {
             save_ai_settings(mut s)
             if s.for_you_ai_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+        }
+        .ClearAiHistory => {
+            s.ai_history = []
+            ai_history_save(s.ai_history)
         }
         .ClosePlaylist => {
             s.active_tab = .None
@@ -1496,7 +1520,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
 /// anything is in flight. A non-blocking shared-slot read, so this never stalls the UI turn.
 /// Drains up to 32 finished worker outcomes per turn (artwork preloads arrive one per
 /// image) and re-arms the timer while anything is still in flight.
-priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let processed = 0u64
     let more = true
     while more && processed < 32u64 {
@@ -1514,7 +1538,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
 }
 
 /// Processes one worker outcome (if any) and reports whether one was consumed.
-priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match SearchWorker.poll() {
         .Some(outcome) => {
             if outcome.art_uri.len() > 0 {
@@ -1560,14 +1584,45 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             if outcome.kind == 10u64 {
                 s.for_you_ai_loading = false
+                let provider = outcome.ai_provider.clone()
+                let model = outcome.ai_model.clone()
+                let pt = outcome.ai_prompt_tokens
+                let ct = outcome.ai_completion_tokens
+                let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
                 if outcome.ai_error.len() > 0u64 {
-                    s.for_you_ai_error = outcome.ai_error.clone()
+                    let err = outcome.ai_error.clone()
+                    s.for_you_ai_error = err.clone()
                     s.for_you_ai = []
+                    rebuild_for_you(mut s)
+                    record_ai_call(mut s, AiCall {
+                        provider
+                        model
+                        ok: false
+                        summary: truncate(err, 140)
+                        prompt_tokens: pt
+                        completion_tokens: ct
+                        total_tokens: tt
+                    })
                 } else {
                     s.for_you_ai_error = ""
                     s.for_you_ai = build_ai_mixes(outcome.ai_mixes, s.for_you_candidates)
+                    let mix_count = s.for_you_ai.len()
+                    let track_count = 0u64
+                    for m in s.for_you_ai { track_count += m.tracks.len() }
+                    rebuild_for_you(mut s)
+                    let summary = "${mix_count} mixes - ${track_count} tracks"
+                    record_ai_call(mut s, AiCall {
+                        provider
+                        model
+                        ok: true
+                        summary
+                        mix_count
+                        track_count
+                        prompt_tokens: pt
+                        completion_tokens: ct
+                        total_tokens: tt
+                    })
                 }
-                rebuild_for_you(mut s)
                 return true
             }
             if outcome.kind == 7u64 {
@@ -2156,6 +2211,82 @@ priv fn history_save(s: State) needs { std.sys.Env, std.sys.Fs } {
     std.sys.write_text(path, std.json.encode(s.history)) catch { err => { let _ = err } }
 }
 
+/// ~/.cache/corti/ai_history.json
+pub fn ai_history_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".cache/corti"), "ai_history.json")
+}
+
+priv fn ai_history_load() -> Vec<AiCall> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(ai_history_path()) ?? ""
+    if text.len() == 0u64 { return [] }
+    let bytes = std.bytes.of_str(text)
+    let items: Vec<AiCall> = std.json.decode_bytes<Vec<AiCall>>(bytes.view_of()) catch { err => { let _ = err; return [] } }
+    items
+}
+
+priv fn ai_history_save(list: Vec<AiCall>) needs { std.sys.Env, std.sys.Fs } {
+    let path = ai_history_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(list)) catch { err => { let _ = err } }
+}
+
+priv fn clone_ai_call(c: AiCall) -> AiCall {
+    AiCall {
+        time_ns: c.time_ns
+        time_text: c.time_text.clone()
+        provider: c.provider.clone()
+        model: c.model.clone()
+        ok: c.ok
+        summary: c.summary.clone()
+        mix_count: c.mix_count
+        track_count: c.track_count
+        prompt_tokens: c.prompt_tokens
+        completion_tokens: c.completion_tokens
+        total_tokens: c.total_tokens
+    }
+}
+
+priv fn pad2_int(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+pub fn format_ai_time(ns: i64) -> str needs { std.sys.Clock } {
+    if ns <= 0i64 { return "" }
+    let ts = std.time.Timestamp { ns }
+    let dt = std.time.local(ts) catch { err => { let _ = err; std.time.utc(ts) } }
+    let y = dt.date.year
+    let month = dt.date.month.to_u64()
+    let day = dt.date.day.to_u64()
+    let hour = dt.time.hour.to_u64()
+    let minute = dt.time.minute.to_u64()
+    "${y}-${pad2_int(month)}-${pad2_int(day)} ${pad2_int(hour)}:${pad2_int(minute)}"
+}
+
+priv fn record_ai_call(mut s: State, call: AiCall) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let next: Vec<AiCall> = [AiCall {
+        time_ns: now
+        time_text: format_ai_time(now)
+        provider: call.provider.clone()
+        model: call.model.clone()
+        ok: call.ok
+        summary: call.summary.clone()
+        mix_count: call.mix_count
+        track_count: call.track_count
+        prompt_tokens: call.prompt_tokens
+        completion_tokens: call.completion_tokens
+        total_tokens: call.total_tokens
+    }]
+    let n = if s.ai_history.len() > 19u64 { 19u64 } else { s.ai_history.len() }
+    for i in 0..n {
+        next.push(clone_ai_call(s.ai_history[i]))
+    }
+    s.ai_history = move next
+    ai_history_save(s.ai_history)
+}
+
 /// Remembers the currently showing track at the front of History (deduplicated, capped 100).
 priv fn record_history(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if s.now.uri.len() == 0 || s.now.name.len() == 0 { return }
@@ -2378,6 +2509,10 @@ priv fn ai_provider_name(s: State) -> str {
 
 priv fn ai_configured(s: State) -> bool {
     s.config.to_ai_config().is_configured()
+}
+
+priv fn ai_provider_label(provider: str) -> str {
+    if provider == ai.PROVIDER_OPENCODE { "OpenCode API" } else if provider == ai.PROVIDER_CLOUDFLARE { "Cloudflare AI Gateway" } else { "AI" }
 }
 
 priv fn track_section(title: str, list: Vec<spotify.Track>) -> str {
@@ -4514,6 +4649,45 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 v.text_box("msg", "Settings are stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
                             }
                             flat_button(p, "saveai", "Save AI settings", Msg.SaveAiSettings, false, mut v)
+                        }
+                    }
+                    v.row("aihistoryhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                        v.text("title", "Call history", section_st)
+                        if s.ai_history.len() > 0u64 {
+                            flat_button(p, "clearhistory", "Clear history", Msg.ClearAiHistory, false, mut v)
+                        }
+                    }
+                    v.col("aihistory", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                        if s.ai_history.len() == 0u64 {
+                            v.row("empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.text_box("msg", "No AI calls yet. Save your settings and refresh For You to test the provider.", .Fill, .Hug, row_desc_st)
+                            }
+                        } else {
+                            for i in 0..s.ai_history.len() {
+                                if i > 0u64 {
+                                    v.rect("sep_call_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                                }
+                                let c = s.ai_history[i]
+                                let meta = "${ai_provider_label(c.provider)} - ${c.model}"
+                                v.row("call_${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 11.0, bottom: 11.0 } }) { mut v =>
+                                    v.row("ic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                                        v.decorative()
+                                        if c.ok { lucide_circle_check(p.accent, 16.0, "i", mut v) } else { lucide_alert(p.danger, 16.0, "i", mut v) }
+                                    }
+                                    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                        v.text_box("summary", truncate(c.summary, 90), .Fill, .Fixed(19.0), row_label_st)
+                                        v.text_box("meta", truncate(meta, 90), .Fill, .Fixed(17.0), row_desc_st)
+                                    }
+                                    v.col("right", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 2.0 }) { mut v =>
+                                        if c.time_text.len() > 0u64 { v.text("time", c.time_text, row_desc_st) }
+                                        if c.ok && c.total_tokens > 0u64 {
+                                            v.text("tokens", "${c.total_tokens} tokens", row_desc_st)
+                                        } else if !c.ok {
+                                            v.text("failed", "Failed", err_st)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 } else {

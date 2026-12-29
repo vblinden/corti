@@ -79,6 +79,12 @@ pub struct SearchOutcome {
     /// AI-curated mixes (kind 10 outcomes) or their user-facing error.
     pub ai_mixes: Vec<ai.Mix> = []
     pub ai_error: str = ""
+    /// AI call metadata recorded in the Settings call history.
+    pub ai_provider: str = ""
+    pub ai_model: str = ""
+    pub ai_prompt_tokens: u64 = 0
+    pub ai_completion_tokens: u64 = 0
+    pub ai_total_tokens: u64 = 0
 }
 
 /// Background search/art control for the app.
@@ -698,10 +704,18 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
             } else if cmd.kind == 13u64 {
                 let cfg = ai.Config { provider: cmd.ai_provider.clone(), api_key: cmd.ai_api_key.clone(), account_id: cmd.ai_account_id.clone(), gateway_id: cmd.ai_gateway_id.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
                 let prompt = cmd.query.clone()
-                let result: Result<Vec<ai.Mix>, ai.Error> = try ai.curate(cfg, prompt)
+                let norm = ai.Config.normalized(cfg)
+                let provider = norm.provider.clone()
+                let model = norm.model.clone()
+                let result: Result<ai.Curation, ai.Error> = try ai.curate(norm, prompt)
                 let outcome = match result {
-                    .Ok(mixes) => SearchOutcome { kind: 10, generation: cmd.generation, ai_mixes: mixes },
-                    .Err(err) => SearchOutcome { kind: 10, generation: cmd.generation, ai_error: ai.Error.message(err) },
+                    .Ok(cur) => {
+                        let pt = cur.prompt_tokens
+                        let ct = cur.completion_tokens
+                        let tt = cur.total_tokens
+                        SearchOutcome { kind: 10, generation: cmd.generation, ai_mixes: cur.mixes, ai_provider: provider, ai_model: model, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt }
+                    }
+                    .Err(err) => SearchOutcome { kind: 10, generation: cmd.generation, ai_error: ai.Error.message(err), ai_provider: provider, ai_model: model },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 10u64 {

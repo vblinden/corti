@@ -29,6 +29,14 @@ pub struct Mix {
     pub track_ids: Vec<str> = []
 }
 
+/// Result of one curation call, including token usage when the provider reports it.
+pub struct Curation {
+    pub mixes: Vec<Mix> = []
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
 pub enum Error {
     MissingKey
     MissingAccount
@@ -77,9 +85,17 @@ priv struct ResponseChoice {
     message: ResponseMessage = ResponseMessage {}
 }
 
+@derive(std.Json, Copy)
+priv struct ChatUsage {
+    prompt_tokens: u64 = 0
+    completion_tokens: u64 = 0
+    total_tokens: u64 = 0
+}
+
 @derive(std.Json)
 priv struct ChatResponse {
     choices: Vec<ResponseChoice> = []
+    usage: ChatUsage = ChatUsage {}
 }
 
 @derive(std.Json)
@@ -208,7 +224,7 @@ pub fn extract_json(text: str) -> str {
 }
 
 /// Asks the model to curate mixes from `prompt`; returns validated non-empty mixes.
-pub fn curate(cfg_in: Config, prompt: str) -> Vec<Mix> needs { http.Client } fails { Error } {
+pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client } fails { Error } {
     let cfg = Config.normalized(cfg_in)
     if cfg.api_key.len() == 0u64 { fail .MissingKey }
     let is_cf = cfg.provider == PROVIDER_CLOUDFLARE
@@ -237,6 +253,9 @@ pub fn curate(cfg_in: Config, prompt: str) -> Vec<Mix> needs { http.Client } fai
     }
     let decoded: ChatResponse = std.json.decode_bytes<ChatResponse>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     if decoded.choices.len() == 0u64 { fail .Empty }
+    let prompt_tokens = decoded.usage.prompt_tokens
+    let completion_tokens = decoded.usage.completion_tokens
+    let total_tokens = if decoded.usage.total_tokens > 0u64 { decoded.usage.total_tokens } else { prompt_tokens + completion_tokens }
     let content = decoded.choices[0].message.content
     let json = extract_json(content)
     if json.len() == 0u64 { fail .Decode }
@@ -260,5 +279,5 @@ pub fn curate(cfg_in: Config, prompt: str) -> Vec<Mix> needs { http.Client } fai
         out.push(Mix { name: name.clone(), description: desc.clone(), track_ids: ids })
     }
     if out.len() == 0u64 { fail .Empty }
-    move out
+    Curation { mixes: out, prompt_tokens, completion_tokens, total_tokens }
 }

@@ -1649,6 +1649,11 @@ test "AI curator uses Cloudflare config, Corti history and keeps local fallback"
             r.one_outcome = .Some(SearchOutcome {
                 kind: 10
                 ai_mixes: [ai.Mix { name: "Night Drive", description: "Late-night picks", track_ids: ["t1", "missing", "t2"] }]
+                ai_provider: "cloudflare"
+                ai_model: "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
+                ai_prompt_tokens: 120u64
+                ai_completion_tokens: 30u64
+                ai_total_tokens: 150u64
             })
         })
         update(mut st, move Msg.SearchPoll, mut cmds)
@@ -1659,14 +1664,40 @@ test "AI curator uses Cloudflare config, Corti history and keeps local fallback"
         assert st.for_you[0].name == "Night Drive"
         assert st.for_you[0].tracks.len() == 2u64
         assert !st.for_you[1].ai
-        // A provider error keeps the local mixes visible.
+        assert st.ai_history.len() == 1u64
+        assert st.ai_history[0].ok
+        assert st.ai_history[0].provider == "cloudflare"
+        assert st.ai_history[0].model == "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8"
+        assert st.ai_history[0].mix_count == 1u64 && st.ai_history[0].track_count == 2u64
+        assert st.ai_history[0].prompt_tokens == 120u64 && st.ai_history[0].total_tokens == 150u64
+        // A provider error keeps the local mixes visible and is recorded too.
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
-            r.one_outcome = .Some(SearchOutcome { kind: 10, ai_error: "AI provider answered 401: bad token" })
+            r.one_outcome = .Some(SearchOutcome { kind: 10, ai_error: "AI provider answered 401: bad token", ai_provider: "cloudflare", ai_model: "workers-ai/@cf/qwen/qwen3-30b-a3b-fp8" })
         })
         update(mut st, move Msg.SearchPoll, mut cmds)
         assert st.for_you_ai_error.contains("401")
         assert st.for_you.len() == 2u64
         assert st.for_you[0].key == "for-you:on-repeat"
+        assert st.ai_history.len() == 2u64
+        assert !st.ai_history[0].ok
+        assert st.ai_history[0].summary.contains("401")
+        let hist_file = std.sys.Fs.read_text(ai_history_path()) ?? ""
+        assert hist_file.contains("workers-ai/@cf/qwen/qwen3-30b-a3b-fp8")
+        // Call history renders below the AI settings card.
+        st.tab = Tab.Settings
+        st.settings_tab = 1u64
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let history = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aihistory")
+        assert w.slab.v.decl.find(history.child("call_0")) is .Some(_)
+        assert w.slab.v.decl.find(history.child("call_1")) is .Some(_)
+        assert w.slab.v.decl.find(ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aihistoryhead").child("clearhistory").child("hit")) is .Some(_)
+        let clear_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ClearAiHistory, mut clear_cmds)
+        assert st.ai_history.len() == 0u64
         // Saving AI settings writes config keys and triggers curation once configured.
         update(mut st, move Msg.SaveAiSettings, mut cmds)
         let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
