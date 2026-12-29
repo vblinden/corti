@@ -1659,12 +1659,12 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
     let tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(if active { p.text } else { p.muted }) })
     let close_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), corners: .Rounded, radius: 4.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
     let close_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if active { p.subtle } else { p.subtle }), text_align: .Some(.Center) })
-    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(30.0) }) { mut v =>
+    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
         v.stack("t", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.button_box("hit", title, .Fill, .Fill, tab_st, move Msg.ActivateTab(i))
             v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 5.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 if active {
-                    brand_badge(p, 18.0, "brand", mut v)
+                    brand_badge(p, 17.0, "brand", mut v)
                 } else {
                     v.row("kic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
                         v.decorative()
@@ -1687,7 +1687,7 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
 priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.row("top", ui.Box {
         w: .Fill
-        h: .Fixed(42.0)
+        h: .Fixed(30.0)
         align: .Center
         justify: .Start
         pad: ui.Insets { left: 82.0, right: 14.0, top: 0.0, bottom: 0.0 }
