@@ -152,7 +152,7 @@ pub fn Config.endpoint(c: Config) -> str {
 }
 
 priv fn timeout() -> http.ClientTimeout {
-    http.ClientTimeout { connect_ms: 5_000, headers_ms: 15_000, total_ms: 45_000, idle_ms: 15_000 }
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: 90_000, total_ms: 120_000, idle_ms: 30_000 }
 }
 
 priv fn api_error_message(resp: http.ClientResponse) -> str {
