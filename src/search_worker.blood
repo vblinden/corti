@@ -30,6 +30,7 @@ pub struct SearchCmd {
     pub art_url: str = ""
     pub token: str = ""
     pub playlist_id: str = ""
+    pub track_offset: u64 = 0
     pub code: str = ""
     pub verifier: str = ""
     pub client_id: str = ""
@@ -61,6 +62,10 @@ pub struct SearchOutcome {
     pub playlist_info: Option<spotify.Playlist> = .None
     /// Playlist whose metadata was fetched (kind 5 outcomes).
     pub playlist_id: str = ""
+    /// Progressive playlist track page metadata (kind 3 outcomes).
+    pub track_offset: u64 = 0
+    pub tracks_more: bool = false
+    pub tracks_next_offset: u64 = 0
     /// Latest GitHub release info for update checks (kind 6 outcomes).
     pub update_version: str = ""
     pub update_url: str = ""
@@ -102,12 +107,12 @@ pub service SearchWorker {
     fn complete_oauth(client_id: str, code: str, verifier: str, redirect_uri: str) -> ()
     /// Loads the signed-in user's playlists with an access token.
     fn fetch_playlists(token: str) -> ()
-    /// Loads one playlist's tracks with an access token.
-    fn fetch_playlist_tracks(token: str, playlist_id: str) -> ()
+    /// Loads one page of a playlist's tracks with an access token, starting at `offset`.
+    fn fetch_playlist_tracks(token: str, playlist_id: str, offset: u64) -> ()
     /// Loads just one playlist's metadata (description, owner, followers, track total).
     fn fetch_playlist_metadata(token: str, playlist_id: str) -> ()
-    /// Loads one catalogue playlist's tracks with app credentials (client credentials flow).
-    fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> ()
+    /// Loads one page of a catalogue playlist's tracks with app credentials, starting at `offset`.
+    fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> ()
     /// Refreshes an expired/revoked user access token from its refresh token.
     fn refresh_token(client_id: str, refresh_token: str) -> ()
     /// Remembers the current OAuth client id + refresh token so 401s can auto-refresh.
@@ -221,12 +226,12 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         }
     }
 
-    fn fetch_playlist_tracks(token: str, playlist_id: str) -> () {
+    fn fetch_playlist_tracks(token: str, playlist_id: str, offset: u64) -> () {
         let slot = slot_of(inner)
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
-        let sent = tx.try_send(SearchCmd { kind: 3, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), playlist_id: playlist_id.clone() })
+        let sent = tx.try_send(SearchCmd { kind: 3, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), playlist_id: playlist_id.clone(), track_offset: offset })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -247,12 +252,12 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         }
     }
 
-    fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> () {
+    fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> () {
         let slot = slot_of(inner)
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
-        let sent = tx.try_send(SearchCmd { kind: 6, generation, creds: creds.clone(), playlist_id: playlist_id.clone() })
+        let sent = tx.try_send(SearchCmd { kind: 6, generation, creds: creds.clone(), playlist_id: playlist_id.clone(), track_offset: offset })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -436,33 +441,38 @@ priv fn worker_search(creds: spotify.Credentials, query: str, cached: Option<spo
     }
 }
 
-/// Catalogue playlist tracks fetched with app credentials (client credentials flow).
-priv fn worker_catalog_tracks(creds: spotify.Credentials, playlist_id: str, cached: Option<spotify.Token>) -> (Result<Vec<spotify.Track>, spotify.Error>, Option<spotify.Playlist>, Option<spotify.Token>) needs { http.Client, std.sys.Clock } {
+/// One page of catalogue playlist tracks fetched with app credentials (client credentials
+/// flow). Metadata is only pulled for the first page.
+priv fn worker_catalog_tracks(creds: spotify.Credentials, playlist_id: str, offset: u64, cached: Option<spotify.Token>) -> (Result<spotify.TrackPage, spotify.Error>, Option<spotify.Playlist>, Option<spotify.Token>) needs { http.Client, std.sys.Clock } {
     let token_result: Result<(str, spotify.Token), spotify.Error> = try worker_token(creds, cached)
     let (token_str, cache) = match token_result {
         .Ok((token_str, token_obj)) => (token_str, Option.Some(token_obj)),
         .Err(err) => return (.Err(err), Option.None, cached.clone()),
     }
-    let meta_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(token_str, playlist_id)
-    let meta_opt: Option<spotify.Playlist> = match meta_res {
-        .Ok(meta) => Option.Some(meta),
-        .Err(_) => Option.None,
-    }
-    let first: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_playlist_tracks(token_str, playlist_id)
+    let meta_opt: Option<spotify.Playlist> = if offset == 0u64 {
+        let meta_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(token_str, playlist_id)
+        match meta_res {
+            .Ok(meta) => Option.Some(meta),
+            .Err(_) => Option.None,
+        }
+    } else { Option.None }
+    let first: Result<spotify.TrackPage, spotify.Error> = try spotify.fetch_playlist_tracks_page(token_str, playlist_id, offset)
     match first {
-        .Ok(tracks) => (.Ok(tracks), meta_opt, cache),
+        .Ok(page) => (.Ok(page), meta_opt, cache),
         .Err(err) => {
             if err is .Api { status: 401u16, .. } {
                 match try spotify.fetch_token(creds) {
                     .Ok(fresh) => {
                         let access = fresh.access_token.clone()
                         let cache2: Option<spotify.Token> = Option.Some(fresh)
-                        let meta2_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(access, playlist_id)
-                        let meta2: Option<spotify.Playlist> = match meta2_res {
-                            .Ok(meta) => Option.Some(meta),
-                            .Err(_) => meta_opt,
-                        }
-                        (try spotify.fetch_playlist_tracks(access, playlist_id), meta2, cache2)
+                        let meta2: Option<spotify.Playlist> = if offset == 0u64 {
+                            let meta2_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(access, playlist_id)
+                            match meta2_res {
+                                .Ok(meta) => Option.Some(meta),
+                                .Err(_) => meta_opt,
+                            }
+                        } else { Option.None }
+                        (try spotify.fetch_playlist_tracks_page(access, playlist_id, offset), meta2, cache2)
                     }
                     .Err(e2) => (.Err(e2), meta_opt, cache),
                 }
@@ -815,17 +825,17 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 6u64 {
-                let (result, meta_opt, new_cached) = worker_catalog_tracks(cmd.creds, cmd.playlist_id, cached)
+                let (result, meta_opt, new_cached) = worker_catalog_tracks(cmd.creds, cmd.playlist_id, cmd.track_offset, cached)
                 cached = new_cached
                 let outcome = match result {
-                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
-                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone() },
+                    .Ok(page) => SearchOutcome { kind: 3, generation: cmd.generation, tracks: page.tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), track_offset: cmd.track_offset, tracks_more: page.has_more, tracks_next_offset: page.next_offset },
+                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), track_offset: cmd.track_offset },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 3u64 {
                 let access = cmd.token.clone()
                 let refreshed: Option<spotify.UserToken> = .None
-                let tracks_result: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_playlist_tracks(access, cmd.playlist_id)
+                let tracks_result: Result<spotify.TrackPage, spotify.Error> = try spotify.fetch_playlist_tracks_page(access, cmd.playlist_id, cmd.track_offset)
                 let unauthorized = match tracks_result {
                     .Err(err) => is_unauthorized(err),
                     .Ok(_) => false,
@@ -836,12 +846,14 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                             access = tok.access_token.clone()
                             if tok.refresh_token.len() > 0u64 { user_refresh_token = tok.refresh_token.clone() }
                             refreshed = .Some(tok)
-                            tracks_result = try spotify.fetch_playlist_tracks(access, cmd.playlist_id)
+                            tracks_result = try spotify.fetch_playlist_tracks_page(access, cmd.playlist_id, cmd.track_offset)
                         }
                         .None => {}
                     }
                 }
-                let meta_opt: Option<spotify.Playlist> = if cmd.playlist_id == spotify.LIKED_PLAYLIST_ID {
+                let meta_opt: Option<spotify.Playlist> = if cmd.track_offset > 0u64 {
+                    Option.None
+                } else if cmd.playlist_id == spotify.LIKED_PLAYLIST_ID {
                     Option.Some(spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", owner: "You", description: "Your saved tracks" })
                 } else {
                     let meta_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(access, cmd.playlist_id)
@@ -851,8 +863,8 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                     }
                 }
                 let outcome = match tracks_result {
-                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), user_token: refreshed },
-                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), user_token: refreshed },
+                    .Ok(page) => SearchOutcome { kind: 3, generation: cmd.generation, tracks: page.tracks, playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), track_offset: cmd.track_offset, tracks_more: page.has_more, tracks_next_offset: page.next_offset, user_token: refreshed },
+                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_info: meta_opt, playlist_id: cmd.playlist_id.clone(), track_offset: cmd.track_offset, user_token: refreshed },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else {

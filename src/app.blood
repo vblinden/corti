@@ -149,6 +149,11 @@ pub struct OpenTab {
     pub sort: u64 = 0
     pub loading: bool = false
     pub error: str = ""
+    /// Progressive playlist loading: true while more pages are being walked.
+    pub tracks_loading: bool = false
+    pub tracks_next_offset: u64 = 0
+    /// True when chunks are fetched with app credentials (catalogue playlist without login).
+    pub fetch_catalog: bool = false
     /// Virtual-list scroll state + sorted-track cache (not persisted).
     pub vlist: Option<ui.VList> = Option.None
     pub vlist_len: u64 = 0
@@ -899,7 +904,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
     trim_art_queue(mut s)
     queue_visible_active_art(mut s)
     pump_art_queue(mut s)
-    if s.art_pending.len() > 0u64 && !s.art_poll_armed {
+    // Keep a short poll alive while art is fetching OR waiting for texture upload: the
+    // upload happens in `main` after this turn, and the poll guarantees a redraw (and a
+    // retry if the host was not ready) even if the pending count just dropped to zero.
+    if (s.art_pending.len() > 0u64 || s.art_outbox.len() > 0u64) && !s.art_poll_armed {
         s.art_poll_armed = true
         cmds.after(std.time.millis(30), Msg.ArtPoll)
     }
@@ -1992,16 +2000,24 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 for j in 0..s.tabs.len() {
                     if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
                 }
+                let first_page = outcome.track_offset == 0u64
                 if tab_idx is .Some(ti) {
-                    s.tabs[ti].loading = false
+                    if first_page { s.tabs[ti].loading = false }
+                    let keep_loading = false
                     match outcome.error {
-                        .Some(err) => { s.tabs[ti].error = spotify.Error.message(err) }
+                        .Some(err) => {
+                            s.tabs[ti].tracks_loading = false
+                            if first_page { s.tabs[ti].error = spotify.Error.message(err) }
+                        }
                         .None => {
                             s.tabs[ti].error = ""
-                            s.tabs[ti].tracks = outcome.tracks
-                            s.tabs[ti].vlist = .None
-                            s.tabs[ti].vlist_len = 0
-                            s.tabs[ti].sorted_cache = []
+                            if first_page {
+                                s.tabs[ti].tracks = outcome.tracks
+                            } else {
+                                for tr in outcome.tracks { s.tabs[ti].tracks.push(tr.clone()) }
+                            }
+                            // Keep the VList (and its scroll offset); ensure_active_track_list
+                            // rebuilds it for the new length. Force sort cache recomputation.
                             s.tabs[ti].sorted_sort = 0
                             s.tabs[ti].sorted_len = 0
                             if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.tabs[ti].tracks.len() }
@@ -2012,9 +2028,12 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                                 if info.followers > 0 { s.tabs[ti].followers = info.followers }
                                 s.tabs[ti].meta_loaded = true
                             }
-
+                            s.tabs[ti].tracks_next_offset = outcome.tracks_next_offset
+                            s.tabs[ti].tracks_loading = outcome.tracks_more
+                            keep_loading = outcome.tracks_more
                         }
                     }
+                    if keep_loading { request_tab_tracks_chunk(mut s, ti) }
                 }
                 return true
             }
@@ -3099,7 +3118,7 @@ priv fn close_tab(mut s: State, i: u64) {
     }
 }
 
-/// Opens (or focuses) a playlist as its own titlebar tab and starts loading its tracks.
+/// Opens (or focuses) a playlist as its own titlebar tab and starts loading its first page.
 priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
     if i >= s.playlists.len() { return }
     if s.user_token is .Some(tok) {
@@ -3114,24 +3133,29 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
         }
         let owner = s.playlists[i].owner.clone()
         let desc = s.playlists[i].description.clone()
+        let target: u64 = 0u64
+        let should_fetch = true
         match existing {
             .Some(ti) => {
+                target = ti
                 s.active_tab = .Some(ti)
                 if s.tabs[ti].owner.len() == 0 { s.tabs[ti].owner = owner.clone() }
                 if s.tabs[ti].description.len() == 0 { s.tabs[ti].description = desc.clone() }
                 if s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.playlists[i].track_count }
                 if s.tabs[ti].followers == 0 { s.tabs[ti].followers = s.playlists[i].followers }
                 s.tabs[ti].meta_loaded = true
+                if s.tabs[ti].loading || s.tabs[ti].tracks_loading { should_fetch = false }
             }
             .None => {
                 let count = s.playlists[i].track_count
                 let flw = s.playlists[i].followers
                 s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true })
-                s.active_tab = .Some(s.tabs.len() - 1)
+                target = s.tabs.len() - 1
+                s.active_tab = .Some(target)
             }
         }
-        s.pending_playlist_id = id.clone()
-        SearchWorker.fetch_playlist_tracks(tok.access_token, id)
+        s.pending_playlist_id = id
+        if should_fetch { begin_tab_tracks_load(mut s, target, false) }
     }
 }
 
@@ -3144,14 +3168,55 @@ priv fn tracks_need_added_dates(list: Vec<spotify.Track>) -> bool {
     false
 }
 
+/// Requests the playlist tab's next track page (offset stored on the tab).
+priv fn request_tab_tracks_chunk(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0 || key.starts_with("for-you:") { return }
+    let offset = s.tabs[index].tracks_next_offset
+    if s.tabs[index].fetch_catalog {
+        SearchWorker.fetch_catalog_playlist(s.config.to_credentials(), key, offset)
+        s.pending_tracks += 1u64
+        return
+    }
+    match s.user_token {
+        .Some(tok) => {
+            if tok.access_token.len() > 0u64 {
+                SearchWorker.fetch_playlist_tracks(tok.access_token, key, offset)
+                s.pending_tracks += 1u64
+            } else {
+                s.tabs[index].tracks_loading = false
+                s.tabs[index].loading = false
+            }
+        }
+        .None => {
+            s.tabs[index].tracks_loading = false
+            s.tabs[index].loading = false
+        }
+    }
+}
+
+/// Starts (or restarts) progressive page loading for a playlist tab from offset 0.
+priv fn begin_tab_tracks_load(mut s: State, index: u64, catalog: bool) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    s.tabs[index].fetch_catalog = catalog
+    s.tabs[index].tracks_next_offset = 0
+    s.tabs[index].tracks_loading = true
+    s.tabs[index].error = ""
+    if s.tabs[index].tracks.len() == 0 { s.tabs[index].loading = true }
+    request_tab_tracks_chunk(mut s, index)
+}
+
 /// Re-fetches a playlist tab's tracks so date sorting has `added_at` timestamps.
 priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorker } {
     if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].key.len() == 0 { return }
-    if s.tabs[index].key.starts_with("for-you:") { return }
+    if s.tabs[index].key.starts_with("for-you:") || s.tabs[index].tracks_loading { return }
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0 {
-            s.pending_tracks += 1u64
-            SearchWorker.fetch_playlist_tracks(tok.access_token, s.tabs[index].key.clone())
+            s.tabs[index].fetch_catalog = false
+            s.tabs[index].tracks_next_offset = 0
+            s.tabs[index].tracks_loading = true
+            request_tab_tracks_chunk(mut s, index)
         }
     }
 }
@@ -3204,14 +3269,18 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
         if s.tabs[j].kind == 1u8 && s.tabs[j].key == id { existing = .Some(j); break }
     }
     let should_fetch = true
+    let target: u64 = 0u64
     match existing {
         .Some(ti) => {
+            target = ti
             s.active_tab = .Some(ti)
             if owner.len() > 0 { s.tabs[ti].owner = owner.clone() }
             if desc.len() > 0 { s.tabs[ti].description = desc.clone() }
             if pl.track_count > 0 { s.tabs[ti].track_count = pl.track_count }
             if pl.followers > 0 { s.tabs[ti].followers = pl.followers }
-            if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].error.len() == 0 {
+            if s.tabs[ti].loading || s.tabs[ti].tracks_loading {
+                should_fetch = false
+            } else if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].error.len() == 0 {
                 should_fetch = false
             } else {
                 s.tabs[ti].loading = true
@@ -3220,25 +3289,23 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
         }
         .None => {
             s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true })
-            s.active_tab = .Some(s.tabs.len() - 1)
+            target = s.tabs.len() - 1
+            s.active_tab = .Some(target)
         }
     }
     if should_fetch {
-        s.pending_playlist_id = id.clone()
+        s.pending_playlist_id = id
         if s.user_token is .Some(tok) {
             if tok.access_token.len() > 0 {
-                SearchWorker.fetch_playlist_tracks(tok.access_token, id)
+                begin_tab_tracks_load(mut s, target, false)
                 session_save(s)
                 return
             }
         }
-        SearchWorker.fetch_catalog_playlist(s.config.to_credentials(), id)
+        begin_tab_tracks_load(mut s, target, true)
         session_save(s)
     } else {
-        match s.active_tab {
-            .Some(ti) => request_tab_meta(mut s, ti),
-            .None => {}
-        }
+        request_tab_meta(mut s, target)
         session_save(s)
     }
 }
@@ -3795,7 +3862,9 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
     let head_count = if t.kind == 1u8 {
-        if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }
+        if t.tracks_loading && t.track_count > t.tracks.len() {
+            "${t.tracks.len()} of ${t.track_count} tracks"
+        } else if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }
     } else if t.playlists.len() > 0 { "${t.tracks.len()} tracks - ${t.playlists.len()} playlists" } else { "${t.tracks.len()} results" }
     let sort_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
     let sort_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
@@ -3806,6 +3875,12 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     v.row("tabhead", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 8.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("label", head_label, lab_st)
         v.row("headright", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if t.tracks_loading {
+                v.row("loadspin", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.subtle, 13.0, "s", mut v)
+                }
+            }
             v.text("count", head_count, count_st)
             if t.kind == 1u8 {
                 v.stack("sortbtn", ui.Box { w: .Hug, h: .Fixed(28.0) }) { mut v =>

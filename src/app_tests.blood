@@ -36,6 +36,7 @@ priv struct Recorder {
     pub oauth_completions: u64 = 0
     pub playlist_fetches: u64 = 0
     pub playlist_track_fetches: u64 = 0
+    pub playlist_track_offsets: Vec<u64> = []
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
     pub auth_sets: u64 = 0
@@ -204,8 +205,11 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_fetches += 1 })
     }
 
-    fn fetch_playlist_tracks(token: str, playlist_id: str) -> () {
-        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_track_fetches += 1 })
+    fn fetch_playlist_tracks(token: str, playlist_id: str, offset: u64) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.playlist_track_fetches += 1
+            r.playlist_track_offsets.push(offset)
+        })
     }
 
     fn fetch_playlist_metadata(token: str, playlist_id: str) -> () {
@@ -216,8 +220,11 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.update_checks += 1 })
     }
 
-    fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> () {
-        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_track_fetches += 1 })
+    fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.playlist_track_fetches += 1
+            r.playlist_track_offsets.push(offset)
+        })
     }
 
     fn refresh_token(client_id: str, refresh_token: str) -> () {
@@ -1348,6 +1355,67 @@ test "date sorting refreshes restored tracks that lack added-at timestamps" {
         assert st.tabs[0].tracks.len() == 2u64
         let sorted = sorted_tracks(clone_tracks(st.tabs[0].tracks), st.tabs[0].sort)
         assert sorted[0].name == "Newer"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "playlist tracks load progressively in 100-track pages" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        st.playlists = [spotify.Playlist { id: "big", name: "Big", uri: "spotify:playlist:big", track_count: 230u64, owner: "me" }]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPlaylist(0u64), mut cmds)
+        assert st.tabs.len() == 1u64
+        assert st.tabs[0].loading
+        assert st.tabs[0].tracks_loading
+        assert st.pending_tracks == 1u64
+        assert !st.tabs[0].fetch_catalog
+        let r0 = recorded(rec)
+        assert r0.playlist_track_offsets.len() == 1u64 && r0.playlist_track_offsets[0] == 0u64
+
+        // First page arrives: the playlist is immediately visible while more pages walk.
+        let page0: Vec<spotify.Track> = []
+        for i in 0..100u64 {
+            page0.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 3, playlist_id: "big", track_offset: 0u64, tracks: page0.clone(), tracks_more: true, tracks_next_offset: 100u64 })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.tabs[0].loading
+        assert st.tabs[0].tracks.len() == 100u64
+        assert st.tabs[0].tracks_loading
+        assert st.pending_tracks == 1u64
+        let r1 = recorded(rec)
+        assert r1.playlist_track_offsets.len() == 2u64 && r1.playlist_track_offsets[1] == 100u64
+
+        let page1: Vec<spotify.Track> = []
+        for i in 100..200u64 {
+            page1.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 3, playlist_id: "big", track_offset: 100u64, tracks: page1.clone(), tracks_more: true, tracks_next_offset: 200u64 })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.tabs[0].tracks.len() == 200u64
+        assert st.tabs[0].tracks_loading
+        let r2 = recorded(rec)
+        assert r2.playlist_track_offsets.len() == 3u64 && r2.playlist_track_offsets[2] == 200u64
+
+        let page2: Vec<spotify.Track> = []
+        for i in 200..230u64 {
+            page2.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 3, playlist_id: "big", track_offset: 200u64, tracks: page2.clone(), tracks_more: false, tracks_next_offset: 230u64 })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.tabs[0].tracks.len() == 230u64
+        assert !st.tabs[0].tracks_loading
+        assert st.pending_tracks == 0u64
+        assert st.tabs[0].tracks[229].uri == "spotify:track:t229"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
