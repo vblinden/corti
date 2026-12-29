@@ -98,6 +98,7 @@ pub struct SessionAlbum {
     pub uri: str = ""
     pub track_count: u64 = 0
     pub release_date: str = ""
+    pub album_type: str = ""
     pub image_url: str = ""
 }
 
@@ -1328,6 +1329,7 @@ priv fn active_art_keep(s: State) -> Vec<str> {
                         }
                     } else {
                         for tr in s.tabs[ti].tracks { keep.push(tr.uri.clone()) }
+                        if s.tabs[ti].kind == 2u8 && s.tabs[ti].image_url.len() > 0u64 { keep.push(artist_tab_art_key(s.tabs[ti].key)) }
                         for pl in s.tabs[ti].playlists { if pl.image_url.len() > 0u64 { keep.push(playlist_art_key(pl)) } }
                         for al in s.tabs[ti].albums { if al.image_url.len() > 0u64 { keep.push(album_art_key(al)) } }
                         for ar in s.tabs[ti].artists { if ar.image_url.len() > 0u64 { keep.push(artist_art_key(ar)) } }
@@ -1407,6 +1409,9 @@ priv fn queue_tab_art(mut s: State, index: u64) {
     for k in 0..rn {
         let ar = s.tabs[index].artists[k]
         if ar.image_url.len() > 0u64 { queue_art_job(mut s, artist_art_key(ar), ar.image_url.clone()) }
+    }
+    if s.tabs[index].kind == 2u8 && s.tabs[index].image_url.len() > 0u64 {
+        queue_art_job(mut s, artist_tab_art_key(s.tabs[index].key), s.tabs[index].image_url.clone())
     }
 }
 
@@ -2461,6 +2466,38 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 }
                 return true
             }
+            if outcome.kind == 12u64 {
+                let pid = outcome.playlist_id.clone()
+                let tab_idx: Option<u64> = .None
+                for j in 0..s.tabs.len() {
+                    if s.tabs[j].kind == 2u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
+                }
+                match tab_idx {
+                    .Some(ti) => {
+                        s.tabs[ti].loading = false
+                        match outcome.error {
+                            .Some(err) => {
+                                s.tabs[ti].error = spotify.Error.message(err)
+                            }
+                            .None => {
+                                s.tabs[ti].error = ""
+                                if outcome.artist is .Some(a) {
+                                    if a.name.len() > 0u64 { s.tabs[ti].title = a.name.clone() }
+                                    if a.image_url.len() > 0u64 { s.tabs[ti].image_url = a.image_url.clone() }
+                                    if a.genres.len() > 0u64 { s.tabs[ti].description = a.genres.clone() }
+                                    s.tabs[ti].followers = a.followers
+                                }
+                                s.tabs[ti].tracks = outcome.tracks
+                                s.tabs[ti].albums = outcome.albums
+                                s.tabs[ti].track_count = s.tabs[ti].tracks.len()
+                                queue_tab_art(mut s, ti)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                return true
+            }
             if outcome.kind == 3u64 {
                 if s.pending_tracks > 0 { s.pending_tracks -= 1u64 }
                 let pid = if outcome.playlist_id.len() > 0 { outcome.playlist_id.clone() } else { s.pending_playlist_id.clone() }
@@ -2853,7 +2890,7 @@ priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playli
 priv fn session_albums(list: Vec<spotify.Album>) -> Vec<SessionAlbum> {
     let out: Vec<SessionAlbum> = []
     for a in list {
-        out.push(SessionAlbum { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), image_url: a.image_url.clone() })
+        out.push(SessionAlbum { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), album_type: a.album_type.clone(), image_url: a.image_url.clone() })
     }
     out
 }
@@ -2861,7 +2898,7 @@ priv fn session_albums(list: Vec<spotify.Album>) -> Vec<SessionAlbum> {
 priv fn from_session_albums(list: Vec<SessionAlbum>) -> Vec<spotify.Album> {
     let out: Vec<spotify.Album> = []
     for a in list {
-        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), image_url: a.image_url.clone() })
+        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), album_type: a.album_type.clone(), image_url: a.image_url.clone() })
     }
     out
 }
@@ -2877,7 +2914,7 @@ priv fn session_artists(list: Vec<spotify.Artist>) -> Vec<SessionArtist> {
 priv fn from_session_artists(list: Vec<SessionArtist>) -> Vec<spotify.Artist> {
     let out: Vec<spotify.Artist> = []
     for a in list {
-        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone() })
+        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone(), followers: 0u64, genres: "" })
     }
     out
 }
@@ -2885,7 +2922,7 @@ priv fn from_session_artists(list: Vec<SessionArtist>) -> Vec<spotify.Artist> {
 priv fn clone_albums(list: Vec<spotify.Album>) -> Vec<spotify.Album> {
     let out: Vec<spotify.Album> = []
     for a in list {
-        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), image_url: a.image_url.clone() })
+        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), album_type: a.album_type.clone(), image_url: a.image_url.clone() })
     }
     out
 }
@@ -2893,7 +2930,7 @@ priv fn clone_albums(list: Vec<spotify.Album>) -> Vec<spotify.Album> {
 priv fn clone_artists(list: Vec<spotify.Artist>) -> Vec<spotify.Artist> {
     let out: Vec<spotify.Artist> = []
     for a in list {
-        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone() })
+        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone(), followers: a.followers, genres: a.genres.clone() })
     }
     out
 }
@@ -4030,6 +4067,15 @@ priv fn refresh_restored_playlist_meta(mut s: State) needs { SearchWorker } {
             if (s.tabs[i].sort == 7u64 || s.tabs[i].sort == 8u64) && s.tabs[i].tracks.len() > 0 && tracks_need_added_dates(s.tabs[i].tracks) {
                 request_tab_tracks_refresh(mut s, i)
             }
+        } else if s.tabs[i].kind == 2u8 && s.tabs[i].tracks.len() == 0u64 && s.tabs[i].albums.len() == 0u64 && s.tabs[i].key.starts_with("artist:") {
+            // Restored artist tab saved before its page finished loading: fetch it again.
+            let key = s.tabs[i].key.clone()
+            let id = key[7..].clone()
+            let name = s.tabs[i].title.clone()
+            s.tabs[i].loading = true
+            s.tabs[i].error = ""
+            let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
+            SearchWorker.fetch_artist_page(s.config.to_credentials(), token, id, key, name)
         }
     }
 }
@@ -4146,47 +4192,57 @@ priv fn open_album(mut s: State, album: spotify.Album) needs { SearchWorker } {
     }
 }
 
-/// Opens (or focuses) an artist search result as a tab of their top tracks.
+/// Stable art-cache key for an artist page tab (key is `artist:<id>`).
+priv fn artist_tab_art_key(tab_key: str) -> str {
+    "spotify:${tab_key}"
+}
+
+/// Opens (or focuses) an artist page tab: header, popular tracks, and albums/singles.
 priv fn open_artist(mut s: State, artist: spotify.Artist) needs { SearchWorker } {
     if artist.id.len() == 0u64 { return }
     let tab_key = "artist:${artist.id}"
     let existing: Option<u64> = .None
     for j in 0..s.tabs.len() {
-        if s.tabs[j].kind == 1u8 && s.tabs[j].key == tab_key { existing = .Some(j); break }
+        if s.tabs[j].kind == 2u8 && s.tabs[j].key == tab_key { existing = .Some(j); break }
     }
-    let target = match existing {
+    let should_fetch = true
+    let target: u64 = 0u64
+    match existing {
         .Some(ti) => {
+            target = ti
             s.active_tab = .Some(ti)
             if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = artist.image_url.clone() }
-            ti
+            if s.tabs[ti].loading || s.tabs[ti].tracks.len() > 0 || s.tabs[ti].albums.len() > 0 {
+                should_fetch = false
+            } else {
+                s.tabs[ti].loading = true
+                s.tabs[ti].error = ""
+            }
         }
         .None => {
-            let saved_sort = playlist_sort_for(s, tab_key)
             s.tabs.push(OpenTab {
-                kind: 1
+                kind: 2
                 key: tab_key.clone()
                 title: artist.name.clone()
-                description: "Artist top tracks"
+                description: artist.genres.clone()
                 owner: ""
-                followers: 0
+                followers: artist.followers
                 track_count: 0
                 meta_loaded: true
                 loading: true
-                sort: saved_sort
+                sort: 0u64
                 image_url: artist.image_url.clone()
             })
-            let ti = s.tabs.len() - 1
-            s.active_tab = .Some(ti)
-            ti
+            target = s.tabs.len() - 1
+            s.active_tab = .Some(target)
         }
     }
-    s.tab = .Playlists
-    s.pending_playlist_id = tab_key.clone()
-    if s.tabs[target].tracks.len() == 0u64 {
-        s.tabs[target].loading = true
-        s.tabs[target].error = ""
+    s.tab = .Search
+    s.error = ""
+    if should_fetch {
+        s.pending_playlist_id = tab_key.clone()
         let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
-        SearchWorker.fetch_artist_tracks(s.config.to_credentials(), token, artist.id, tab_key, artist.name)
+        SearchWorker.fetch_artist_page(s.config.to_credentials(), token, artist.id, tab_key, artist.name)
     }
 }
 
@@ -4935,20 +4991,153 @@ priv fn draw_playlist_tile(s: State, p: Palette, pl: spotify.Playlist, key: str,
     }
 }
 
+/// Formats a count with thousands separators (e.g. 1234567 -> "1,234,567").
+priv fn format_count(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+/// First four digits of a Spotify release date (the year), or "" when too short.
+priv fn release_year(date: str) -> str {
+    if date.len() >= 4u64 { date[0..4u64].clone() } else { "" }
+}
+
+/// Artist page: header with image/name/followers/genres, popular tracks, albums and singles.
+priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
+    let t = s.tabs[tab_idx]
+    let playing = s.now.state is .Playing
+    let sel_key = "tab:2:${t.key}"
+    let cover_key = artist_tab_art_key(t.key)
+    let eyebrow_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.accent), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(9.0, 7.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
+    let genre_text = t.description.replace(", ", " - ")
+    let meta = ""
+    if genre_text.len() > 0u64 { meta.push(truncate(genre_text, 90)) }
+    if t.followers > 0u64 {
+        if meta.len() > 0u64 { meta.push(" - ") }
+        meta.push("${format_count(t.followers)} followers")
+    }
+    if meta.len() == 0u64 { meta.push("Artist") }
+    let album_rows: Vec<u64> = []
+    let single_rows: Vec<u64> = []
+    for k in 0..t.albums.len() {
+        if t.albums[k].album_type == "single" {
+            single_rows.push(k)
+        } else {
+            album_rows.push(k)
+        }
+    }
+    v.scroll("artistpage", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 10.0 } }) { mut v =>
+        v.row("ahead", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center, pad: ui.Insets { left: 26.0, right: 26.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+            cover_art("cover", cover_key, t.key, 104.0, s.art, t.image_url.len() > 0u64 && str_in(s.art_pending, cover_key), mut v)
+            v.col("atext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("eyebrow", "ARTIST", eyebrow_st)
+                v.text_box("name", truncate(t.title, 90), .Fill, .Fixed(38.0), name_st)
+                v.text_box("meta", truncate(meta, 140), .Fill, .Fixed(18.0), meta_st)
+            }
+        }
+        if t.tracks.len() > 0u64 {
+            v.row("sect_pop", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 6.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("label", "POPULAR", sec_st)
+                v.text("count", if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }, count_st)
+            }
+            v.col("poplist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                let queue_matches = s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue.len() == t.tracks.len()
+                for i in 0..t.tracks.len() {
+                    let tr = t.tracks[i]
+                    let current = if queue_matches { i == s.queue_index } else { s.now.uri.len() > 0u64 && s.now.uri == tr.uri }
+                    let selected = s.selected_track_key == sel_key && s.selected_track_index == i
+                    draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, i), mut v)
+                }
+            }
+        }
+        if album_rows.len() > 0u64 {
+            v.row("sect_alb", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 6.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("label", "ALBUMS", sec_st)
+                v.text("count", if album_rows.len() == 1u64 { "1 album" } else { "${album_rows.len()} albums" }, count_st)
+            }
+            v.col("alblist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                for k in album_rows {
+                    let al = t.albums[k]
+                    let akey = album_art_key(al)
+                    let year = release_year(al.release_date)
+                    let ameta = if year.len() > 0u64 { "${year} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
+                    let label = if al.album_type == "compilation" { "Compilation" } else { "Album" }
+                    v.row("alb${k}", ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabAlbum(tab_idx, k))
+                        cover_art("art", akey, al.id, 42.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), title_st)
+                            v.text_box("meta", truncate(ameta, 120), .Fill, .Fixed(17.0), row_meta_st)
+                        }
+                        v.text_box("type", label, .Fixed(86.0), .Fixed(18.0), type_st)
+                    }
+                }
+            }
+        }
+        if single_rows.len() > 0u64 {
+            v.row("sect_sng", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 6.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("label", "SINGLES & EPS", sec_st)
+                v.text("count", if single_rows.len() == 1u64 { "1 release" } else { "${single_rows.len()} releases" }, count_st)
+            }
+            v.col("snglist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                for k in single_rows {
+                    let al = t.albums[k]
+                    let akey = album_art_key(al)
+                    let year = release_year(al.release_date)
+                    let ameta = if year.len() > 0u64 { "${year} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
+                    let label = if al.track_count > 3u64 { "EP" } else { "Single" }
+                    v.row("sng${k}", ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabAlbum(tab_idx, k))
+                        cover_art("art", akey, al.id, 42.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), title_st)
+                            v.text_box("meta", truncate(ameta, 120), .Fill, .Fixed(17.0), row_meta_st)
+                        }
+                        v.text_box("type", label, .Fixed(86.0), .Fixed(18.0), type_st)
+                    }
+                }
+            }
+        }
+        if t.tracks.len() == 0u64 && t.albums.len() == 0u64 {
+            v.col("aempty", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0, bottom: 20.0 } }) { mut v =>
+                v.text("msg", "No tracks or albums found for this artist.", meta_st)
+            }
+        }
+    }
+}
+
 /// Content of one open titlebar tab: search results or playlist tracks.
 priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let t = s.tabs[tab_idx]
     if t.loading {
-        let msg = if t.kind == 1u8 { "Loading tracks…" } else { "Searching Spotify…" }
+        let msg = if t.kind == 1u8 { "Loading tracks…" } else if t.kind == 2u8 { "Loading artist…" } else { "Searching Spotify…" }
         v.col("tabload", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text("msg", msg, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
         }
         return
     }
-    if t.kind == 1u8 && t.error.len() > 0 {
+    if (t.kind == 1u8 || t.kind == 2u8) && t.error.len() > 0 {
         v.col("taberr", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0 } }) { mut v =>
             v.text("msg", t.error, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.danger) }))
         }
+        return
+    }
+    if t.kind == 2u8 {
+        draw_artist_tab(s, p, tab_idx, mut v)
         return
     }
     if t.kind == 1u8 {
@@ -5687,6 +5876,8 @@ priv fn for_you_badge(p: Palette, side: f32, is_ai: bool, key: str, mut v: ui.Vi
 priv fn tab_kind_icon(kind: u8, tint: ui.Color, key: str, mut v: ui.View<Msg>) {
     if kind == 1u8 {
         lucide_playlist(tint, 15.0, key, mut v)
+    } else if kind == 2u8 {
+        lucide_user(tint, 14.0, key, mut v)
     } else {
         lucide_pencil(tint, 14.0, key, mut v)
     }
@@ -5868,6 +6059,9 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>)
             v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 3.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 if tb.kind == 1u8 {
                     playlist_badge(p, 18.0, active, "pland", mut v)
+                } else if tb.kind == 2u8 {
+                    let akey = artist_tab_art_key(tb.key)
+                    cover_art("art", akey, tb.title, 18.0, s.art, tb.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
                 } else if tb.tracks.len() > 0 {
                     let tr = tb.tracks[0]
                     cover_art("art", tr.uri, tr.id, 18.0, s.art, str_in(s.art_pending, tr.uri), mut v)

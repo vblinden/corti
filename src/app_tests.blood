@@ -38,7 +38,7 @@ priv struct Recorder {
     pub playlist_track_fetches: u64 = 0
     pub playlist_preview_fetches: u64 = 0
     pub album_track_fetches: u64 = 0
-    pub artist_track_fetches: u64 = 0
+    pub artist_page_fetches: u64 = 0
     pub playlist_track_offsets: Vec<u64> = []
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
@@ -240,8 +240,8 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.album_track_fetches += 1 })
     }
 
-    fn fetch_artist_tracks(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str, name: str) -> () {
-        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.artist_track_fetches += 1 })
+    fn fetch_artist_page(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str, name: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.artist_page_fetches += 1 })
     }
 
     fn refresh_token(client_id: str, refresh_token: str) -> () {
@@ -1064,6 +1064,15 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "artist counts and release years format cleanly" {
+    assert format_count(0u64) == "0"
+    assert format_count(999u64) == "999"
+    assert format_count(1000u64) == "1,000"
+    assert format_count(1234567u64) == "1,234,567"
+    assert release_year("2024-01-01") == "2024"
+    assert release_year("") == ""
+}
+
 test "search ranking includes albums and artists" {
     let no_tracks: Vec<spotify.Track> = []
     let no_playlists: Vec<spotify.Playlist> = []
@@ -1102,21 +1111,42 @@ test "opening an album or artist result loads a playlist-like tab" {
 
         let ar = spotify.Artist { id: "ar1", name: "Olivia Rodrigo", uri: "spotify:artist:ar1", image_url: "https://img.example/r.jpg" }
         open_artist(mut st, ar)
-        assert recorded(rec).artist_track_fetches == 1u64
+        assert recorded(rec).artist_page_fetches == 1u64
         let artist_tab = st.tabs.len() - 1u64
+        assert st.tabs[artist_tab].kind == 2u8
         assert st.tabs[artist_tab].key == "artist:ar1" && st.tabs[artist_tab].title == "Olivia Rodrigo"
+        assert st.tabs[artist_tab].loading
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.one_outcome = .Some(SearchOutcome {
-                kind: 3
+                kind: 12
                 playlist_id: "artist:ar1"
+                artist: .Some(spotify.Artist { id: "ar1", name: "Olivia Rodrigo", uri: "spotify:artist:ar1", image_url: "https://img.example/r2.jpg", followers: 1234567u64, genres: "pop, dance pop" })
                 tracks: [spotify.Track { id: "t2", name: "vampire", artists: "Olivia Rodrigo", album: "GUTS", duration_ms: 1000, uri: "spotify:track:t2", art_url: "https://img.example/g.jpg" }]
+                albums: [spotify.Album { id: "al2", name: "GUTS", artists: "Olivia Rodrigo", uri: "spotify:album:al2", track_count: 12, release_date: "2023-09-08", album_type: "album", image_url: "https://img.example/guts.jpg" }, spotify.Album { id: "al3", name: "drivers license", artists: "Olivia Rodrigo", uri: "spotify:album:al3", track_count: 1, release_date: "2021-01-08", album_type: "single", image_url: "https://img.example/dl.jpg" }]
             })
         })
         let cmds2 = ui.Cmds.new<Msg>()
         update(mut st, move Msg.SearchPoll, mut cmds2)
+        assert !st.tabs[artist_tab].loading
         assert st.tabs[artist_tab].tracks.len() == 1u64
         assert st.tabs[artist_tab].tracks[0].name == "vampire"
         assert st.tabs[artist_tab].tracks[0].art_url == "https://img.example/g.jpg"
+        assert st.tabs[artist_tab].albums.len() == 2u64
+        assert st.tabs[artist_tab].albums[0].name == "GUTS" && st.tabs[artist_tab].albums[1].album_type == "single"
+        assert st.tabs[artist_tab].description == "pop, dance pop"
+        assert st.tabs[artist_tab].followers == 1234567u64
+        assert st.tabs[artist_tab].image_url == "https://img.example/r2.jpg"
+        // Clicking an album shown on the artist page opens its album tab.
+        let cmds3 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTabAlbum(artist_tab, 0u64), mut cmds3)
+        assert st.tabs.len() == 3u64
+        assert st.tabs[2].kind == 1u8 && st.tabs[2].key == "album:al2" && st.tabs[2].title == "GUTS"
+        // Re-opening the artist focuses the existing artist tab without refetching.
+        let ar2 = spotify.Artist { id: "ar1", name: "Olivia Rodrigo", uri: "spotify:artist:ar1" }
+        open_artist(mut st, ar2)
+        assert st.tabs.len() == 3u64
+        assert recorded(rec).artist_page_fetches == 1u64
+        assert st.active_tab is .Some(1u64)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
