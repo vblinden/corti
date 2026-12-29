@@ -1040,6 +1040,34 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "command palette combines ranked results and loads playlist covers" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.palette_open = true
+        st.palette_query = "honeybee"
+        st.palette_results = [
+            spotify.Track { id: "t0", name: "Honeybee", artists: "Olivia Rodrigo", album: "Honeybee", duration_ms: 1000, uri: "spotify:track:t0" }
+            spotify.Track { id: "t1", name: "Unrelated", artists: "Nobody", album: "Other", duration_ms: 1000, uri: "spotify:track:t1" }
+        ]
+        st.playlists = [spotify.Playlist { id: "local", name: "Honeybee", uri: "spotify:playlist:local", track_count: 10, owner: "me", image_url: "https://img.example/local.jpg" }]
+        st.palette_playlists = [spotify.Playlist { id: "cat", name: "Songs like honeybee", uri: "spotify:playlist:cat", track_count: 20, owner: "someone", image_url: "https://img.example/cat.jpg" }]
+        let ents = palette_entries(st)
+        assert ents.len() >= 4u64
+        assert ents[0].kind == 0u8 && ents[0].label == "Honeybee"
+        assert ents[1].kind == 1u8 && ents[1].label == "Honeybee" && ents[1].hint == "Playlist"
+        assert ents[2].kind == 3u8 && ents[2].label == "Songs like honeybee" && ents[2].hint == "Playlist"
+        assert ents[3].kind == 0u8 && ents[3].label == "Unrelated"
+        // Playlist cover images queue and fetch through the art pipeline.
+        queue_palette_playlist_art(mut st)
+        pump_art_queue(mut st)
+        assert str_in(st.art_pending, "spotify:playlist:local")
+        assert str_in(st.art_pending, "spotify:playlist:cat")
+        assert recorded(rec).art_fetches == 2u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "palette search shows Spotify playlists and opens one" {
     let rec = new_recorder()
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {

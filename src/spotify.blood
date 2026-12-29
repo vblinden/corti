@@ -276,6 +276,8 @@ pub struct Playlist {
     pub owner: str = ""
     pub description: str = ""
     pub followers: u64 = 0
+    /// Playlist cover image URL ("" when Spotify provides none).
+    pub image_url: str = ""
 }
 
 /// One Spotify Connect playback device returned by `/me/player/devices`.
@@ -409,6 +411,7 @@ priv struct ApiPlaylist {
     uri: str = ""
     description: Option<str> = Option.None
     followers: Option<PlaylistFollowers> = Option.None
+    images: Vec<ApiImage> = []
     /// Legacy (`tracks.total`); the 2026 API renamed this to `items.total`.
     tracks: PlaylistTracksInfo = PlaylistTracksInfo {}
     items: PlaylistItemsInfo = PlaylistItemsInfo {}
@@ -418,6 +421,28 @@ priv struct ApiPlaylist {
 @derive(std.Json)
 priv struct PlaylistsPage {
     items: Vec<ApiPlaylist> = []
+}
+
+/// Picks the smallest playlist image at least 64px wide, falling back to the largest.
+priv fn playlist_image_url(images: Vec<ApiImage>) -> str {
+    let url = ""
+    let best_w = 0u64
+    for img in images {
+        if img.width >= 64u64 && (best_w == 0u64 || img.width < best_w) {
+            url = img.url.clone()
+            best_w = img.width
+        }
+    }
+    if url.len() == 0u64 {
+        let largest_w = 0u64
+        for img in images {
+            if img.width > largest_w {
+                url = img.url.clone()
+                largest_w = img.width
+            }
+        }
+    }
+    move url
 }
 
 /// Fetches the signed-in user's playlists, paging 50 at a time (capped at 200).
@@ -443,7 +468,8 @@ pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails 
             // 2026 API: `items.total`; older responses carry `tracks.total`.
             let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
             let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
-            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers })
+            let image_url = playlist_image_url(p.images)
+            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url })
         }
         if count < 50u64 { return out }
         offset += 50u64
@@ -481,7 +507,8 @@ pub fn search_playlists(token: str, query: str) -> Vec<Playlist> needs { http.Cl
                 let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
                 if p.id.len() > 0 {
                     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
-                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers })
+                    let image_url = playlist_image_url(p.images)
+                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url })
                 }
             }
             .None => {}
@@ -503,7 +530,8 @@ pub fn fetch_playlist_details(token: str, playlist_id: str) -> Playlist needs { 
     let p: ApiPlaylist = std.json.decode_bytes<ApiPlaylist>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
-    Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers }
+    let image_url = playlist_image_url(p.images)
+    Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url }
 }
 
 @derive(std.Json)
