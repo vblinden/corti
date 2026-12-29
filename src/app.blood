@@ -1045,6 +1045,29 @@ priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.
 // Updates (GitHub releases)
 // ---------------------------------------------------------------------------------------------
 
+/// Name Corti's own Soloist device advertises in Spotify Connect.
+priv fn local_device_name(s: State) -> str {
+    let n = s.config.soloist_device.trim()
+    if n.len() > 0u64 { n.clone() } else { "Corti" }
+}
+
+priv fn device_is_local(s: State, d: spotify.Device) -> bool {
+    std.text.eq_ignore_ascii_case(d.name, local_device_name(s))
+}
+
+/// True when Spotify playback is active on another Connect device, not this computer.
+priv fn active_device_is_remote(s: State) -> bool {
+    let any_active = false
+    for d in s.devices {
+        if d.is_active {
+            any_active = true
+            if !device_is_local(s, d) { return true }
+        }
+    }
+    if any_active { return false }
+    !s.now.is_active && s.now.uri.len() > 0u64 && !(s.now.state is .Stopped)
+}
+
 /// Refreshes Spotify Connect devices for the picker.
 priv fn refresh_devices(mut s: State) needs { SearchWorker } {
     s.devices_error = ""
@@ -4306,10 +4329,11 @@ priv fn device_button(s: State, p: Palette, mut v: ui.View<Msg>) {
         font: ui.Font.sized(0.0, 0u8)
     })
     v.stack("devicebtn", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
-        v.button_box("hit", "Choose playback device", .Fill, .Fill, st, Msg.ToggleDevices)
+        v.button_box("hit", if active_device_is_remote(s) { "Playing on another device" } else { "Choose playback device" }, .Fill, .Fill, st, Msg.ToggleDevices)
         v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            lucide_monitor(if open { p.accent } else { p.muted }, 16.0, "i", mut v)
+            let remote = active_device_is_remote(s)
+            lucide_monitor(if open || remote { p.accent } else { p.muted }, 16.0, "i", mut v)
         }
     }
 }
@@ -4371,8 +4395,9 @@ priv fn draw_device_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 v.decorative()
                                 lucide_device_kind(d.kind, if active { p.accent } else { p.muted }, 16.0, "i", mut v)
                             }
+                            let display_name = if device_is_local(s, d) { "This computer" } else { d.name.clone() }
                             v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
-                                v.text_box("name", truncate(d.name, 34), .Fill, .Fixed(18.0), ns)
+                                v.text_box("name", truncate(display_name, 34), .Fill, .Fixed(18.0), ns)
                                 let sub = if active { "Active device" } else if d.kind.len() > 0u64 { d.kind } else { "Spotify Connect" }
                                 v.text_box("kind", truncate(sub, 28), .Fill, .Fixed(14.0), sub_st)
                             }

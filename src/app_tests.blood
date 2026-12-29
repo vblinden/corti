@@ -1512,6 +1512,9 @@ test "device picker lists Connect devices and transfers playback" {
         update(mut st, move Msg.SearchPoll, mut cmds)
         assert !st.devices_loading
         assert st.devices.len() == 2u64
+        assert device_is_local(st, st.devices[1])
+        assert !device_is_local(st, st.devices[0])
+        assert !active_device_is_remote(st)
         let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -1532,6 +1535,7 @@ test "device picker lists Connect devices and transfers playback" {
         assert !st.device_menu_open
         assert st.devices[0].is_active
         assert !st.devices[1].is_active
+        assert active_device_is_remote(st)
         assert st.notice.contains("iPhone")
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)

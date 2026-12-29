@@ -34,6 +34,7 @@ pub struct Status {
     pub soloist_version: str = ""
     pub soloist_expiry_days: u64 = 0
     pub soloist_key_saved: bool = false
+    pub is_active: bool = false
 }
 
 /// OAuth callback listener state shared with the UI thread.
@@ -83,6 +84,7 @@ pub struct EngineShared {
     pub pending_play: str = ""
     pub ignore_playback: bool = false
     pub stop_requested: bool = false
+    pub is_active: bool = false
 }
 
 /// OAuth redirect state: listener fd held as a raw descriptor (reconstructed during polls).
@@ -196,6 +198,7 @@ pub fn status(inner: std.sync.Shared<EngineRuntime>) -> Status needs { std.sys.C
             soloist_version: s.soloist_version.clone()
             soloist_expiry_days: s.soloist_expiry_days
             soloist_key_saved: s.soloist_key_saved
+            is_active: s.is_active
         }
     })
     std.sync.Shared.release_mutex(move state)
@@ -639,6 +642,7 @@ priv fn reset_session(state: std.sync.Shared<std.sync.Mutex<EngineShared>>, cfg:
         s.art_url = ""
         s.soloist_expiry_days = 0
         s.device = if cfg.soloist_device.len() > 0 { cfg.soloist_device.clone() } else { "Corti" }
+        s.is_active = false
     })
 }
 
@@ -864,14 +868,20 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
     let kind = c_str(root, "type")
     if kind == "auth_state" || kind == "device_changed" {
         let logged = c_bool_opt(root, "logged_in")
-        if logged is .Some(v) {
+        let active = c_bool_opt(root, "is_active")
+        let has_logged = match logged { .Some(_) => true, .None => false }
+        let has_active = match active { .Some(_) => true, .None => false }
+        if has_logged || has_active {
             std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
-                if v {
-                    s.auth = "ready"
-                    s.error = ""
-                } else if s.auth != "error" {
-                    s.auth = "needs_login"
+                if logged is .Some(v) {
+                    if v {
+                        s.auth = "ready"
+                        s.error = ""
+                    } else if s.auth != "error" {
+                        s.auth = "needs_login"
+                    }
                 }
+                if active is .Some(a) { s.is_active = a }
             })
         }
     } else if kind == "playback_state" {
@@ -880,6 +890,7 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
         let item_opt = c_field(root, "item")
         let pos_opt = c_field(root, "position")
         let vol_opt: Option<u64> = try { root.opt_u64("volume")? } catch { std.json.Bad { .. } => Option.None }
+        let active_opt = c_bool_opt(root, "is_active")
         let mut_track = EngineShared {}
         if item_opt is .Some(item) {
             mut_track = track_from_entity(item)
@@ -888,6 +899,7 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
             if vol_opt is .Some(vol) {
                 s.volume = clamp_u64(vol, 100u64)
             }
+            if active_opt is .Some(a) { s.is_active = a }
             if s.ignore_playback { return }
             if mut_track.uri.len() > 0 && !soloist_track_event(mut s, mut_track.uri, now) {
                 return

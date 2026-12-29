@@ -20,6 +20,8 @@ pub struct NowPlaying {
     /// Output volume 0-100.
     pub volume: u64 = 40
     pub art_url: str = ""
+    /// True when Soloist is Spotify's active Connect playback device.
+    pub is_active: bool = false
 }
 
 /// One reading of the player: account state, any error, and what is playing.
@@ -108,6 +110,7 @@ pub fn snapshot_from_status(move st: corti.engine.Status) -> Snapshot {
             position_ms: st.position_ms
             volume: st.volume
             art_url: st.art_url
+            is_active: st.is_active
         }
     }
 }

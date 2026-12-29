@@ -43,6 +43,13 @@ test "engine status ready and playing maps the whole track" {
     assert snap.now.art_url == "https://img.example/64.jpg"
 }
 
+test "engine status maps whether Soloist is the active Connect device" {
+    let on = player.snapshot_from_status(engine.Status { auth: "ready", playback: "playing", is_active: true })
+    assert on.now.is_active
+    let off = player.snapshot_from_status(engine.Status { auth: "ready", playback: "paused", is_active: false })
+    assert !off.now.is_active
+}
+
 test "engine status paused maps to paused playback" {
     let snap = player.snapshot_from_status(engine.Status { auth: "ready", playback: "paused", name: "Some Song" })
     assert snap.now.state is .Paused
