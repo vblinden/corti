@@ -1502,7 +1502,7 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
         match existing {
             .Some(ti) => s.active_tab = .Some(ti)
             .None => {
-                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name.clone(), loading: true })
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, loading: true })
                 s.active_tab = .Some(s.tabs.len() - 1)
             }
         }
