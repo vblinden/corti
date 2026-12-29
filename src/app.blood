@@ -87,6 +87,7 @@ pub enum Msg {
     ClosePlaylist
     PlayHistory(u64)
     ActivateTab(u64)
+    SelectTab(u64)
     CloseTab(u64)
     PlayTabTrack(u64, u64)
     QueryChanged(str)
@@ -455,6 +456,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .ActivateTab(i) => {
+            if i < s.tabs.len() {
+                s.active_tab = .Some(i)
+                s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
+                session_save(s)
+            }
+        }
+        .SelectTab(i) => {
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
@@ -1801,6 +1809,15 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, Msg.FocusSearch)
         v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.OpenPalette)
+        v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.SelectTab(0u64))
+        v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.SelectTab(1u64))
+        v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, Msg.SelectTab(2u64))
+        v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods { cmd: true }, Msg.SelectTab(3u64))
+        v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods { cmd: true }, Msg.SelectTab(4u64))
+        v.key(ui.KeyIn.Char { ch: '6' }, ui.Mods { cmd: true }, Msg.SelectTab(5u64))
+        v.key(ui.KeyIn.Char { ch: '7' }, ui.Mods { cmd: true }, Msg.SelectTab(6u64))
+        v.key(ui.KeyIn.Char { ch: '8' }, ui.Mods { cmd: true }, Msg.SelectTab(7u64))
+        v.key(ui.KeyIn.Char { ch: '9' }, ui.Mods { cmd: true }, Msg.SelectTab(8u64))
         if s.palette_open {
             v.key(.Escape, ui.Mods {}, Msg.PaletteClose)
             v.key(.Up, ui.Mods {}, Msg.PaletteUp)
@@ -2133,7 +2150,7 @@ priv fn lucide_circle_dot(tint: ui.Color, size: f32, key: str, mut v: ui.View<Ms
 
 /// Brand mark used in the titlebar tab and breadcrumb: a red circle with a white note.
 priv fn brand_badge(p: Palette, side: f32, key: str, mut v: ui.View<Msg>) {
-    let bg = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    let bg = v.style(ui.Style { bg: .Some(p.accent), corners: .Rounded, radius: side * 0.24 })
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg })
         v.row("ic", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
