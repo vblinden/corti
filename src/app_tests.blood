@@ -221,7 +221,7 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
 }
 
 /// `ui.Scene.input_with` wants the older command-returning update; adapt our `update`.
-priv fn on_cmds(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+priv fn on_cmds(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
     update(mut s, move msg, mut cmds)
     move cmds
 }
@@ -240,7 +240,7 @@ test "typing a query and pressing Enter searches Spotify" {
         r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
         r.search_ready = true
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.QueryChanged("daft"), mut cmds)
@@ -290,7 +290,7 @@ test "a stopped empty snapshot clears the finished queue" {
 
 test "Cmd+K and Cmd+F open the command palette focused on its search field" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
         w.prefer(.Instant)
@@ -316,7 +316,7 @@ test "Cmd+K and Cmd+F open the command palette focused on its search field" {
 
 test "a search for nothing shows a hint instead of calling Spotify" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.Search, mut cmds)
@@ -333,7 +333,7 @@ test "an API error shows the failed screen with Spotify's message" {
         r.search_fail = true
         r.search_ready = true
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.query = "daft"
         let cmds = ui.Cmds.new<Msg>()
@@ -357,7 +357,7 @@ test "an API error shows the failed screen with Spotify's message" {
 
 test "clicking a result row queues the results and plays that track" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = sample_state("results")
         let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
         w.prefer(.Instant)
@@ -383,7 +383,7 @@ test "clicking a result row queues the results and plays that track" {
 
 test "transport buttons control the player" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = sample_state("results")
         let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
         w.prefer(.Instant)
@@ -404,7 +404,7 @@ test "transport buttons control the player" {
 
 test "closing the window shuts the player engine down" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = sample_state("results")
         st.demo = false
         let cmds = ui.Cmds.new<Msg>()
@@ -419,7 +419,7 @@ test "closing the window shuts the player engine down" {
 test "a player failure is reported in the notice line" {
     let rec = new_recorder()
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.fail = true })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = sample_state("results")
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.PlayTrack(0), mut cmds)
@@ -442,7 +442,7 @@ test "the sign-in card starts login and becomes ready when the account connects"
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
         r.snapshot = player.Snapshot { account: player.AccountState.NeedsLogin }
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = sample_state("signin")
         // This fixture drives the real refresh path through the recording player.
         st.demo = false
@@ -494,7 +494,7 @@ test "the sign-in card starts login and becomes ready when the account connects"
 test "an engine failure puts the app on the sign-in card with the error" {
     let rec = new_recorder()
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.fail = true })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = State { config: Config { client_id: "id", client_secret: "secret" } }
         st.account = player.AccountState.Ready
         st.phase = Phase.Ready
@@ -549,7 +549,7 @@ test "saving keys in the wizard writes the config and reconfigures the player" {
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
         r.snapshot.account = player.AccountState.NeedsLogin
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Fs.make_dir_all("/home/tester/.config/corti") catch { err => { let _ = err } }
         std.sys.write_text("/home/tester/.config/corti/config", "client_id=old\nclient_secret=oldsecret\n") catch { err => { let _ = err } }
@@ -583,7 +583,7 @@ test "saving keys in the wizard writes the config and reconfigures the player" {
 
 test "tick adopts a config file edited while Corti is open" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Fs.make_dir_all("/home/tester/.config/corti") catch { err => { let _ = err } }
         std.sys.write_text("/home/tester/.config/corti/config", "client_id=file-id\nclient_secret=file-secret\nsoloist_api_key=file-key\n") catch { err => { let _ = err } }
@@ -607,7 +607,7 @@ test "artwork outcomes queue pixels for upload and clear pending" {
         r.art_outcome_uri = "spotify:track:t1"
         r.art_outcome_px = ArtPixels { rgba: [255u8, 0u8, 0u8, 255u8], w: 1, h: 1 }
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.art_pending = ["spotify:track:t1"]
         let cmds = ui.Cmds.new<Msg>()
@@ -643,7 +643,7 @@ test "switching tracks fills missing metadata from results so the bar never coll
     std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
         r.snapshot.now = player.NowPlaying { state: .Playing, uri: "spotify:track:t1" }
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
         let cmds = ui.Cmds.new<Msg>()
@@ -690,7 +690,7 @@ test "snapshot with empty metadata keeps the previous track title" {
 
 test "tabs switch with the header messages" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.TabPlaylists, mut cmds)
@@ -705,7 +705,7 @@ test "tabs switch with the header messages" {
 
 test "tabs reorder by dragging and the close button only shows on hover" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [
             OpenTab { kind: 0, key: "a", title: "First" }
@@ -747,7 +747,7 @@ test "tabs reorder by dragging and the close button only shows on hover" {
 
 test "Cmd+1 and Cmd+2 switch open tabs" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [
             OpenTab { kind: 0, key: "a", title: "First" }
@@ -799,7 +799,7 @@ test "palette search shows Spotify playlists and opens one" {
         r.search_playlists = [spotify.Playlist { id: "pl1", name: "Chill Techno Mix", uri: "spotify:playlist:pl1", track_count: 42, owner: "Spotify" }]
         r.search_ready = true
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenPalette, mut cmds)
@@ -832,7 +832,7 @@ test "palette search shows Spotify playlists and opens one" {
 
 test "zoom commands step and clamp UI scale" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.ZoomIn, mut cmds)
@@ -949,7 +949,7 @@ test "oauth completion outcome fills playlists and saves the user token" {
             user_token: .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
         })
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let st = ready_state()
         st.playlists_loading = true
@@ -979,7 +979,7 @@ test "liked songs count and scope flag come from the library outcome" {
             liked_error: .Some(spotify.Error.Api { status: 403u16, message: "Insufficient client scope" })
         })
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.playlists_loading = true
         let cmds = ui.Cmds.new<Msg>()
@@ -1003,7 +1003,7 @@ test "playlist tracks outcome fills the open playlist" {
             playlist_info: .Some(spotify.Playlist { id: "p1", name: "Focus", track_count: 61, owner: "Emma", description: "Deep work", followers: 4321 })
         })
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [OpenTab { kind: 1, key: "p1", title: "Focus", loading: true }]
         st.active_tab = .Some(0)
@@ -1023,7 +1023,7 @@ test "playlist tracks outcome fills the open playlist" {
 
 test "playlist header shows icon, description, author and stats without repeating the title" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [OpenTab {
             kind: 1
@@ -1053,7 +1053,7 @@ test "playlist header shows icon, description, author and stats without repeatin
 
 test "titlebar tabs shrink and truncate titles to fit the window width" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [
             OpenTab { kind: 0, key: "a", title: "Long playlist tab one" }
@@ -1090,7 +1090,7 @@ test "playlist descriptions are cleaned of Spotify HTML markup and entities" {
 
 test "restored playlist tabs refresh missing description, owner and followers" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
         st.tabs = [OpenTab { kind: 1, key: "p1", title: "Focus", tracks: [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }] }]
@@ -1151,7 +1151,7 @@ test "playlist sorting handles custom, title, artist, album, added date and dura
 
 test "playlist sort menu applies the chosen order and plays tracks in that order" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [OpenTab {
             kind: 1
@@ -1188,7 +1188,7 @@ test "playlist sort menu applies the chosen order and plays tracks in that order
 
 test "date sorting refreshes restored tracks that lack added-at timestamps" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
         st.tabs = [OpenTab {
@@ -1226,7 +1226,7 @@ test "date sorting refreshes restored tracks that lack added-at timestamps" {
 
 test "session restore requests cached art for every saved track, queue item and now-playing cover" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.tabs = [
             OpenTab { kind: 1, key: "p1", title: "Mix", tracks: [
@@ -1254,6 +1254,48 @@ test "session restore requests cached art for every saved track, queue item and 
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "Mac media key commands toggle playback and seek" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // Toggle media key.
+        assert apply_media_command(mut st, 3u64, mut cmds)
+        st.now.state = player.PlaybackState.Playing
+        // Pause only pauses when playing; a second pause is a no-op.
+        assert apply_media_command(mut st, 2u64, mut cmds)
+        st.now.state = player.PlaybackState.Paused
+        assert apply_media_command(mut st, 2u64, mut cmds)
+        // Play starts when paused and is a no-op while already playing.
+        assert apply_media_command(mut st, 1u64, mut cmds)
+        st.now.state = player.PlaybackState.Playing
+        assert apply_media_command(mut st, 1u64, mut cmds)
+        assert apply_media_command(mut st, 4u64, mut cmds)
+        assert apply_media_command(mut st, 5u64, mut cmds)
+        st.now.duration_ms = 200_000u64
+        assert apply_media_command(mut st, (60_000u64 << 8u64) | 6u64, mut cmds)
+        assert !apply_media_command(mut st, 0u64, mut cmds)
+    }
+    let r = recorded(rec)
+    assert r.toggles == 3u64
+    assert r.nexts == 1u64
+    assert r.prevs == 1u64
+    assert r.seeks == 1u64
+    assert r.seek_ms == 60_000u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "loading spinner has a continuously drifting stroke" {
+    let st = sample_state("loading")
+    let w = ui.Scene.open<Msg>(256u64, 800.0, 600.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(st, mut sh, text, draw)
+    assert w.slab.v.decl.drifting()
+    assert w.wants_frame()
+}
+
 test "every tab draws headlessly" {
     for tab in [Tab.Search, Tab.Playlists, Tab.History] {
         let st = sample_state("results")
@@ -1269,7 +1311,7 @@ test "every tab draws headlessly" {
 
 test "seek and volume messages update the player and clamp" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.now = player.NowPlaying { state: .Playing, name: "Song", uri: "spotify:track:t1", duration_ms: 200_000, position_ms: 0, volume: 40 }
         let cmds = ui.Cmds.new<Msg>()
@@ -1293,7 +1335,7 @@ test "seek and volume messages update the player and clamp" {
 
 test "command palette opens, filters commands and runs the first match" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenPalette, mut cmds)
@@ -1315,7 +1357,7 @@ test "command palette opens, filters commands and runs the first match" {
 
 test "palette query searches Spotify songs and plays the first result" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenPalette, mut cmds)
@@ -1360,7 +1402,7 @@ test "pressing Enter on a palette search opens a results tab" {
         r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
         r.search_ready = true
     })
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenPalette, mut cmds)
@@ -1400,7 +1442,7 @@ test "pressing Enter on a palette search opens a results tab" {
 
 test "clicking outside the command palette closes it" {
     let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
         st.palette_open = true
         let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)

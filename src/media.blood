@@ -1,0 +1,41 @@
+/// Native macOS media-key / Now Playing bridge (`src/media_mac.m`).
+namespace corti
+
+/// Registers MediaPlayer remote commands and publishes Now Playing metadata so the MacBook
+/// play/pause/next/previous keys and Control Center control Corti.
+pub extern service MediaKeys {
+    fn init() -> u64 = "corti_media_init"
+    fn poll() -> u64 = "corti_media_poll"
+    fn update(title: [u8], artist: [u8], album: [u8], duration_ms: u64, position_ms: u64, playing: u64, art_path: [u8]) -> u64 = "corti_media_update"
+}
+
+/// Testable seam over the native media bridge.
+pub service MediaControl {
+    fn init() -> u64
+    fn poll() -> u64
+    fn update(title: [u8], artist: [u8], album: [u8], duration_ms: u64, position_ms: u64, playing: u64, art_path: [u8]) -> u64
+}
+
+pub layer MediaControl.Live: MediaControl needs { MediaKeys } {
+    fn init() -> u64 { MediaKeys.init() }
+    fn poll() -> u64 { MediaKeys.poll() }
+    fn update(title: [u8], artist: [u8], album: [u8], duration_ms: u64, position_ms: u64, playing: u64, art_path: [u8]) -> u64 {
+        MediaKeys.update(title, artist, album, duration_ms, position_ms, playing, art_path)
+    }
+}
+
+/// Headless/no-op media bridge used by tests.
+pub layer MediaControl.Noop: MediaControl {
+    fn init() -> u64 { 1u64 }
+    fn poll() -> u64 { 0u64 }
+    fn update(title: [u8], artist: [u8], album: [u8], duration_ms: u64, position_ms: u64, playing: u64, art_path: [u8]) -> u64 {
+        let _ = title
+        let _ = artist
+        let _ = album
+        let _ = duration_ms
+        let _ = position_ms
+        let _ = playing
+        let _ = art_path
+        0u64
+    }
+}

@@ -158,6 +158,7 @@ pub enum Msg {
     ToggleSortMenu
     CloseSortMenu
     SetTabSort(u64)
+    MediaPoll
     Tick
     Quit
 }
@@ -269,6 +270,8 @@ pub struct State {
     pub pending_tracks: u64 = 0
     /// Playlist sort dropdown visibility.
     pub sort_menu_open: bool = false
+    /// Last Now Playing snapshot published to macOS (skip identical updates).
+    pub media_published: str = ""
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
@@ -316,6 +319,8 @@ pub fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.on_change(|info: ui.WindowInfo| -> Msg { Msg.WindowResized(info.w) })
     // A second is enough to animate the progress line and catch sign-in finishing.
     sh.every("now-playing", std.time.millis(1000), .Tick)
+    // Poll macOS remote commands (MacBook media keys / Control Center) promptly.
+    sh.every("media-keys", std.time.millis(100), .MediaPoll)
 }
 
 pub fn draw_window(_w: Win, s: State, mut v: ui.View<Msg>) {
@@ -326,7 +331,7 @@ pub fn draw_window(_w: Win, s: State, mut v: ui.View<Msg>) {
 // Update
 // ---------------------------------------------------------------------------------------------
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
     match move msg {
         .QueryChanged(text) => s.query = move text
         .Search => search(mut s, mut cmds)
@@ -616,6 +621,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 .None => {}
             }
             s.sort_menu_open = false
+        }
+        .MediaPoll => {
+            handle_media_keys(mut s, mut cmds)
+            publish_now_playing(mut s)
         }
         .Tick => {
             reload_config(mut s)
@@ -952,6 +961,94 @@ priv fn wizard_steps(s: State) -> WizardSteps {
 priv fn set_failed(mut s: State, err: spotify.Error) {
     s.error = spotify.Error.message(err)
     s.phase = Phase.Failed
+}
+
+/// Applies one packed native media command: low byte = code (1 play, 2 pause, 3 toggle,
+/// 4 next, 5 previous, 6 seek), upper bits = seek position in ms. Returns true if handled.
+pub fn apply_media_command(mut s: State, packed: u64, mut cmds: ui.Cmds<Msg>) -> bool needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+    if packed == 0u64 || s.demo { return false }
+    let code = packed & 0xFFu64
+    let value = packed >> 8u64
+    match code {
+        1u64 => {
+            // Play: only start if not already playing.
+            if s.now.state is .Playing { return true }
+            media_toggle(mut s, mut cmds)
+            true
+        }
+        2u64 => {
+            // Pause: only pause if currently playing.
+            if !(s.now.state is .Playing) { return true }
+            media_toggle(mut s, mut cmds)
+            true
+        }
+        3u64 => {
+            media_toggle(mut s, mut cmds)
+            true
+        }
+        4u64 => {
+            player.Player.next() catch { err => { s.notice = err.message; return true } }
+            s.notice = ""
+            refresh_from_player(mut s)
+            session_save(s)
+            cmds.after(std.time.millis(350), Msg.Tick)
+            true
+        }
+        5u64 => {
+            player.Player.previous() catch { err => { s.notice = err.message; return true } }
+            s.notice = ""
+            refresh_from_player(mut s)
+            session_save(s)
+            cmds.after(std.time.millis(350), Msg.Tick)
+            true
+        }
+        6u64 => {
+            let dur = s.now.duration_ms
+            let target = if dur > 0u64 && value > dur { dur } else { value }
+            s.now.position_ms = target
+            player.Player.seek(target) catch { err => { s.notice = err.message; return true } }
+            s.notice = ""
+            session_save(s)
+            cmds.after(std.time.millis(350), Msg.Tick)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn media_toggle(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+    if s.restore_paused_ready && s.queue.len() > 0 {
+        resume_paused_session(mut s, mut cmds)
+        return
+    }
+    player.Player.toggle() catch { err => { s.notice = err.message; return } }
+    s.notice = ""
+    refresh_from_player(mut s)
+    session_save(s)
+    cmds.after(std.time.millis(350), Msg.Tick)
+}
+
+priv fn handle_media_keys(mut s: State, mut cmds: ui.Cmds<Msg>) needs { MediaControl, player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+    let packed = MediaControl.poll()
+    let _ = apply_media_command(mut s, packed, mut cmds)
+}
+
+/// Publishes the current track to macOS Now Playing (title/artist/album/artwork/progress) so
+/// Control Center, the Lock Screen and media keys stay attached to Corti.
+priv fn publish_now_playing(mut s: State) needs { MediaControl, std.sys.Env } {
+    if s.demo { return }
+    let playing = if s.now.state is .Playing { 1u64 } else { 0u64 }
+    let art_path = if s.now.uri.len() > 0 && s.now.art_url.len() > 0 {
+        art_cache_path(art_cache_dir(), s.now.uri, s.now.art_url)
+    } else { "" }
+    let sig = "${s.now.uri}|${s.now.name}|${s.now.artist}|${s.now.album}|${s.now.duration_ms}|${s.now.position_ms}|${playing}|${art_path}"
+    if sig == s.media_published { return }
+    let tb = std.bytes.of_str(s.now.name)
+    let arb = std.bytes.of_str(s.now.artist)
+    let alb = std.bytes.of_str(s.now.album)
+    let apb = std.bytes.of_str(art_path)
+    let _ = MediaControl.update(tb.view_of(), arb.view_of(), alb.view_of(), s.now.duration_ms, s.now.position_ms, playing, apb.view_of())
+    s.media_published = move sig
 }
 
 /// Kicks off a background search and returns immediately — the token fetch and paged
@@ -2618,13 +2715,18 @@ priv fn lucide_x(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     })
 }
 
-/// Lucide `loader-circle` spinner (rotates with frame time).
+/// Lucide `loader-circle` spinner. Drift.Spin lets the UI animate it continuously at display
+/// refresh rate without redrawing the tree (the old time-in-paint version only moved on ticks).
 priv fn lucide_loader(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
-    v.canvas(key, ui.Size { w: size, h: size }, |mut c, t| {
-        let st = icon_stroke(tint, size)
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = ui.canvas.StrokeStyle {
+            width: if size >= 24.0 { 1.7 } else if size >= 15.0 { 1.35 } else { 1.2 }
+            ink: tint
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Spin { rad_per_s: -6.2831853 }
+        }
         let s = size / 24.0
-        let a0 = t.cycle_ms(900u64) * 6.2831853
-        c.arc(icon_pt(12.0, 12.0, s), 9.0 * s, a0, a0 + 4.3, st)
+        c.arc(icon_pt(12.0, 12.0, s), 9.0 * s, 0.0, 4.3, st)
     })
 }
 

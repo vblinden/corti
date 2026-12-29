@@ -6,7 +6,7 @@
 namespace corti
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, http.Client.Host } {
+    provide { ui.WindowHost, http.Client.Host, MediaKeys, MediaControl.Live } {
         let player_cfg = engine_config(config_load())
         let cell = std.sync.Shared.new_mutex<corti.engine.Config>(player_cfg)
         let device = std.sync.Shared.with_mutex<corti.engine.Config, str>(cell, |mut c: corti.engine.Config| -> str { c.soloist_device.clone() })
@@ -21,6 +21,7 @@ pub fn main() -> u8 {
             provide { player.Player.Engine(cell, engine_rt), SearchWorker.Live(inner) } {
                 let runner = ui.app.Runner.open<Win, Msg>()
                 defer runner.close()
+                let _ = MediaControl.init()
                 let state = boot()
                 let applied_scale = 0u64
                 while runner.next(mut state, shell, draw_window, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {

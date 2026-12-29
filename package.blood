@@ -10,6 +10,15 @@ Package {
     // What the app itself touches: network (Spotify Web API), processes (osascript),
     // files + env (credentials), timers (now-playing refresh), and stdout/stderr.
     caps: [.Net, .Process, .Env, .Fs, .Clock, .Random, .Scheduler, .Stdio, .Tty]
+    // macOS Now Playing / media-key bridge (`src/media_mac.m`).
+    ffi: .Some { value: Ffi {
+        symbols: ["corti_media_*"]
+        macos: Link {
+            c_sources: ["src/media_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Cocoa", "MediaPlayer"]
+        }
+    } }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
