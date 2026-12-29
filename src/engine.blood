@@ -77,8 +77,10 @@ pub struct EngineShared {
     pub started: bool = false
     /// URIs of the current play queue; any Soloist track outside it is autoplay and gets paused.
     pub queue_uris: Vec<str> = []
+    pub queue_pos: u64 = 0
     pub queue_active: bool = false
     pub queue_seen: bool = false
+    pub pending_play: str = ""
     pub ignore_playback: bool = false
     pub stop_requested: bool = false
 }
@@ -799,23 +801,42 @@ priv fn apply_position(mut s: EngineShared, pos_cursor: std.json.Cursor, now: u6
     s.pos_speed = speed
 }
 
-/// True when `uri` is one of the URIs in the queue.
-pub fn queue_contains(queue: Vec<str>, uri: str) -> bool {
-    for q in queue {
-        if q == uri { return true }
-    }
-    false
-}
-
-/// Checks a Soloist track event against the active queue. Stale pre-play events are allowed
-/// until the queue's first track is seen; any later track outside the queue is autoplay.
-priv fn queue_permits(mut s: EngineShared, uri: str) -> bool {
+/// Checks a Soloist track event against Corti's own queue. Returns true when the event is the
+/// expected queue track and should be applied. When Soloist moves to autoplay after the current
+/// queue track ends, this advances `queue_pos` and queues the next Corti track via `pending_play`;
+/// after the last queue track it blocks autoplay and stops playback.
+pub fn soloist_track_event(mut s: EngineShared, uri: str, now: u64) -> bool {
+    if s.ignore_playback { return false }
     if !s.queue_active { return true }
-    if queue_contains(s.queue_uris, uri) {
+    let expected = if s.queue_pos < s.queue_uris.len() { s.queue_uris[s.queue_pos].clone() } else { "" }
+    if uri == expected {
         s.queue_seen = true
         return true
     }
-    if !s.queue_seen { return true }
+    if !s.queue_seen { return false }
+    if s.queue_pos + 1u64 < s.queue_uris.len() {
+        s.queue_pos += 1u64
+        let next_uri = s.queue_uris[s.queue_pos].clone()
+        if uri == next_uri {
+            // Soloist already moved to the next queued track on its own; keep it.
+            s.queue_seen = true
+            return true
+        }
+        s.pending_play = next_uri.clone()
+        s.queue_seen = false
+        s.playback = "playing"
+        s.uri = next_uri
+        s.name = ""
+        s.artist = ""
+        s.album = ""
+        s.duration_ms = 0
+        s.art_url = ""
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = now
+        s.pos_speed = 0.0
+        return false
+    }
+    block_autoplay(mut s)
     false
 }
 
@@ -823,6 +844,7 @@ priv fn queue_permits(mut s: EngineShared, uri: str) -> bool {
 priv fn block_autoplay(mut s: EngineShared) {
     s.ignore_playback = true
     s.queue_active = false
+    s.pending_play = ""
     s.playback = "stopped"
     s.uri = ""
     s.name = ""
@@ -867,8 +889,7 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
                 s.volume = clamp_u64(vol, 100u64)
             }
             if s.ignore_playback { return }
-            if mut_track.uri.len() > 0 && !queue_permits(mut s, mut_track.uri) {
-                block_autoplay(mut s)
+            if mut_track.uri.len() > 0 && !soloist_track_event(mut s, mut_track.uri, now) {
                 return
             }
             s.playback = p.clone()
@@ -898,8 +919,7 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
             if tr.uri.len() > 0 {
                 std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
                     if s.ignore_playback { return }
-                    if !queue_permits(mut s, tr.uri) {
-                        block_autoplay(mut s)
+                    if !soloist_track_event(mut s, tr.uri, now) {
                         return
                     }
                     let changed = s.uri.len() == 0 || s.uri != tr.uri
@@ -935,7 +955,7 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
         })
     } else if kind == "position_sync" {
         if c_field(root, "position") is .Some(pos) {
-            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { if !s.ignore_playback { apply_position(mut s, pos, now) } })
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { if !s.ignore_playback && (!s.queue_active || s.queue_seen) { apply_position(mut s, pos, now) } })
         }
     } else if kind == "error" {
         let message = c_str(root, "message")
@@ -963,14 +983,6 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
         send_deterministic(mut ws)
         let _ = send_cmd_json(mut ws, "activate")
         let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"play\",\"uri\":\"${uri}\"}")
-        // Soloist puts add_to_queue entries at the front of the upcoming queue, so add the
-        // rest of the list in reverse to keep playlist order.
-        let j = uris.len()
-        while j > start + 1u64 {
-            j -= 1u64
-            let next_uri = uris[j].clone()
-            let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"add_to_queue\",\"uri\":\"${next_uri}\"}")
-        }
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
             s.error = ""
             s.uri = uri.clone()
@@ -984,8 +996,10 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
             s.pos_anchor_ns = now
             s.pos_speed = 0.0
             s.queue_uris = uris.clone()
+            s.queue_pos = start
             s.queue_active = true
             s.queue_seen = false
+            s.pending_play = ""
             s.ignore_playback = false
             s.stop_requested = false
         })
@@ -1016,11 +1030,62 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
             }
         }
     } else if cmd.kind == 2u8 {
-        let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
-        if has_track { let _ = send_cmd_json(mut ws, "skip_next") }
+        let next_uri = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str {
+            if s.ignore_playback { return "" }
+            if s.queue_active {
+                if s.queue_pos + 1u64 < s.queue_uris.len() {
+                    s.queue_pos += 1u64
+                    let u = s.queue_uris[s.queue_pos].clone()
+                    s.queue_seen = false
+                    s.pending_play = ""
+                    s.uri = u.clone()
+                    s.name = ""
+                    s.artist = ""
+                    s.album = ""
+                    s.duration_ms = 0
+                    s.art_url = ""
+                    s.playback = "playing"
+                    s.pos_anchor_ms = 0
+                    s.pos_anchor_ns = now
+                    s.pos_speed = 0.0
+                    return u
+                }
+                return ""
+            }
+            if s.uri.len() > 0 { "skip_next" } else { "" }
+        })
+        if next_uri == "skip_next" {
+            let _ = send_cmd_json(mut ws, "skip_next")
+        } else if next_uri.len() > 0 {
+            let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"play\",\"uri\":\"${next_uri}\"}")
+        }
     } else if cmd.kind == 3u8 {
-        let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
-        if has_track { let _ = send_cmd_json(mut ws, "skip_prev") }
+        let prev_uri = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str {
+            if s.ignore_playback { return "" }
+            if s.queue_active {
+                if s.queue_pos > 0u64 { s.queue_pos -= 1u64 }
+                let u = s.queue_uris[s.queue_pos].clone()
+                s.queue_seen = false
+                s.pending_play = ""
+                s.uri = u.clone()
+                s.name = ""
+                s.artist = ""
+                s.album = ""
+                s.duration_ms = 0
+                s.art_url = ""
+                s.playback = "playing"
+                s.pos_anchor_ms = 0
+                s.pos_anchor_ns = now
+                s.pos_speed = 0.0
+                return u
+            }
+            if s.uri.len() > 0 { "skip_prev" } else { "" }
+        })
+        if prev_uri == "skip_prev" {
+            let _ = send_cmd_json(mut ws, "skip_prev")
+        } else if prev_uri.len() > 0 {
+            let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"play\",\"uri\":\"${prev_uri}\"}")
+        }
     } else if cmd.kind == 4u8 {
         let _ = send_cmd_json(mut ws, "pause")
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.playback = "paused" })
@@ -1383,6 +1448,14 @@ priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<s
             }
         })
         if stop_now { let _ = send_cmd_json(mut conn, "pause") }
+        let next_uri = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str {
+            let u = s.pending_play.clone()
+            s.pending_play = ""
+            u
+        })
+        if next_uri.len() > 0 {
+            let _ = ws_send(mut conn, "{\"type\":\"command\",\"command\":\"play\",\"uri\":\"${next_uri}\"}")
+        }
     }
 
     if end is .Restart || end is .Shutdown {

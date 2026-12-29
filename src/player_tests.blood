@@ -64,10 +64,28 @@ test "unknown engine status strings fall back safely" {
     assert snap.now.state is .Stopped
 }
 
-test "engine queue guard matches queued track uris" {
-    assert engine.queue_contains(["spotify:track:a", "spotify:track:b"], "spotify:track:b")
-    assert !engine.queue_contains(["spotify:track:a"], "spotify:track:autoplay")
-    assert !engine.queue_contains([], "spotify:track:any")
+test "queue advances to the next Corti track when Soloist autoplays and stops at the end" {
+    let s = engine.EngineShared {}
+    s.queue_uris = ["spotify:track:a", "spotify:track:b"]
+    s.queue_pos = 0
+    s.queue_active = true
+    assert engine.soloist_track_event(mut s, "spotify:track:a", 1)
+    assert s.queue_seen
+    // Soloist autoplays something else after the first track: ask for track b instead.
+    assert !engine.soloist_track_event(mut s, "spotify:track:autoplay", 2)
+    assert s.queue_pos == 1u64
+    assert s.pending_play == "spotify:track:b"
+    assert s.uri == "spotify:track:b"
+    assert !s.queue_seen
+    // Track b starts and is accepted.
+    assert engine.soloist_track_event(mut s, "spotify:track:b", 3)
+    assert s.queue_seen
+    // After the last queued track, Soloist's autoplay is blocked and playback stops.
+    assert !engine.soloist_track_event(mut s, "spotify:track:autoplay2", 4)
+    assert s.ignore_playback
+    assert s.stop_requested
+    assert s.playback == "stopped"
+    assert !engine.soloist_track_event(mut s, "spotify:track:b", 5)
 }
 
 test "oauth redirect query values are percent-decoded" {

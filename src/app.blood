@@ -44,6 +44,8 @@ pub struct SessionPlaylist {
     pub uri: str = ""
     pub track_count: u64 = 0
     pub owner: str = ""
+    pub description: str = ""
+    pub followers: u64 = 0
 }
 
 /// Persisted open titlebar tab.
@@ -56,6 +58,8 @@ pub struct SessionTab {
     pub playlists: Vec<SessionPlaylist> = []
     pub description: str = ""
     pub owner: str = ""
+    pub followers: u64 = 0
+    pub track_count: u64 = 0
 }
 
 /// Persisted user session: open tabs, selected view, queue, last playing track, volume.
@@ -91,6 +95,8 @@ pub struct OpenTab {
     pub playlists: Vec<spotify.Playlist> = []
     pub description: str = ""
     pub owner: str = ""
+    pub followers: u64 = 0
+    pub track_count: u64 = 0
     pub loading: bool = false
     pub error: str = ""
 }
@@ -142,6 +148,7 @@ pub enum Msg {
     ZoomIn
     ZoomOut
     ZoomReset
+    WindowResized(f32)
     Tick
     Quit
 }
@@ -245,6 +252,8 @@ pub struct State {
     pub search_is_palette: bool = false
     /// UI zoom in milli-units (1000 = 100%); applied to the window host by `main`.
     pub ui_scale: u64 = 1000u64
+    /// Latest logical window width from the host, used to fit the titlebar tabs.
+    pub window_w: f32 = 0.0
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
@@ -288,6 +297,7 @@ pub fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) {
         capacity: 1400u64
     })
     sh.on_close(.Quit)
+    sh.on_change(|info: ui.WindowInfo| -> Msg { Msg.WindowResized(info.w) })
     // A second is enough to animate the progress line and catch sign-in finishing.
     sh.every("now-playing", std.time.millis(1000), .Tick)
 }
@@ -500,8 +510,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .DragTab(from, dx) => {
             let n = s.tabs.len()
             if n > 1u64 && from < n {
-                let widths: Vec<f32> = []
-                for t in s.tabs { widths.push(tab_chip_width(t.title)) }
+                let widths = tab_widths(s)
                 let centers: Vec<f32> = []
                 let cur = 0.0
                 for k in 0..n {
@@ -554,6 +563,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.ui_scale = 1000u64
             session_save(s)
         }
+        .WindowResized(w) => s.window_w = w
         .Tick => {
             reload_config(mut s)
             refresh_from_player(mut s)
@@ -927,9 +937,9 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         s.liked_auth_needed = outcome.liked_error is .Some(err) && err is .Api { status: 403u16, .. }
                         // Liked Songs is not a playlist object in the Web API: present it as a
                         // synthetic first entry whose tracks come from /v1/me/tracks.
-                        let list: Vec<spotify.Playlist> = [spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: outcome.liked_total, owner: "You" }]
+                        let list: Vec<spotify.Playlist> = [spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: outcome.liked_total, owner: "You", description: "Your saved tracks" }]
                         for p in outcome.playlists {
-                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone() })
+                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers })
                         }
                         s.playlists = move list
                         match outcome.user_token {
@@ -956,6 +966,13 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         .None => {
                             s.tabs[ti].error = ""
                             s.tabs[ti].tracks = outcome.tracks
+                            if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.tabs[ti].tracks.len() }
+                            if outcome.playlist_info is .Some(info) {
+                                if info.owner.len() > 0 { s.tabs[ti].owner = info.owner.clone() }
+                                if info.description.len() > 0 { s.tabs[ti].description = info.description.clone() }
+                                if info.track_count > 0 { s.tabs[ti].track_count = info.track_count }
+                                if info.followers > 0 { s.tabs[ti].followers = info.followers }
+                            }
                             for k in 0..s.tabs[ti].tracks.len() {
                                 let t = s.tabs[ti].tracks[k]
                                 if t.art_url.len() == 0 { continue }
@@ -1204,7 +1221,7 @@ priv fn from_session_tracks(list: Vec<SessionTrack>) -> Vec<spotify.Track> {
 priv fn session_playlists(list: Vec<spotify.Playlist>) -> Vec<SessionPlaylist> {
     let out: Vec<SessionPlaylist> = []
     for p in list {
-        out.push(SessionPlaylist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone() })
+        out.push(SessionPlaylist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers })
     }
     out
 }
@@ -1212,7 +1229,7 @@ priv fn session_playlists(list: Vec<spotify.Playlist>) -> Vec<SessionPlaylist> {
 priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playlist> {
     let out: Vec<spotify.Playlist> = []
     for p in list {
-        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone() })
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers })
     }
     out
 }
@@ -1220,7 +1237,7 @@ priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playli
 priv fn session_snapshot(s: State) -> SessionData {
     let tabs: Vec<SessionTab> = []
     for t in s.tabs {
-        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone() })
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count })
     }
     let tab_kind: u8 = match s.tab {
         .Search => 0u8
@@ -1292,7 +1309,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
-        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone() })
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count })
     }
     s.tabs = move tabs
     if data.has_active_tab && data.active_tab < s.tabs.len() {
@@ -1462,7 +1479,7 @@ priv fn clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
 priv fn clone_playlists(list: Vec<spotify.Playlist>) -> Vec<spotify.Playlist> {
     let out: Vec<spotify.Playlist> = []
     for p in list {
-        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone() })
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers })
     }
     out
 }
@@ -1520,9 +1537,13 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
                 s.active_tab = .Some(ti)
                 if s.tabs[ti].owner.len() == 0 { s.tabs[ti].owner = owner.clone() }
                 if s.tabs[ti].description.len() == 0 { s.tabs[ti].description = desc.clone() }
+                if s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.playlists[i].track_count }
+                if s.tabs[ti].followers == 0 { s.tabs[ti].followers = s.playlists[i].followers }
             }
             .None => {
-                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, loading: true })
+                let count = s.playlists[i].track_count
+                let flw = s.playlists[i].followers
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, loading: true })
                 s.active_tab = .Some(s.tabs.len() - 1)
             }
         }
@@ -1550,6 +1571,8 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
             s.active_tab = .Some(ti)
             if owner.len() > 0 { s.tabs[ti].owner = owner.clone() }
             if desc.len() > 0 { s.tabs[ti].description = desc.clone() }
+            if pl.track_count > 0 { s.tabs[ti].track_count = pl.track_count }
+            if pl.followers > 0 { s.tabs[ti].followers = pl.followers }
             if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].error.len() == 0 {
                 should_fetch = false
             } else {
@@ -1558,7 +1581,7 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
             }
         }
         .None => {
-            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, loading: true })
+            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true })
             s.active_tab = .Some(s.tabs.len() - 1)
         }
     }
@@ -2080,20 +2103,23 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         return
     }
     if t.kind == 1u8 {
-        let name_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
         let owner_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
-        let desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+        let desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.text.with_alpha(0.86)) })
+        let stat_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+        let track_n = if t.track_count > 0 { t.track_count } else { t.tracks.len() }
+        let track_label = if track_n == 1u64 { "1 track" } else { "${track_n} tracks" }
+        let stats = if t.followers > 0 { "${track_label} · ${t.followers} followers" } else { track_label }
         v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 14.0, bottom: 10.0 } }) { mut v =>
-            playlist_badge(p, 46.0, true, "plcover", mut v)
+            playlist_badge(p, 50.0, true, "plcover", mut v)
             v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                v.text_box("name", truncate(t.title, 80), .Fill, .Fixed(24.0), name_st)
-                if t.owner.len() > 0 {
-                    v.text_box("author", truncate("by ${t.owner}", 100), .Fill, .Fixed(18.0), owner_st)
-                }
                 let desc = t.description.replace("\n", " ").trim()
                 if desc.len() > 0 {
                     v.text_box("desc", truncate(desc, 240), .Fill, .Fixed(18.0), desc_st)
                 }
+                if t.owner.len() > 0 {
+                    v.text_box("author", truncate("by ${t.owner}", 100), .Fill, .Fixed(18.0), owner_st)
+                }
+                v.text_box("stats", truncate(stats, 80), .Fill, .Fixed(17.0), stat_st)
             }
         }
     }
@@ -2475,10 +2501,74 @@ priv fn title_plus_button(p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// Width of a titlebar tab chip (matches `open_tab_chip`'s fixed layout).
-priv fn tab_chip_width(raw_title: str) -> f32 {
+/// Horizontal padding/gaps/icon/close budget around a tab title.
+priv const TAB_CHROME_W: f32 = 63.0
+priv const TAB_MIN_W: f32 = 56.0
+priv const TAB_GAP_W: f32 = 4.0
+
+/// Preferred width of a titlebar tab chip when there is room.
+priv fn tab_desired_width(raw_title: str) -> f32 {
     let title = truncate(raw_title, 22)
     72.0 + title.len().to_f32() * 7.2
+}
+
+/// Logical width available for the open tab chips in the titlebar.
+priv fn titlebar_tab_avail(s: State) -> f32 {
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 860.0 }
+    let left_pad = 94.0 / ui_sc
+    // Three 28pt icon buttons, four 5pt gaps, the tab row's 10pt inset and the 28pt + button.
+    let controls = 142.0
+    let avail = win_w - left_pad - 14.0 - controls
+    if avail < 0.0 { 0.0 } else { avail }
+}
+
+/// Computes the visible width of every open tab, shrinking them proportionally (down to a
+/// title-less chip) when the window is too narrow for their preferred widths.
+priv fn tab_widths(s: State) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = s.tabs.len()
+    if n == 0u64 { return out }
+    let desired: Vec<f32> = []
+    let total: f32 = 0.0
+    for t in s.tabs {
+        let w = tab_desired_width(t.title)
+        desired.push(w)
+        total += w
+    }
+    let gaps = if n > 1u64 { (n - 1u64).to_f32() * TAB_GAP_W } else { 0.0 }
+    let avail = titlebar_tab_avail(s)
+    if total + gaps <= avail {
+        for w in desired { out.push(w) }
+        return out
+    }
+    let target = if avail > gaps { avail - gaps } else { 0.0 }
+    let floor_total = n.to_f32() * TAB_MIN_W
+    if target >= floor_total {
+        let extra_target = target - floor_total
+        let extra_total = total - floor_total
+        let ratio = if extra_total > 0.0 { extra_target / extra_total } else { 0.0 }
+        for w in desired {
+            let shrunk = TAB_MIN_W + (w - TAB_MIN_W) * ratio
+            out.push(shrunk)
+        }
+    } else {
+        let each = target / n.to_f32()
+        for _ in 0..n { out.push(each) }
+    }
+    out
+}
+
+/// Cuts a tab title so it fits the text part of a chip of width `chip_w`.
+priv fn fit_tab_title(raw_title: str, chip_w: f32) -> str {
+    let text_w = chip_w - TAB_CHROME_W
+    if raw_title.len() == 0u64 { return "" }
+    if text_w <= 0.0 { return "" }
+    let max_chars = (text_w / 7.2).to_u64()
+    if max_chars == 0u64 { return "…" }
+    if raw_title.len() <= max_chars { return raw_title.clone() }
+    if max_chars <= 1u64 { return "…" }
+    truncate(raw_title, max_chars - 1u64)
 }
 
 /// Moves tab `from` to index `to`, keeping the active-tab selection on the same tab.
@@ -2506,11 +2596,10 @@ priv fn reorder_tab(mut s: State, from: u64, to: u64) {
 
 /// One open titlebar tab (search results or a playlist): raised pill with brand/kind icon, title
 /// and close ×.
-priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
+priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
     let tb = s.tabs[i]
     let active = s.active_tab is .Some(a) && a == i
-    let title = truncate(tb.title, 22)
-    let w = tab_chip_width(tb.title)
+    let title = fit_tab_title(tb.title, w)
     let row_id = v.id_at("tabrow", i)
     let tab_st = v.style(ui.Style {
         bg: .Some(if active { p.elevated } else { ui.Color.clear() })
@@ -2584,10 +2673,11 @@ priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
             title_icon_button(p, "playlistsbtn", "Playlists", s.tab is .Playlists && s.active_tab is .None, 1u8, Msg.TabPlaylists, mut v)
             title_icon_button(p, "historybtn", "History", s.tab is .History && s.active_tab is .None, 2u8, Msg.TabHistory, mut v)
-            v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: TAB_GAP_W, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
+                let widths = tab_widths(s)
                 for i in 0..s.tabs.len() {
-                    open_tab_chip(s, p, i, mut v)
+                    open_tab_chip(s, p, i, widths[i], mut v)
                 }
             }
             title_plus_button(p, mut v)

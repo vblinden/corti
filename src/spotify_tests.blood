@@ -66,12 +66,15 @@ test "search pages through 10-result pages (Personal-tier limit)" {
 
 test "playlists decode the 2026 items.total track count" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/me/playlists", 200u16, r#"{"items":[{"id":"p1","name":"Favorieten","uri":"spotify:playlist:p1","items":{"total":1060},"owner":{"display_name":"Vince"}},{"id":"p2","name":"Old shape","uri":"spotify:playlist:p2","tracks":{"total":7},"owner":{"display_name":"Vince"}}]}"#)
+        http.ClientStubCtrl.on_get("/v1/me/playlists", 200u16, r#"{"items":[{"id":"p1","name":"Favorieten","uri":"spotify:playlist:p1","description":"my favourites","followers":{"total":123},"items":{"total":1060},"owner":{"display_name":"Vince"}},{"id":"p2","name":"Old shape","uri":"spotify:playlist:p2","tracks":{"total":7},"owner":{"display_name":"Vince"}}]}"#)
         let lists = spotify.fetch_playlists("tok")?
         assert lists.len() == 2u64
         assert lists[0].track_count == 1060u64
         assert lists[0].owner == "Vince"
+        assert lists[0].description == "my favourites"
+        assert lists[0].followers == 123u64
         assert lists[1].track_count == 7u64
+        assert lists[1].followers == 0u64
     }
 }
 
@@ -87,6 +90,22 @@ test "playlist search skips null entries and reads items.total" {
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
         assert sent[0].url == "https://api.spotify.com/v1/search?type=playlist&limit=10&q=chill%20techno"
+    }
+}
+
+test "playlist details fetch description, owner, followers and track total" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/playlists/p1", 200u16, r#"{"id":"p1","name":"Soft Techno Summer","uri":"spotify:playlist:p1","description":"sunny synths","followers":{"total":4321},"items":{"total":61},"owner":{"display_name":"Emma"}}"#)
+        let p = spotify.fetch_playlist_details("tok", "p1")?
+        assert p.id == "p1"
+        assert p.name == "Soft Techno Summer"
+        assert p.description == "sunny synths"
+        assert p.owner == "Emma"
+        assert p.track_count == 61u64
+        assert p.followers == 4321u64
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].url == "https://api.spotify.com/v1/playlists/p1"
     }
 }
 
