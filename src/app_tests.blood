@@ -267,6 +267,22 @@ test "typing a query and pressing Enter searches Spotify" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "a stopped empty snapshot clears the finished queue" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.queue = [spotify.Track { id: "t1", name: "One", artists: "A", album: "X", duration_ms: 1000, uri: "spotify:track:t1" }]
+        st.queue_index = 0
+        st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:t1", duration_ms: 1000 }
+        apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
+        assert st.queue.len() == 1u64
+        // Queue ended (engine cleared the track and playback stopped): drop the queue.
+        apply_snapshot(mut st, player.Snapshot { account: .Ready })
+        assert st.queue.len() == 0u64
+        assert st.queue_index == 0u64
+    }
+}
+
 test "Cmd+K and Cmd+F open the command palette focused on its search field" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {

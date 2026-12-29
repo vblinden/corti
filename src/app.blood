@@ -640,6 +640,10 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
             if s.queue[j].uri == s.now.uri { s.queue_index = j; break }
         }
     }
+    if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_playback_pending && !s.restore_paused_ready {
+        s.queue = []
+        s.queue_index = 0
+    }
     record_history(mut s)
     s.soloist_version = snap.soloist_version
     s.soloist_expiry_days = snap.soloist_expiry_days

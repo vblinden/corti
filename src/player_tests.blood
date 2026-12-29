@@ -64,6 +64,12 @@ test "unknown engine status strings fall back safely" {
     assert snap.now.state is .Stopped
 }
 
+test "engine queue guard matches queued track uris" {
+    assert engine.queue_contains(["spotify:track:a", "spotify:track:b"], "spotify:track:b")
+    assert !engine.queue_contains(["spotify:track:a"], "spotify:track:autoplay")
+    assert !engine.queue_contains([], "spotify:track:any")
+}
+
 test "oauth redirect query values are percent-decoded" {
     assert engine.percent_decode("abc%2Fdef+ghi") == "abc/def ghi"
     assert engine.percent_decode("plain") == "plain"

@@ -75,6 +75,12 @@ pub struct EngineShared {
     pub device: str = "Corti"
     /// True once the app asked the engine to start (so it must not spawn in demo/welcome mode).
     pub started: bool = false
+    /// URIs of the current play queue; any Soloist track outside it is autoplay and gets paused.
+    pub queue_uris: Vec<str> = []
+    pub queue_active: bool = false
+    pub queue_seen: bool = false
+    pub ignore_playback: bool = false
+    pub stop_requested: bool = false
 }
 
 /// OAuth redirect state: listener fd held as a raw descriptor (reconstructed during polls).
@@ -793,6 +799,43 @@ priv fn apply_position(mut s: EngineShared, pos_cursor: std.json.Cursor, now: u6
     s.pos_speed = speed
 }
 
+/// True when `uri` is one of the URIs in the queue.
+pub fn queue_contains(queue: Vec<str>, uri: str) -> bool {
+    for q in queue {
+        if q == uri { return true }
+    }
+    false
+}
+
+/// Checks a Soloist track event against the active queue. Stale pre-play events are allowed
+/// until the queue's first track is seen; any later track outside the queue is autoplay.
+priv fn queue_permits(mut s: EngineShared, uri: str) -> bool {
+    if !s.queue_active { return true }
+    if queue_contains(s.queue_uris, uri) {
+        s.queue_seen = true
+        return true
+    }
+    if !s.queue_seen { return true }
+    false
+}
+
+/// Stops playback when Soloist moves into autoplay after the queue ends.
+priv fn block_autoplay(mut s: EngineShared) {
+    s.ignore_playback = true
+    s.queue_active = false
+    s.playback = "stopped"
+    s.uri = ""
+    s.name = ""
+    s.artist = ""
+    s.album = ""
+    s.duration_ms = 0
+    s.art_url = ""
+    s.pos_anchor_ms = 0
+    s.pos_anchor_ns = 0
+    s.pos_speed = 0.0
+    s.stop_requested = true
+}
+
 priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<EngineShared>>, now: u64) {
     let bytes = std.bytes.of_str(text)
     let root = std.json.Cursor.new(bytes.view_of())
@@ -820,6 +863,14 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
             mut_track = track_from_entity(item)
         }
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            if vol_opt is .Some(vol) {
+                s.volume = clamp_u64(vol, 100u64)
+            }
+            if s.ignore_playback { return }
+            if mut_track.uri.len() > 0 && !queue_permits(mut s, mut_track.uri) {
+                block_autoplay(mut s)
+                return
+            }
             s.playback = p.clone()
             if mut_track.uri.len() > 0 {
                 let stale = s.uri.len() == 0 || s.uri != mut_track.uri
@@ -835,9 +886,6 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
             if pos_opt is .Some(pos) {
                 apply_position(mut s, pos, now)
             }
-            if vol_opt is .Some(vol) {
-                s.volume = clamp_u64(vol, 100u64)
-            }
         })
     } else if kind == "volume_changed" {
         let vol_opt: Option<u64> = try { root.opt_u64("volume")? } catch { std.json.Bad { .. } => Option.None }
@@ -849,6 +897,11 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
             let tr = track_from_entity(item)
             if tr.uri.len() > 0 {
                 std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+                    if s.ignore_playback { return }
+                    if !queue_permits(mut s, tr.uri) {
+                        block_autoplay(mut s)
+                        return
+                    }
                     let changed = s.uri.len() == 0 || s.uri != tr.uri
                     s.uri = tr.uri.clone()
                     s.name = tr.name.clone()
@@ -864,11 +917,12 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
                 })
             }
         }
-        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.error = "" })
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { if !s.ignore_playback { s.error = "" } })
     } else if kind == "playback_changed" {
         let status = c_str(root, "status")
         let p = playback_of(status)
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            if s.ignore_playback { return }
             s.playback = p.clone()
             if p == "playing" {
                 s.error = ""
@@ -881,7 +935,7 @@ priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<En
         })
     } else if kind == "position_sync" {
         if c_field(root, "position") is .Some(pos) {
-            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { apply_position(mut s, pos, now) })
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { if !s.ignore_playback { apply_position(mut s, pos, now) } })
         }
     } else if kind == "error" {
         let message = c_str(root, "message")
@@ -909,11 +963,13 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
         send_deterministic(mut ws)
         let _ = send_cmd_json(mut ws, "activate")
         let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"play\",\"uri\":\"${uri}\"}")
-        let j = start + 1u64
-        while j < uris.len() {
+        // Soloist puts add_to_queue entries at the front of the upcoming queue, so add the
+        // rest of the list in reverse to keep playlist order.
+        let j = uris.len()
+        while j > start + 1u64 {
+            j -= 1u64
             let next_uri = uris[j].clone()
             let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"add_to_queue\",\"uri\":\"${next_uri}\"}")
-            j += 1u64
         }
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
             s.error = ""
@@ -927,9 +983,16 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
             s.pos_anchor_ms = 0
             s.pos_anchor_ns = now
             s.pos_speed = 0.0
+            s.queue_uris = uris.clone()
+            s.queue_active = true
+            s.queue_seen = false
+            s.ignore_playback = false
+            s.stop_requested = false
         })
     } else if cmd.kind == 1u8 {
         // toggle
+        let playback_blocked = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.ignore_playback })
+        if playback_blocked { return Option.None }
         let playing = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.playback == "playing" })
         if playing {
             let _ = send_cmd_json(mut ws, "pause")
@@ -962,6 +1025,8 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
         let _ = send_cmd_json(mut ws, "pause")
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.playback = "paused" })
     } else if cmd.kind == 5u8 {
+        let playback_blocked = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.ignore_playback })
+        if playback_blocked { return Option.None }
         let _ = send_cmd_json(mut ws, "activate")
         let _ = send_cmd_json(mut ws, "play")
         let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
@@ -1309,6 +1374,15 @@ priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<s
             }
         }
         let _ = do_event
+        let stop_now = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool {
+            if s.stop_requested {
+                s.stop_requested = false
+                true
+            } else {
+                false
+            }
+        })
+        if stop_now { let _ = send_cmd_json(mut conn, "pause") }
     }
 
     if end is .Restart || end is .Shutdown {

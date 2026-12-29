@@ -420,8 +420,13 @@ pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails 
 }
 
 @derive(std.Json)
+priv struct SearchPlaylistsPage {
+    items: Vec<Option<ApiPlaylist>> = []
+}
+
+@derive(std.Json)
 priv struct SearchPlaylistsBody {
-    playlists: PlaylistsPage = PlaylistsPage {}
+    playlists: SearchPlaylistsPage = SearchPlaylistsPage {}
 }
 
 /// Searches the Spotify catalogue for playlists matching `query` (first page, up to 10).
@@ -437,9 +442,16 @@ pub fn search_playlists(token: str, query: str) -> Vec<Playlist> needs { http.Cl
     if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
     let body: SearchPlaylistsBody = std.json.decode_bytes<SearchPlaylistsBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     let out: Vec<Playlist> = []
-    for p in move body.playlists.items {
-        let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
-        out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name })
+    for entry in move body.playlists.items {
+        match entry {
+            .Some(p) => {
+                let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
+                if p.id.len() > 0 {
+                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name })
+                }
+            }
+            .None => {}
+        }
     }
     move out
 }
