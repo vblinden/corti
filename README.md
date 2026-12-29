@@ -20,9 +20,10 @@ librespot-based player for newer accounts) play normally.
   on the bar to jump to that position (Soloist `seek`), with elapsed / total time refreshed
   every second.
 - **OpenCode-style chrome**: a gray titlebar over a rounded black content shell, with a search
-  icon before the tabs that opens a **command palette** (Cmd+K): type to filter, Enter runs the
-  first match — Go to Search/Playlists/History, Connect/Reconnect Spotify, Refresh playlists,
-  Open Liked Songs, Focus search, Quit.
+  icon before the tabs that opens a **command palette** (Cmd+K): type to search Spotify songs
+  live, match your playlists (including Liked Songs), and filter commands — Enter plays the
+  first song / opens the first playlist / runs the first command; selecting a song opens its
+  results as a tab.
 - **Tabs across the titlebar** (OpenCode tab-strip look: active tab a raised gray pill, inactive
   tabs muted until hover): **Search**, **Playlists** and **History**.
   - **Playlists**: connects your Spotify account once (Authorization Code + PKCE, via the
@@ -193,7 +194,7 @@ src/
   engine.blood      corti-engine sidecar client: find/spawn it, localhost JSON requests
   format.blood      format_duration, truncate
   sample.blood      CORTI_DEMO sample state
-  *_tests.blood     59 headless tests
+  *_tests.blood     60 headless tests
 
 engine/
   Cargo.toml        tokio, tokio-tungstenite, futures-util, serde
@@ -276,7 +277,7 @@ Spotify Connect device, playback started from a phone or the desktop app shows u
 ## Tests
 
 ```sh
-blood test                 # 59 tests, offline (HTTP stub, recording player/worker, headless ui.Scene)
+blood test                 # 60 tests, offline (HTTP stub, recording player/worker, headless ui.Scene)
 blood lint                 # 0 findings
 blood check
 cargo build --release --manifest-path engine/Cargo.toml

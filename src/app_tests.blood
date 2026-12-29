@@ -835,6 +835,36 @@ test "command palette opens, filters commands and runs the first match" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "palette query searches Spotify songs and plays the first result" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        assert st.palette_searching
+        let seq = st.palette_search_seq
+        update(mut st, move Msg.PaletteSearch(seq), mut cmds)
+        // Worker delivers the song results; they stay in the palette (no tab yet).
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
+            r.search_ready = true
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.palette_searching
+        assert st.palette_results.len() == 1u64
+        assert st.tabs.len() == 0u64
+        update(mut st, move Msg.PalettePlayTrack(0), mut cmds)
+        assert !st.palette_open
+        assert st.tabs.len() == 1u64
+        assert st.tabs[0].title == "daft"
+        assert st.active_tab is .Some(0u64)
+    }
+    let r = recorded(rec)
+    assert r.search_starts == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "palette overlay draws headlessly" {
     let st = sample_state("results")
     st.palette_open = true
