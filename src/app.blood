@@ -4630,13 +4630,13 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                             } else {
                                 v.text_box("msg", "Settings are stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
                             }
-                            flat_button(p, "saveai", "Save AI settings", Msg.SaveAiSettings, false, mut v)
+                            flat_button_sm(p, "saveai", "Save AI settings", Msg.SaveAiSettings, false, mut v)
                         }
                     }
                     v.row("aihistoryhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                         v.text("title", "Call history", section_st)
                         if s.ai_history.len() > 0u64 {
-                            flat_button(p, "clearhistory", "Clear history", Msg.ClearAiHistory, false, mut v)
+                            flat_button_sm(p, "clearhistory", "Clear history", Msg.ClearAiHistory, false, mut v)
                         }
                     }
                     v.col("aihistory", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
@@ -4909,6 +4909,33 @@ priv fn flat_button(p: Palette, key: str, label: str, move msg: Msg, primary: bo
     })
     let w: f32 = 80.0 + label.len().to_f32() * 5.0
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(36.0) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, st, move msg)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("label", label, tx)
+        }
+    }
+}
+
+/// Compact secondary action button used for small Settings controls.
+priv fn flat_button_sm(p: Palette, key: str, label: str, move msg: Msg, primary: bool, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if primary { p.accent } else { p.elevated })
+        hover_bg: .Some(if primary { p.accent_hover } else { p.pressed })
+        pressed_bg: .Some(if primary { p.accent_pressed } else { p.line })
+        border_w: 1.0
+        border: .Some(if primary { p.accent } else { p.line })
+        corners: .Rounded
+        radius: 7.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(if primary { p.on_accent } else { p.text })
+    })
+    let w: f32 = 38.0 + label.len().to_f32() * 5.7
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
         v.button_box("hit", label, .Fill, .Fill, st, move msg)
         v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
