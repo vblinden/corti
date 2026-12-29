@@ -2863,23 +2863,6 @@ priv fn lucide_download(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>
     })
 }
 
-/// Lucide `sliders-horizontal` settings icon.
-priv fn lucide_sliders(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
-    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
-        let st = icon_stroke(tint, size)
-        let s = size / 24.0
-        c.line(icon_pt(3.0, 4.0, s), icon_pt(10.0, 4.0, s), st)
-        c.line(icon_pt(14.0, 4.0, s), icon_pt(21.0, 4.0, s), st)
-        c.line(icon_pt(14.0, 2.0, s), icon_pt(14.0, 6.0, s), st)
-        c.line(icon_pt(3.0, 12.0, s), icon_pt(8.0, 12.0, s), st)
-        c.line(icon_pt(12.0, 12.0, s), icon_pt(21.0, 12.0, s), st)
-        c.line(icon_pt(8.0, 10.0, s), icon_pt(8.0, 14.0, s), st)
-        c.line(icon_pt(3.0, 20.0, s), icon_pt(16.0, 20.0, s), st)
-        c.line(icon_pt(20.0, 20.0, s), icon_pt(21.0, 20.0, s), st)
-        c.line(icon_pt(16.0, 18.0, s), icon_pt(16.0, 22.0, s), st)
-    })
-}
-
 /// Lucide `chevron-down` icon: small downward caret.
 priv fn lucide_chevron_down(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
@@ -3159,10 +3142,8 @@ priv fn title_icon_button(p: Palette, key: str, label: str, active: bool, icon_k
                 lucide_search(ink, 16.0, "i", mut v)
             } else if icon_kind == 1u8 {
                 lucide_playlist(ink, 16.0, "i", mut v)
-            } else if icon_kind == 2u8 {
-                lucide_history(ink, 16.0, "i", mut v)
             } else {
-                lucide_sliders(ink, 16.0, "i", mut v)
+                lucide_history(ink, 16.0, "i", mut v)
             }
         }
     }
@@ -3387,7 +3368,6 @@ priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
             title_icon_button(p, "playlistsbtn", "Playlists", s.tab is .Playlists && s.active_tab is .None, 1u8, Msg.TabPlaylists, mut v)
             title_icon_button(p, "historybtn", "History", s.tab is .History && s.active_tab is .None, 2u8, Msg.TabHistory, mut v)
-            title_icon_button(p, "settingsbtn", "Settings", s.tab is .Settings && s.active_tab is .None, 3u8, Msg.TabSettings, mut v)
             v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: TAB_GAP_W, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
                 let widths = tab_widths(s)
