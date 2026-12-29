@@ -1125,6 +1125,22 @@ test "playlist filter narrows visible rows and queues only matches" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "song query naming title and artist ranks the song above playlists" {
+    let tracks: Vec<spotify.Track> = [spotify.Track { id: "t1", name: "In My Room - Remastered", artists: "The Beach Boys", album: "Surfer Girl (Remastered)", duration_ms: 1000, uri: "spotify:track:t1" }]
+    let playlists: Vec<spotify.Playlist> = [spotify.Playlist { id: "p1", name: "the beach boys in my room", uri: "spotify:playlist:p1", owner: "someone" }]
+    let albums: Vec<spotify.Album> = [spotify.Album { id: "a1", name: "In My Room (In The Style Of The Beach Boys)", artists: "Done Again", uri: "spotify:album:a1" }]
+    let artists: Vec<spotify.Artist> = [spotify.Artist { id: "r1", name: "The Beach Boys", uri: "spotify:artist:r1" }]
+    let hits = rank_search_results("the beach boys in my room", tracks, playlists, albums, artists)
+    assert hits.len() == 4u64
+    assert hits[0].kind == 0u8 && hits[0].index == 0u64
+    assert hits[0].score > hits[1].score
+
+    // Artist-only queries still keep the artist result on top.
+    let tracks2: Vec<spotify.Track> = [spotify.Track { id: "t2", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t2" }]
+    let hits2 = rank_search_results("the beach boys", tracks2, playlists, albums, artists)
+    assert hits2[0].kind == 3u8 && hits2[0].index == 0u64
+}
+
 test "artist counts and release years format cleanly" {
     assert format_count(0u64) == "0"
     assert format_count(999u64) == "999"

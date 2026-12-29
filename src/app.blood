@@ -3897,16 +3897,53 @@ priv fn search_match_score(query_l: str, raw: str, max_score: u64) -> u64 {
     0u64
 }
 
+/// Common filler words ignored when checking whether a query contains a song title.
+priv fn search_stopword(w: str) -> bool {
+    w == "the" || w == "a" || w == "an" || w == "and" || w == "or" || w == "of" || w == "in" || w == "on" || w == "at" || w == "to" || w == "for" || w == "my" || w == "your" || w == "me" || w == "i" || w == "it" || w == "is" || w == "be" || w == "with" || w == "from" || w == "by" || w == "this" || w == "that"
+}
+
+/// Score for a query that names both the song title and the artist in any order, e.g.
+/// "the beach boys in my room" for "In My Room" by The Beach Boys. Every query word must
+/// appear in the title or artist, and at least one meaningful title word must match.
+priv fn search_track_coverage_score(q: str, t: spotify.Track) -> u64 {
+    if q.len() == 0u64 { return 0u64 }
+    let name_hay = std.text.lower(t.name)
+    let artist_hay = std.text.lower(t.artists)
+    let total = 0u64
+    let matched = 0u64
+    let artist_matched = 0u64
+    let title_core = 0u64
+    for tok in q.split(" ") {
+        let w = tok.trim()
+        if w.len() == 0u64 { continue }
+        total += 1u64
+        let in_name = name_hay.contains(w)
+        let in_artist = artist_hay.contains(w)
+        if in_name || in_artist {
+            matched += 1u64
+            if in_name {
+                if w.len() >= 3u64 && !search_stopword(w) { title_core += 1u64 }
+            }
+            if in_artist { artist_matched += 1u64 }
+        }
+    }
+    if total == 0u64 || matched < total { return 0u64 }
+    if artist_matched == 0u64 || title_core == 0u64 { return 0u64 }
+    1100u64
+}
+
 /// Relevance score of one song against a lowercase query.
 priv fn search_track_score(q: str, t: spotify.Track) -> u64 {
     let name_s = search_match_score(q, t.name, 1000u64)
     let artist_s = search_match_score(q, t.artists, 560u64)
     let album_s = search_match_score(q, t.album, 360u64)
     let combined_s = search_match_score(q, "${t.name} ${t.artists} ${t.album}", 720u64)
-    if name_s >= artist_s && name_s >= album_s && name_s >= combined_s { name_s }
-    else if artist_s >= album_s && artist_s >= combined_s { artist_s }
-    else if album_s >= combined_s { album_s }
-    else { combined_s }
+    let phrase_s = if name_s >= artist_s && name_s >= album_s && name_s >= combined_s { name_s }
+        else if artist_s >= album_s && artist_s >= combined_s { artist_s }
+        else if album_s >= combined_s { album_s }
+        else { combined_s }
+    let coverage_s = search_track_coverage_score(q, t)
+    if coverage_s > phrase_s { coverage_s } else { phrase_s }
 }
 
 /// Relevance score of one playlist against a lowercase query.
