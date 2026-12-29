@@ -411,7 +411,7 @@ test "an API error shows the failed screen with Spotify's message" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
-test "clicking a result row queues the results and plays that track" {
+test "single click selects a result row and double click plays it" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = sample_state("results")
@@ -424,10 +424,17 @@ test "clicking a result row queues the results and plays that track" {
         let .Some(row) = w.slab.shown.find(row_id) else { assert false; return }
         let x = w.slab.shown.presented[row].x + 20.0
         let y = w.slab.shown.presented[row].y + 20.0
+        // First click selects only.
         w.input_with(mut st, ui.Input.Down { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         w.input_with(mut st, ui.Input.Up { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.selected_track_key == "tab:0:daft punk"
+        assert st.selected_track_index == 0u64
+        assert recorded(rec).queued.len() == 0u64
         assert st.notice == ""
         assert st.phase is Phase.Results
+        // Second click (double-click) plays the track and queue.
+        w.input_with(mut st, ui.Input.Down { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
     }
     let r = recorded(rec)
     assert r.queued.len() == 5u64

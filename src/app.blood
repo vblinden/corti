@@ -239,6 +239,9 @@ pub enum Msg {
     DragTab(u64, f32)
     CloseTab(u64)
     PlayTabTrack(u64, u64)
+    ClickTabTrack(u64, u64)
+    ClickBaseTrack(u64)
+    ClickHistoryTrack(u64)
     ScrollTrackList(f32, f32)
     ScrollHistoryList(f32, f32)
     SetTrackScrollRatio(f32)
@@ -375,6 +378,10 @@ pub struct State {
     /// Playlist tab key/sort that produced the queue ("" for search/history queues).
     pub queue_playlist_key: str = ""
     pub queue_playlist_sort: u64 = 0
+    /// Single-click selected track row (list key + row index) and click timestamp.
+    pub selected_track_key: str = ""
+    pub selected_track_index: u64 = 0
+    pub selection_click_ns: i64 = 0
     /// Session restore: a track that was playing/paused starts in a paused "ready" state and
     /// only begins on the first Play click; apply the saved volume once.
     pub restore_paused_ready: bool = false
@@ -862,6 +869,24 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
+        .ClickTabTrack(tab, track) => {
+            if tab < s.tabs.len() {
+                let key = "tab:${s.tabs[tab].kind}:${s.tabs[tab].key}"
+                if register_track_click(mut s, key, track) {
+                    play_tab_track(mut s, tab, track, mut cmds)
+                }
+            }
+        }
+        .ClickBaseTrack(index) => {
+            if register_track_click(mut s, "search-base", index) {
+                play_index(mut s, index, mut cmds)
+            }
+        }
+        .ClickHistoryTrack(index) => {
+            if register_track_click(mut s, "history", index) {
+                play_history_track(mut s, index, mut cmds)
+            }
+        }
         .ScrollTrackList(dy, view_h) => {
             set_active_list_view_h(mut s, view_h)
             scroll_track_list(mut s, dy)
@@ -2549,6 +2574,17 @@ pub fn drain_art_uploads(mut s: State, host: u64) -> bool needs { ui.WindowHost 
         uploaded = true
     }
     uploaded
+}
+
+/// Records a row click for selection/double-click detection (same row within 400 ms).
+priv fn register_track_click(mut s: State, key: str, index: u64) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let same = s.selected_track_key == key && s.selected_track_index == index
+    let quick = same && (now == 0i64 || (now >= s.selection_click_ns && now - s.selection_click_ns <= 400_000_000i64))
+    s.selected_track_key = key.clone()
+    s.selected_track_index = index
+    s.selection_click_ns = now
+    quick
 }
 
 /// Sends `list` as the play queue with `i` selected, then refreshes the snapshot.
@@ -4617,6 +4653,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             rank_search_results(t.key, clone_tracks(t.tracks), clone_playlists(t.playlists))
         }
     } else { [] }
+    let sel_key = "tab:${t.kind}:${t.key}"
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
@@ -4669,7 +4706,8 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     if i >= total { break }
                     let tr = if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
                     let current = if queue_matches { i == s.queue_index } else { s.now.uri.len() > 0 && s.now.uri == tr.uri }
-                    draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, i), mut v)
+                    let selected = s.selected_track_key == sel_key && s.selected_track_index == i
+                    draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, i), mut v)
                 }
             }
             v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
@@ -4686,7 +4724,8 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     if hit.index < shown_tracks.len() {
                         let tr = shown_tracks[hit.index]
                         let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-                        draw_track_row(p, hit.index, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, hit.index), mut v)
+                        let selected = s.selected_track_key == sel_key && s.selected_track_index == hit.index
+                        draw_track_row(p, hit.index, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, hit.index), mut v)
                     }
                 } else if hit.index < t.playlists.len() {
                     let pl = t.playlists[hit.index]
@@ -6111,16 +6150,26 @@ priv fn draw_results(s: State, p: Palette, mut v: ui.View<Msg>) {
         for i in 0..s.tracks.len() {
             let tr = s.tracks[i]
             let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-            draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTrack(i), mut v)
+            let selected = s.selected_track_key == "search-base" && s.selected_track_index == i
+            draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickBaseTrack(i), mut v)
         }
     }
 }
 
-priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool, playing: bool, art: Map<str, ui.ImageId>, art_loading: bool, move msg: Msg, mut v: ui.View<Msg>) {
+priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool, selected: bool, playing: bool, art: Map<str, ui.ImageId>, art_loading: bool, move msg: Msg, mut v: ui.View<Msg>) {
     let row_st = if current {
         v.style(ui.Style {
             bg: .Some(p.elevated)
             hover_bg: .Some(p.elevated)
+            pressed_bg: .Some(p.pressed)
+            corners: .Rounded
+            radius: 8.0
+            pad: ui.Insets.xy(9.0, 7.0)
+        })
+    } else if selected {
+        v.style(ui.Style {
+            bg: .Some(p.hover)
+            hover_bg: .Some(p.hover)
             pressed_bg: .Some(p.pressed)
             corners: .Rounded
             radius: 8.0
@@ -6437,7 +6486,8 @@ priv fn draw_history_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                 let h = s.history[i]
                 let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone() }
                 let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-                draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayHistory(i), mut v)
+                let selected = s.selected_track_key == "history" && s.selected_track_index == i
+                draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickHistoryTrack(i), mut v)
             }
         }
         v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
