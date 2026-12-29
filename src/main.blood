@@ -29,6 +29,7 @@ pub fn main() -> u8 {
                 // delivering Msg.Quit, so shut the engine (and Soloist) down here too —
                 // otherwise music keeps playing with no app window. Guarded to match Quit:
                 // demo/no-credentials never started an engine, and Quit may have done it.
+                session_save(state)
                 if !state.demo && state.config.is_complete() && !state.engine_stopped {
                     player.Player.shutdown() catch { err => { let _ = err } }
                 }

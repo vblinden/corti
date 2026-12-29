@@ -703,6 +703,77 @@ test "history records played tracks newest first and deduplicates" {
     }
 }
 
+test "session remembers open tabs, queue, now playing and volume" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.query = "daft punk"
+        st.tabs = [
+            OpenTab {
+                kind: 0
+                key: "daft punk"
+                title: "daft punk"
+                tracks: [spotify.Track {
+                    id: "t1"
+                    name: "One More Time"
+                    artists: "Daft Punk"
+                    album: "Discovery"
+                    duration_ms: 320_000
+                    uri: "spotify:track:t1"
+                    art_url: "https://img.example/64.jpg"
+                }]
+            }
+            OpenTab { kind: 1, key: "p1", title: "Focus", tracks: [spotify.Track { id: "t2", name: "Two", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:t2" }] }
+        ]
+        st.active_tab = .Some(1u64)
+        st.queue = [
+            spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }
+            spotify.Track { id: "t2", name: "Two", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:t2" }
+        ]
+        st.queue_index = 1
+        st.now = player.NowPlaying {
+            state: .Playing
+            name: "Two"
+            artist: "B"
+            album: "Y"
+            uri: "spotify:track:t2"
+            duration_ms: 2000
+            position_ms: 700
+            volume: 73
+        }
+        session_save(st)
+        assert (std.sys.Fs.exists(session_path()) ?? false)
+        let restored = State {}
+        session_restore(mut restored)
+        assert restored.query == "daft punk"
+        assert restored.tabs.len() == 2u64
+        assert restored.tabs[0].title == "daft punk"
+        assert restored.tabs[0].tracks.len() == 1u64
+        assert restored.tabs[0].tracks[0].name == "One More Time"
+        assert restored.tabs[0].tracks[0].art_url == "https://img.example/64.jpg"
+        assert restored.tabs[1].kind == 1u8 && restored.tabs[1].key == "p1"
+        assert restored.active_tab is .Some(1u64)
+        assert restored.queue.len() == 2u64 && restored.queue_index == 1u64
+        assert restored.now.uri == "spotify:track:t2"
+        assert restored.now.name == "Two"
+        assert restored.now.state is .Playing
+        assert restored.now.position_ms == 700u64
+        assert restored.now.volume == 73u64
+        assert restored.restore_volume == 73u64
+        assert restored.restore_volume_pending
+        assert restored.restore_playback_pending
+        assert !restored.restore_paused_ready
+        // Paused sessions restore the track without auto-playing.
+        st.now.state = .Paused
+        session_save(st)
+        let paused = State {}
+        session_restore(mut paused)
+        assert paused.now.state is .Paused
+        assert paused.restore_paused_ready
+        assert !paused.restore_playback_pending
+    }
+}
+
 test "PKCE challenge matches the RFC 7636 test vector" {
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
     assert spotify.pkce_challenge(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"

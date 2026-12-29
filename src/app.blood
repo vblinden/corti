@@ -24,6 +24,48 @@ pub struct HistoryEntry {
     pub duration_ms: u64 = 0
 }
 
+/// Persisted track shape for session restore (mirrors spotify.Track without requiring Json on it).
+@derive(std.Json)
+pub struct SessionTrack {
+    pub id: str = ""
+    pub name: str = ""
+    pub artists: str = ""
+    pub album: str = ""
+    pub duration_ms: u64 = 0
+    pub uri: str = ""
+    pub art_url: str = ""
+}
+
+/// Persisted open titlebar tab.
+@derive(std.Json)
+pub struct SessionTab {
+    pub kind: u8 = 0
+    pub key: str = ""
+    pub title: str = ""
+    pub tracks: Vec<SessionTrack> = []
+}
+
+/// Persisted user session: open tabs, selected view, queue, last playing track, volume.
+@derive(std.Json)
+pub struct SessionData {
+    pub tab: u8 = 0
+    pub has_active_tab: bool = false
+    pub active_tab: u64 = 0
+    pub query: str = ""
+    pub tabs: Vec<SessionTab> = []
+    pub queue: Vec<SessionTrack> = []
+    pub queue_index: u64 = 0
+    pub now_uri: str = ""
+    pub now_name: str = ""
+    pub now_artist: str = ""
+    pub now_album: str = ""
+    pub now_duration_ms: u64 = 0
+    pub now_position_ms: u64 = 0
+    pub volume: u64 = 40
+    /// 0 stopped, 1 playing, 2 paused.
+    pub playback: u8 = 0
+}
+
 /// One open titlebar tab: `kind` 0 = search results (key = query), 1 = playlist (key = id).
 pub struct OpenTab {
     pub kind: u8 = 0
@@ -140,6 +182,15 @@ pub struct State {
     /// (None = the base view of `tab`).
     pub tabs: Vec<OpenTab> = []
     pub active_tab: Option<u64> = .None
+    /// The current play queue (list that was clicked) and the selected index in it.
+    pub queue: Vec<spotify.Track> = []
+    pub queue_index: u64 = 0
+    /// Session restore: resume a track that was playing once Soloist is ready; resume a track
+    /// that was paused on the first Play click; apply the saved volume once.
+    pub restore_playback_pending: bool = false
+    pub restore_paused_ready: bool = false
+    pub restore_volume_pending: bool = false
+    pub restore_volume: u64 = 40
     /// Query of the in-flight search (becomes the new search tab's title) and id of the
     /// in-flight playlist fetch (fills that playlist tab).
     pub pending_query: str = ""
@@ -179,6 +230,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, player.Player, SearchWor
     s.blood_theme = (std.sys.Env.var("CORTI_THEME") ?? "") != "green"
     s.history = history_load()
     s.user_token = user_token_load()
+    session_restore(mut s)
     if !s.config.is_complete() {
         s.phase = Phase.Welcome
         return s
@@ -248,21 +300,28 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .PlayTrack(i) => play_index(mut s, i, mut cmds)
         .TogglePlay => {
+            if s.restore_paused_ready && s.queue.len() > 0 {
+                resume_paused_session(mut s, mut cmds)
+                return
+            }
             player.Player.toggle() catch { err => { s.notice = err.message; return } }
             s.notice = ""
             refresh_from_player(mut s)
+            session_save(s)
             cmds.after(std.time.millis(350), Msg.Tick)
         }
         .NextTrack => {
             player.Player.next() catch { err => { s.notice = err.message; return } }
             s.notice = ""
             refresh_from_player(mut s)
+            session_save(s)
             cmds.after(std.time.millis(350), Msg.Tick)
         }
         .PrevTrack => {
             player.Player.previous() catch { err => { s.notice = err.message; return } }
             s.notice = ""
             refresh_from_player(mut s)
+            session_save(s)
             cmds.after(std.time.millis(350), Msg.Tick)
         }
         .SeekTo(ms) => {
@@ -270,12 +329,16 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             let target = if dur > 0u64 && ms > dur { dur } else { ms }
             s.now.position_ms = target
             player.Player.seek(target) catch { err => { s.notice = err.message; return } }
+            session_save(s)
             cmds.after(std.time.millis(400), Msg.Tick)
         }
         .VolumeSet(v) => {
             let vol = if v > 100u64 { 100u64 } else { v }
             s.now.volume = vol
-            player.Player.set_volume(vol) catch { err => { s.notice = err.message; return } }
+            s.restore_volume = vol
+            player.Player.set_volume(vol) catch { err => { s.notice = err.message; s.restore_volume_pending = true; return } }
+            s.restore_volume_pending = false
+            session_save(s)
         }
         .OpenPalette => {
             open_palette(mut s)
@@ -351,6 +414,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .TabSearch => {
             s.tab = .Search
             s.active_tab = .None
+            session_save(s)
         }
         .TabPlaylists => {
             if s.tab is .Playlists && s.active_tab is .None {
@@ -360,6 +424,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.active_tab = .None
                 maybe_refresh_playlists(mut s)
             }
+            session_save(s)
         }
         .TabHistory => {
             if s.tab is .History && s.active_tab is .None {
@@ -368,30 +433,42 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.tab = .History
                 s.active_tab = .None
             }
+            session_save(s)
         }
         .PlaylistConnect => start_playlist_oauth(mut s)
         .PlaylistsRefresh => refresh_playlists(mut s)
         .OpenPlaylist(i) => {
             open_playlist(mut s, i)
+            session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
-        .ClosePlaylist => s.active_tab = .None
+        .ClosePlaylist => {
+            s.active_tab = .None
+            session_save(s)
+        }
         .ActivateTab(i) => {
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
+                session_save(s)
             }
         }
-        .CloseTab(i) => close_tab(mut s, i)
+        .CloseTab(i) => {
+            close_tab(mut s, i)
+            session_save(s)
+        }
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
         .PlayHistory(i) => play_history_track(mut s, i, mut cmds)
         .Tick => {
             reload_config(mut s)
             refresh_from_player(mut s)
+            maybe_restore_session(mut s, mut cmds)
             if s.oauth_pending { poll_oauth(mut s) }
             if art_active(s) || s.playlists_loading || any_tab_loading(s) { poll_search(mut s, mut cmds) }
+            session_save(s)
         }
         .Quit => {
+            session_save(s)
             // Stop music and the sidecar when the window closes; a failed shutdown is harmless.
             // Demo mode and the no-credentials welcome screen never started the engine, and
             // asking it to shut down would spawn it just to kill it. (Window-button closes may
@@ -419,7 +496,12 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
     s.account = snap.account
     s.account_error = snap.error
     let prev = s.now.clone()
+    let keep_restored = (s.restore_playback_pending || s.restore_paused_ready || s.restore_volume_pending) && snap.now.uri.len() == 0 && snap.now.name.len() == 0 && prev.uri.len() > 0
     s.now = snap.now
+    if keep_restored {
+        s.now = prev.clone()
+        if s.restore_volume_pending { s.now.volume = s.restore_volume }
+    }
     // Between a click and Soloist's event the engine reports the new URI with no metadata
     // yet (or a track event without duration): never let the now-playing row or its
     // progress line collapse. Same URI keeps the previous reading; a track we searched for
@@ -429,6 +511,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
         s.now.artist = prev.artist
         s.now.album = prev.album
         if s.now.duration_ms == 0u64 { s.now.duration_ms = prev.duration_ms }
+        if s.restore_volume_pending { s.now.volume = s.restore_volume }
     }
     if (s.now.uri.len() > 0 || s.now.name.len() > 0) && (s.now.name.len() == 0 || s.now.artist.len() == 0 || s.now.duration_ms == 0u64) {
         for t in s.tracks {
@@ -449,6 +532,20 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
                     if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
                 }
             }
+        }
+        for t in s.queue {
+            if t.uri == s.now.uri {
+                if s.now.name.len() == 0 { s.now.name = t.name.clone() }
+                if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
+                if s.now.album.len() == 0 { s.now.album = t.album.clone() }
+                if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                break
+            }
+        }
+    }
+    if s.now.uri.len() > 0 {
+        for j in 0..s.queue.len() {
+            if s.queue[j].uri == s.now.uri { s.queue_index = j; break }
         }
     }
     record_history(mut s)
@@ -866,8 +963,13 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
         position_ms: 0
     }
     player.Player.play_tracks(uris, i) catch { err => { s.notice = err.message; return } }
+    s.queue = clone_tracks(list)
+    s.queue_index = i
+    s.restore_playback_pending = false
+    s.restore_paused_ready = false
     s.notice = ""
     refresh_from_player(mut s)
+    session_save(s)
     cmds.after(std.time.millis(500), Msg.Tick)
 }
 
@@ -931,6 +1033,204 @@ priv fn user_token_save(tok: spotify.UserToken) needs { std.sys.Env, std.sys.Fs 
     let dir = std.path.parent(path) ?? ""
     if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
     std.sys.write_text(path, std.json.encode(tok)) catch { err => { let _ = err } }
+}
+
+/// ~/.cache/corti/session.json
+pub fn session_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".cache/corti"), "session.json")
+}
+
+priv fn session_tracks(list: Vec<spotify.Track>) -> Vec<SessionTrack> {
+    let out: Vec<SessionTrack> = []
+    for t in list {
+        out.push(SessionTrack {
+            id: t.id.clone()
+            name: t.name.clone()
+            artists: t.artists.clone()
+            album: t.album.clone()
+            duration_ms: t.duration_ms
+            uri: t.uri.clone()
+            art_url: t.art_url.clone()
+        })
+    }
+    out
+}
+
+priv fn from_session_tracks(list: Vec<SessionTrack>) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in list {
+        out.push(spotify.Track {
+            id: t.id.clone()
+            name: t.name.clone()
+            artists: t.artists.clone()
+            album: t.album.clone()
+            duration_ms: t.duration_ms
+            uri: t.uri.clone()
+            art_url: t.art_url.clone()
+        })
+    }
+    out
+}
+
+priv fn session_snapshot(s: State) -> SessionData {
+    let tabs: Vec<SessionTab> = []
+    for t in s.tabs {
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks) })
+    }
+    let tab_kind: u8 = match s.tab {
+        .Search => 0u8
+        .Playlists => 1u8
+        .History => 2u8
+    }
+    let has_active = false
+    let active: u64 = 0u64
+    match s.active_tab {
+        .Some(i) => {
+            if i < s.tabs.len() {
+                has_active = true
+                active = i
+            }
+        }
+        .None => {}
+    }
+    let playback: u8 = match s.now.state {
+        .Playing => 1u8
+        .Paused => 2u8
+        .Stopped => 0u8
+    }
+    SessionData {
+        tab: tab_kind
+        has_active_tab: has_active
+        active_tab: active
+        query: s.query.clone()
+        tabs
+        queue: session_tracks(s.queue)
+        queue_index: s.queue_index
+        now_uri: s.now.uri.clone()
+        now_name: s.now.name.clone()
+        now_artist: s.now.artist.clone()
+        now_album: s.now.album.clone()
+        now_duration_ms: s.now.duration_ms
+        now_position_ms: s.now.position_ms
+        volume: s.now.volume
+        playback
+    }
+}
+
+/// Persists the user's session (open tabs, queue, current playback state, volume).
+pub fn session_save(s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.demo { return }
+    let path = session_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(session_snapshot(s))) catch { err => { let _ = err } }
+}
+
+priv fn session_load() -> Option<SessionData> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(session_path()) ?? ""
+    if text.len() == 0 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let data: SessionData = std.json.decode_bytes<SessionData>(bytes.view_of()) catch { err => { let _ = err; return .None } }
+    .Some(move data)
+}
+
+/// Restores the persisted tabs, selection, queue, last track and volume into a fresh state.
+pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let data = match session_load() {
+        .Some(d) => d
+        .None => return
+    }
+    s.query = data.query.clone()
+    s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else { .Search }
+    let tabs: Vec<OpenTab> = []
+    for t in data.tabs {
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks) })
+    }
+    s.tabs = move tabs
+    if data.has_active_tab && data.active_tab < s.tabs.len() {
+        s.active_tab = .Some(data.active_tab)
+    } else {
+        s.active_tab = .None
+    }
+    s.queue = from_session_tracks(data.queue)
+    s.queue_index = if data.queue_index < s.queue.len() { data.queue_index } else { 0u64 }
+    let vol = if data.volume > 100u64 { 100u64 } else { data.volume }
+    s.now.volume = vol
+    s.restore_volume = vol
+    s.restore_volume_pending = true
+    if data.now_uri.len() > 0 || data.now_name.len() > 0 {
+        s.now.uri = data.now_uri.clone()
+        s.now.name = data.now_name.clone()
+        s.now.artist = data.now_artist.clone()
+        s.now.album = data.now_album.clone()
+        s.now.duration_ms = data.now_duration_ms
+        s.now.position_ms = data.now_position_ms
+        if data.playback == 1u8 {
+            s.now.state = .Playing
+            if s.queue.len() > 0 {
+                s.restore_playback_pending = true
+            }
+        } else if data.playback == 2u8 {
+            s.now.state = .Paused
+            if s.queue.len() > 0 {
+                s.restore_paused_ready = true
+            }
+        } else {
+            s.now.state = .Stopped
+        }
+    }
+}
+
+/// Applies the saved volume and resumes playback when Soloist becomes ready after a relaunch.
+priv fn maybe_restore_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+    if s.demo || !(s.account is .Ready) { return }
+    if s.restore_volume_pending {
+        let vol = if s.restore_volume > 100u64 { 100u64 } else { s.restore_volume }
+        player.Player.set_volume(vol) catch { err => { let _ = err; return } }
+        s.now.volume = vol
+        s.restore_volume_pending = false
+    }
+    if s.restore_playback_pending {
+        if s.queue.len() == 0 || s.queue_index >= s.queue.len() {
+            s.restore_playback_pending = false
+            return
+        }
+        let uris: Vec<str> = []
+        for t in s.queue { uris.push(t.uri.clone()) }
+        let pos = s.now.position_ms
+        player.Player.play_tracks(uris, s.queue_index) catch { err => { s.notice = err.message; s.restore_playback_pending = false; return } }
+        if pos > 0u64 {
+            player.Player.seek(pos) catch { err => { let _ = err } }
+        }
+        s.restore_playback_pending = false
+        s.now.state = .Playing
+        s.notice = ""
+        refresh_from_player(mut s)
+        session_save(s)
+        cmds.after(std.time.millis(500), Msg.Tick)
+    }
+}
+
+/// Starts the restored paused track on the first Play click after a relaunch.
+priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+    if s.queue.len() == 0 || s.queue_index >= s.queue.len() {
+        s.restore_paused_ready = false
+        return
+    }
+    let uris: Vec<str> = []
+    for t in s.queue { uris.push(t.uri.clone()) }
+    let pos = s.now.position_ms
+    player.Player.play_tracks(uris, s.queue_index) catch { err => { s.notice = err.message; return } }
+    if pos > 0u64 {
+        player.Player.seek(pos) catch { err => { let _ = err } }
+    }
+    s.restore_paused_ready = false
+    s.now.state = .Playing
+    s.notice = ""
+    refresh_from_player(mut s)
+    session_save(s)
+    cmds.after(std.time.millis(500), Msg.Tick)
 }
 
 /// ~/.cache/corti/history.json
