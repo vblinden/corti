@@ -6168,8 +6168,8 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
         })
     } else if selected {
         v.style(ui.Style {
-            bg: .Some(p.hover)
-            hover_bg: .Some(p.hover)
+            bg: .Some(p.pressed)
+            hover_bg: .Some(p.pressed)
             pressed_bg: .Some(p.pressed)
             corners: .Rounded
             radius: 8.0
