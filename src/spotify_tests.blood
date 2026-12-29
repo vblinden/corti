@@ -164,6 +164,15 @@ test "API errors keep the status and Spotify's message" {
     }
 }
 
+test "refreshing a user token keeps the old refresh token when Spotify omits it" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/api/token", 200u16, r#"{"access_token":"fresh-access","expires_in":3600}"#)
+        let tok = spotify.refresh_user_token("cid", "old-refresh")?
+        assert tok.access_token == "fresh-access"
+        assert tok.refresh_token == "old-refresh"
+    }
+}
+
 test "OAuth token errors surface the error description" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/api/token", 400u16, r#"{"error":"invalid_client","error_description":"Invalid client"}"#)
