@@ -105,6 +105,26 @@ test "playlist tracks keep the date each track was added" {
     }
 }
 
+test "playlist tracks paginate past 300 tracks" {
+    provide { http.Client.Stub(.empty()) } {
+        for page_idx in 0..4u64 {
+            let body: str = "{\"items\":["
+            let count = if page_idx == 3u64 { 5u64 } else { 100u64 }
+            for j in 0..count {
+                let idx = page_idx * 100u64 + j
+                if j > 0u64 { body.push(",") }
+                body.push("{\"item\":{\"id\":\"p${idx}\",\"name\":\"Track ${idx}\",\"uri\":\"spotify:track:p${idx}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}}")
+            }
+            body.push("]}")
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/playlists/big/items?limit=100&offset=${page_idx * 100u64}" }, 200u16, body)
+        }
+        let tracks = spotify.fetch_playlist_tracks("tok", "big")?
+        assert tracks.len() == 305u64
+        assert tracks[304].id == "p304"
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
 test "playlist details fetch description, owner, followers and track total" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/playlists/p1", 200u16, r#"{"id":"p1","name":"Soft Techno Summer","uri":"spotify:playlist:p1","description":"sunny synths","followers":{"total":4321},"items":{"total":61},"owner":{"display_name":"Emma"}}"#)
