@@ -107,12 +107,14 @@ test "artist details and albums parse followers, genres, cover art and album typ
         assert ar.genres == "pop, dance pop"
         assert ar.image_url == "https://img.example/r160.jpg"
 
-        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1/albums?include_groups=album,single&limit=50&market=US" }, 200u16, r#"{"items":[null,{"id":"al1","name":"GUTS","uri":"spotify:album:al1","album_type":"album","total_tracks":12,"release_date":"2023-09-08","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/guts.jpg","width":640,"height":640}]},{"id":"s1","name":"drivers license","uri":"spotify:album:s1","album_type":"single","total_tracks":1,"release_date":"2021-01-08","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/dl.jpg","width":640,"height":640}]}]}"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1/albums?include_groups=album,single&limit=10&offset=0&market=US" }, 200u16, r#"{"items":[null,{"id":"al1","name":"GUTS","uri":"spotify:album:al1","album_type":"album","total_tracks":12,"release_date":"2023-09-08","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/guts.jpg","width":640,"height":640}]},{"id":"s1","name":"drivers license","uri":"spotify:album:s1","album_type":"single","total_tracks":1,"release_date":"2021-01-08","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/dl.jpg","width":640,"height":640}]}],"next":"https://api.spotify.com/v1/artists/ar1/albums?offset=2"}"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1/albums?include_groups=album,single&limit=10&offset=3&market=US" }, 200u16, r#"{"items":[{"id":"s2","name":"deja vu","uri":"spotify:album:s2","album_type":"single","total_tracks":1,"release_date":"2021-04-01","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/dv.jpg","width":640,"height":640}]}],"next":null}"#)
         let albums = spotify.fetch_artist_albums("tok", "ar1")?
-        assert albums.len() == 2u64
+        assert albums.len() == 3u64
         assert albums[0].name == "GUTS" && albums[0].album_type == "album" && albums[0].track_count == 12u64
         assert albums[0].artists == "Olivia Rodrigo" && albums[0].image_url == "https://img.example/guts.jpg"
         assert albums[1].name == "drivers license" && albums[1].album_type == "single"
+        assert albums[2].name == "deja vu" && albums[2].album_type == "single"
     }
 }
 

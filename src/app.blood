@@ -4067,7 +4067,7 @@ priv fn refresh_restored_playlist_meta(mut s: State) needs { SearchWorker } {
             if (s.tabs[i].sort == 7u64 || s.tabs[i].sort == 8u64) && s.tabs[i].tracks.len() > 0 && tracks_need_added_dates(s.tabs[i].tracks) {
                 request_tab_tracks_refresh(mut s, i)
             }
-        } else if s.tabs[i].kind == 2u8 && s.tabs[i].tracks.len() == 0u64 && s.tabs[i].albums.len() == 0u64 && s.tabs[i].key.starts_with("artist:") {
+        } else if s.tabs[i].kind == 2u8 && s.tabs[i].albums.len() == 0u64 && s.tabs[i].key.starts_with("artist:") {
             // Restored artist tab saved before its page finished loading: fetch it again.
             let key = s.tabs[i].key.clone()
             let id = key[7..].clone()
@@ -4212,7 +4212,7 @@ priv fn open_artist(mut s: State, artist: spotify.Artist) needs { SearchWorker }
             target = ti
             s.active_tab = .Some(ti)
             if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = artist.image_url.clone() }
-            if s.tabs[ti].loading || s.tabs[ti].tracks.len() > 0 || s.tabs[ti].albums.len() > 0 {
+            if s.tabs[ti].loading || (s.tabs[ti].tracks.len() > 0 && s.tabs[ti].albums.len() > 0) {
                 should_fetch = false
             } else {
                 s.tabs[ti].loading = true

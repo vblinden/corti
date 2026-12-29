@@ -499,6 +499,7 @@ priv struct SearchArtistsBody {
 @derive(std.Json)
 priv struct ArtistAlbumsBody {
     items: Vec<Option<ApiAlbum>> = []
+    next: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -740,27 +741,39 @@ pub fn fetch_artist_details(token: str, artist_id: str) -> Artist needs { http.C
     Artist { id: a.id, name: a.name, uri: a.uri, image_url, followers: a.followers.total, genres }
 }
 
-/// Fetches an artist's albums and singles (up to 50, newest first as returned by Spotify).
+/// Fetches an artist's albums and singles, newest first (pages of 10, up to 60).
 pub fn fetch_artist_albums(token: str, artist_id: str) -> Vec<Album> needs { http.Client } fails { Error } {
-    let req = http.ClientRequest.get("https://api.spotify.com/v1/artists/${artist_id}/albums?include_groups=album,single&limit=50&market=US")
-    req = req.with_bearer(token) ?? fail Error.Request
-    req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_timeout(timeout())
-    req = req.with_max_response_bytes(MAX_BODY_BYTES)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-    let body: ArtistAlbumsBody = std.json.decode_bytes<ArtistAlbumsBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     let out: Vec<Album> = []
-    for entry in move body.items {
-        match entry {
-            .Some(a) => {
-                match album_from_api(move a) {
-                    .Some(al) => out.push(al),
-                    .None => {}
-                }
-            }
-            .None => {}
+    let offset = 0u64
+    let more = true
+    while more && offset < 60u64 {
+        // This endpoint rejects limit > 10 with 400 Invalid limit; walk pages instead.
+        let req = http.ClientRequest.get("https://api.spotify.com/v1/artists/${artist_id}/albums?include_groups=album,single&limit=10&offset=${offset}&market=US")
+        req = req.with_bearer(token) ?? fail Error.Request
+        req = req.with_header("Accept", "application/json") ?? fail Error.Request
+        req = req.with_timeout(timeout())
+        req = req.with_max_response_bytes(MAX_BODY_BYTES)
+        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+        if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+        let body: ArtistAlbumsBody = std.json.decode_bytes<ArtistAlbumsBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+        let has_next = match body.next {
+            .Some(n) => n.len() > 0u64,
+            .None => false,
         }
+        let page_count = body.items.len()
+        for entry in move body.items {
+            match entry {
+                .Some(a) => {
+                    match album_from_api(move a) {
+                        .Some(al) => out.push(al),
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        offset += page_count
+        if !has_next || page_count == 0u64 { more = false }
     }
     move out
 }
