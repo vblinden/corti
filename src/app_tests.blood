@@ -1767,6 +1767,54 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "search result playlist rows align with track rows" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab {
+            kind: 0
+            key: "honeybee"
+            title: "honeybee"
+            tracks: [spotify.Track { id: "t1", name: "honeybee", artists: "Olivia Rodrigo", album: "honeybee", duration_ms: 1000, uri: "spotify:track:t1" }]
+            playlists: [spotify.Playlist { id: "pl1", name: "Honeybee", uri: "spotify:playlist:pl1", track_count: 28, owner: "heen" }]
+        }]
+        st.active_tab = .Some(0u64)
+        st.tab = Tab.Search
+        st.phase = Phase.Results
+        let w = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let shell = ui.key("root").child("shellwrap").child("shell")
+        let results = shell.child("results")
+        let plrow_k = results.index(1000u64)
+        let trrow_k = results.index(0u64)
+        let pric_k = plrow_k.child("ic")
+        let trart_k = trrow_k.child("art")
+        let .Some(plix) = w.slab.shown.find(plrow_k) else { assert false; return }
+        let .Some(trix) = w.slab.shown.find(trrow_k) else { assert false; return }
+        let .Some(picix) = w.slab.shown.find(pric_k) else { assert false; return }
+        let .Some(tartix) = w.slab.shown.find(trart_k) else { assert false; return }
+        let plr = w.slab.shown.presented[plix]
+        let trr = w.slab.shown.presented[trix]
+        let picr = w.slab.shown.presented[picix]
+        let tartr = w.slab.shown.presented[tartix]
+        assert (plr.h - trr.h).abs() < 0.01
+        assert (plr.x - trr.x).abs() < 0.01
+        assert (plr.w - trr.w).abs() < 0.01
+        assert (picr.x - tartr.x).abs() < 0.01
+        assert ((picr.y - plr.y) - (tartr.y - trr.y)).abs() < 0.01
+        let .Some(pltx) = w.slab.shown.find(plrow_k.child("t")) else { assert false; return }
+        let .Some(trtx) = w.slab.shown.find(trrow_k.child("texts")) else { assert false; return }
+        let plt = w.slab.shown.presented[pltx]
+        let trt = w.slab.shown.presented[trtx]
+        assert (plt.x - trt.x).abs() < 0.01
+        assert ((plt.y - plr.y) - (trt.y - trr.y)).abs() < 0.01
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "Mac media key commands toggle playback and seek" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {

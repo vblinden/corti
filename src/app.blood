@@ -4323,12 +4323,12 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     } else {
         v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
             if t.playlists.len() > 0 {
-                let pl_lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 6.0, bottom: 2.0 } })
+                let pl_lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 12.0, right: 0.0, top: 6.0, bottom: 2.0 } })
                 v.text("pllabel", "PLAYLISTS", pl_lab_st)
                 for i in 0..t.playlists.len() {
                     let pl = t.playlists[i]
                     let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
-                    v.row_ix(1000u64 + i, ui.Box { style: pl_row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
+                    v.row_ix(1000u64 + i, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabPlaylist(tab_idx, i))
                         v.row("ic", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: pl_badge_st }) { mut v =>
                             v.decorative()
