@@ -22,8 +22,16 @@ pub fn main() -> u8 {
                 let runner = ui.app.Runner.open<Win, Msg>()
                 defer runner.close()
                 let state = boot()
+                let applied_scale = 0u64
                 while runner.next(mut state, shell, draw_window, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
-                    drain_art_uploads(mut state, runner.window_handle(.Main))
+                    let host = runner.window_handle(.Main)
+                    drain_art_uploads(mut state, host)
+                    if state.ui_scale != applied_scale && host != 0u64 {
+                        if ui.WindowHost.set_ui_scale(host, state.ui_scale) == 1u64 {
+                            applied_scale = state.ui_scale
+                            runner.invalidate_all()
+                        }
+                    }
                 }
                 // Closing the window via the traffic lights ends the runner loop without
                 // delivering Msg.Quit, so shut the engine (and Soloist) down here too —
