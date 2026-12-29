@@ -1765,7 +1765,7 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
         let song_n = if s.palette_results.len() > 6u64 { 6u64 } else { s.palette_results.len() }
         for i in 0..song_n {
             let t = s.palette_results[i]
-            out.push(PaletteEntry { kind: 0, index: i, label: t.name.clone(), hint: "${t.artists} · ${format_duration(t.duration_ms / 1000)}", section: "SONGS" })
+            out.push(PaletteEntry { kind: 0, index: i, label: t.name.clone(), hint: "${t.artists} - ${format_duration(t.duration_ms / 1000)}", section: "SONGS" })
         }
         let pls = palette_playlist_matches(s, q)
         let pl_n = if pls.len() > 3u64 { 3u64 } else { pls.len() }
@@ -1778,7 +1778,7 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
         let cat_n = if s.palette_playlists.len() > 6u64 { 6u64 } else { s.palette_playlists.len() }
         for i in 0..cat_n {
             let pl = s.palette_playlists[i]
-            let hint = if pl.owner.len() > 0 { "${pl.track_count} tracks · ${pl.owner}" } else { "${pl.track_count} tracks" }
+            let hint = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
             out.push(PaletteEntry { kind: 3, index: i, label: pl.name.clone(), hint, section: "PLAYLISTS" })
         }
     }
@@ -2057,7 +2057,7 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
             }
             v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 2.0 } }) { mut v =>
                 v.decorative()
-                v.text("keys", "↑↓ move · ↵ open · esc close", foot_st)
+                v.text("keys", "↑↓ move - ↵ open - esc close", foot_st)
                 if has_query && !s.palette_searching && s.palette_results.len() > 0 {
                     v.text("cnt", "${s.palette_results.len()} songs from Spotify", foot_st)
                 }
@@ -2175,7 +2175,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         let stat_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
         let track_n = if t.track_count > 0 { t.track_count } else { t.tracks.len() }
         let track_label = if track_n == 1u64 { "1 track" } else { "${track_n} tracks" }
-        let stats = if t.followers > 0 { "${track_label} · ${t.followers} followers" } else { track_label }
+        let stats = if t.followers > 0 { "${track_label} - ${t.followers} followers" } else { track_label }
         v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 14.0, bottom: 10.0 } }) { mut v =>
             playlist_badge(p, 50.0, true, "plcover", mut v)
             v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
@@ -2198,7 +2198,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
-    let head_count = if t.playlists.len() > 0 { "${t.tracks.len()} tracks · ${t.playlists.len()} playlists" } else { "${t.tracks.len()} results" }
+    let head_count = if t.playlists.len() > 0 { "${t.tracks.len()} tracks - ${t.playlists.len()} playlists" } else { "${t.tracks.len()} results" }
     let pl_row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(9.0, 7.0) })
     let pl_title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let pl_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
@@ -2213,7 +2213,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             v.text("pllabel", "PLAYLISTS", pl_lab_st)
             for i in 0..t.playlists.len() {
                 let pl = t.playlists[i]
-                let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks · ${pl.owner}" } else { "${pl.track_count} tracks" }
+                let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
                 v.row_ix(1000u64 + i, ui.Box { style: pl_row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
                     v.on_click(move Msg.OpenTabPlaylist(tab_idx, i))
                     v.row("ic", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: pl_badge_st }) { mut v =>
@@ -2842,7 +2842,7 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     if steps.binary_done {
         if s.soloist_version.len() > 0 {
             binary_detail.push("Installed: ${s.soloist_version}")
-            if s.soloist_expiry_days > 0 { binary_detail.push(" · build expires in ${s.soloist_expiry_days} days") }
+            if s.soloist_expiry_days > 0 { binary_detail.push(" - build expires in ${s.soloist_expiry_days} days") }
         } else if s.config.soloist_path.len() > 0 {
             binary_detail.push("Found at ${s.config.soloist_path}.")
         } else {
@@ -2874,7 +2874,7 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
         "Soloist is waiting. Open Spotify on your phone or computer, tap the Devices icon, and choose “${s.config.soloist_device}”. This screen updates on its own."
     }
     let label = if signing_in { "Waiting for Spotify…" } else { "Check connection" }
-    let hint = if welcome { "Saved to ~/.config/corti/config · Premium required to set up" } else { "Spotify: Devices → ${s.config.soloist_device} · Premium required to set up" }
+    let hint = if welcome { "Saved to ~/.config/corti/config - Premium required to set up" } else { "Spotify: Devices → ${s.config.soloist_device} - Premium required to set up" }
     // Fields and Save stay visible while there are unsaved edits: hiding them as soon as the
     // in-memory config looks complete would make a just-pasted key impossible to save.
     let unsaved = !Config.same_as(s.config, s.file_config)
@@ -3087,7 +3087,7 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
     let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(if current { p.accent } else { p.text }) })
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
-    let meta = "${tr.artists} · ${tr.album}"
+    let meta = "${tr.artists} - ${tr.album}"
     v.row_ix(index, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
         v.on_click(move msg)
         cover_art("art", tr.uri, tr.id, 42.0, art, mut v)
@@ -3203,7 +3203,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.text("wait", "Approve access in the browser tab that opened…", hint_st)
                     } else {
                         flat_button(p, "connect", label, Msg.PlaylistConnect, true, mut v)
-                        v.text("hint", "Opens in your browser · Read-only playlist access", hint_st)
+                        v.text("hint", "Opens in your browser - Read-only playlist access", hint_st)
                     }
                 }
             }
@@ -3244,9 +3244,9 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                 for i in 0..s.playlists.len() {
                     let pl = s.playlists[i]
                     let meta = if pl.id == spotify.LIKED_PLAYLIST_ID {
-                        if s.liked_auth_needed { "Reconnect to load Liked Songs" } else { "${pl.track_count} liked songs · You" }
+                        if s.liked_auth_needed { "Reconnect to load Liked Songs" } else { "${pl.track_count} liked songs - You" }
                     } else {
-                        "${pl.track_count} tracks · ${pl.owner}"
+                        "${pl.track_count} tracks - ${pl.owner}"
                     }
                     v.row_ix(i, ui.Box { style: row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(.OpenPlaylist(i))
