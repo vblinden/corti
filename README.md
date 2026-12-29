@@ -4,4 +4,6 @@
 
 A Spotify client rewritten in [Blood](https://blood-lang.org).
 
+![Corti screenshot](assets/screenshot.png)
+
 **Super pre-alpha.**
