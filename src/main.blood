@@ -1,6 +1,6 @@
-/// Entry point: hands the app the window host, the HTTP/host services, the built-in player
-/// engine and the background search worker, then runs one window. The engine settings live in
-/// a shared cell held by the player layer, so onboarding saves can update them (via
+/// Entry point: hands the app the window host, the HTTP/host services, the built-in Soloist
+/// engine task and the background search worker, then runs one window. The engine settings
+/// live in a shared cell held by the player layer, so onboarding saves can update them (via
 /// `Player.reconfigure`) without a restart. The search worker is a long-lived forked loop
 /// (joined when the window closes) so search HTTP never blocks the UI thread.
 namespace corti
@@ -9,12 +9,16 @@ pub fn main() -> u8 {
     provide { ui.WindowHost, http.Client.Host } {
         let player_cfg = engine_config(config_load())
         let cell = std.sync.Shared.new_mutex<corti.engine.Config>(player_cfg)
+        let device = std.sync.Shared.with_mutex<corti.engine.Config, str>(cell, |mut c: corti.engine.Config| -> str { c.soloist_device.clone() })
+        let (engine_tx, engine_rx) = engine.make_engine_channels()
+        let engine_rt = engine.make_engine_runtime(move engine_tx, device)
         let (tx, rx) = make_search_channels()
         let inner = make_search_inner(move tx)
         let cache_dir = art_cache_dir()
         scope {
             let worker_task = fork { search_worker_loop(rx, inner.share(), cache_dir) }
-            provide { player.Player.Engine(cell), SearchWorker.Live(inner) } {
+            let engine_task = fork { engine.engine_loop(engine_rx, cell.share(), engine_rt.share()) }
+            provide { player.Player.Engine(cell, engine_rt), SearchWorker.Live(inner) } {
                 let runner = ui.app.Runner.open<Win, Msg>()
                 defer runner.close()
                 let state = boot()
@@ -30,12 +34,16 @@ pub fn main() -> u8 {
                 }
                 SearchWorker.close()
             }
+            engine.close_runtime(engine_rt)
+            std.tasks.Task.join_ok(move engine_task)
+            std.sync.Channel.release(move engine_rx)
             std.tasks.Task.join_ok(move worker_task)
             std.sync.Channel.release(move rx)
             std.sync.Shared.release_with(move inner) { move v =>
                 std.sync.Sink.release(move v.tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
+            engine.release_runtime(engine_rt)
         }
         std.sync.Shared.release_mutex<corti.engine.Config>(move cell)
     }

@@ -1,30 +1,24 @@
-/// The corti-engine sidecar: start it on demand and talk to its localhost JSON API.
+/// The built-in Soloist player driver, written in Blood.
 ///
-/// The engine (`engine/`, Rust) runs Spotify's official Soloist player as a child process and
-/// drives it over a local WebSocket API; the engine in turn binds an ephemeral port on 127.0.0.1
-/// and writes `127.0.0.1:<port>` to `cfg.port_file`, so each call first finds the engine (or
-/// starts it) and then makes one tiny HTTP request. Localhost HTTP goes through a scoped
-/// `http.ClientFetch` that allows cleartext and loopback addresses; the app's own
-/// `http.Client` stays fail-closed for public HTTPS.
+/// A background task owns Spotify's official headless player, Soloist, as a child process and
+/// talks to its local WebSocket JSON API: spawning it, saving the API key with
+/// `soloist setup-api-key`, connecting to the `ws.addr`/`ws.port` files it writes, sending
+/// playback commands and folding its events into the shared status the UI reads. The OAuth
+/// redirect listener also lives here (a loopback socket polled from the UI thread).
 namespace corti.engine
 
 pub struct Config {
-    /// Explicit `soloist` binary; empty means the engine looks for `soloist` on PATH.
+    /// Explicit `soloist` binary; empty means look for `soloist` on PATH.
     pub soloist_path: str = ""
-    /// Personal Soloist API key, handed to the engine (which saves it into Soloist's data dir
-    /// via `soloist setup-api-key`). Empty means rely on a key Soloist already has saved.
+    /// Personal Soloist API key, saved into Soloist's data dir via `soloist setup-api-key`.
     pub soloist_api_key: str = ""
     /// Device name Soloist advertises in Spotify's device picker.
     pub soloist_device: str = "Corti"
-    pub port_file: str = ""
     pub cache_dir: str = ""
     pub log_file: str = ""
-    /// Explicit engine binary; empty means search the default locations.
-    pub engine_bin: str = ""
 }
 
-/// `GET /status` body.
-@derive(std.Json)
+/// Snapshot handed to the player layer (same shape as the app's player.Snapshot).
 pub struct Status {
     pub auth: str = ""
     pub error: str = ""
@@ -35,305 +29,1305 @@ pub struct Status {
     pub album: str = ""
     pub duration_ms: u64 = 0
     pub position_ms: u64 = 0
-    /// Soloist's output volume (0-100).
     pub volume: u64 = 40
-    /// Smallest cover-art URL for the current track ("" when unknown).
     pub art_url: str = ""
-    /// `soloist --version` output ("" when no Soloist binary ran yet); onboarding step state.
     pub soloist_version: str = ""
-    /// Days until the Soloist build expires (0 = unknown).
     pub soloist_expiry_days: u64 = 0
-    /// Whether Soloist has an API key saved in its data dir.
     pub soloist_key_saved: bool = false
 }
 
-/// `POST /<command>` body.
-@derive(std.Json)
-pub struct Reply {
-    pub ok: bool = false
-    pub error: str = ""
-}
-
-@derive(std.Json)
-priv struct PlayBody {
-    uris: Vec<str>
-    start: u64
-}
-
-/// `GET /oauth/result` body: whether the redirect listener is up and any captured code/error.
-@derive(std.Json)
+/// OAuth callback listener state shared with the UI thread.
 pub struct OAuthStatus {
     pub armed: bool = false
     pub code: str = ""
     pub error: str = ""
 }
 
-@derive(std.Json, Copy)
-priv struct ArmBody {
-    port: u64
-}
-
-@derive(std.Json, Copy)
-priv struct SeekBody {
-    position_ms: u64
-}
-
-@derive(std.Json, Copy)
-priv struct VolumeBody {
-    volume: u64
-}
-
 pub struct EngineError { pub message: str }
 
-/// "127.0.0.1:1234" -> "http://127.0.0.1:1234"
-pub fn parse_base(addr: str) -> str {
-    let trimmed = addr.trim()
-    if trimmed.len() == 0 || trimmed.starts_with("http://") { return trimmed.clone() }
-    "http://$trimmed"
+/// One command queued for the engine worker task. `kind`: 0 play, 1 toggle, 2 next, 3 previous,
+/// 4 pause, 5 resume, 6 stop, 7 seek, 8 volume, 9 login, 10 shutdown, 11 restart, 12 start.
+pub struct EngineCmd {
+    pub kind: u8 = 0
+    pub payload: str = ""
+    pub start: u64 = 0
+    pub value: u64 = 0
 }
 
-/// One request to the engine's localhost API through a permissive, single-hop client.
-priv fn local_execute(req: http.ClientRequest) -> Result<http.ClientResponse, EngineError> needs { std.sys.Host, http.HostLookup } {
-    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let resp = http.Client.execute(req) catch {
-            err => { let _ = err; return .Err(EngineError { message: "The player engine did not answer." }) }
-        }
-        .Ok(resp)
+/// Shared state the UI reads (snapshot) and the worker updates from Soloist events.
+pub struct EngineShared {
+    pub auth: str = "needs_login"
+    pub error: str = ""
+    pub playback: str = "stopped"
+    pub uri: str = ""
+    pub name: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub duration_ms: u64 = 0
+    pub pos_anchor_ms: u64 = 0
+    pub pos_anchor_ns: u64 = 0
+    pub pos_speed: f64 = 0.0
+    pub volume: u64 = 40
+    pub art_url: str = ""
+    pub soloist_version: str = ""
+    pub soloist_expiry_days: u64 = 0
+    pub soloist_key_saved: bool = false
+    pub device: str = "Corti"
+    /// True once the app asked the engine to start (so it must not spawn in demo/welcome mode).
+    pub started: bool = false
+}
+
+/// OAuth redirect state: listener fd held as a raw descriptor (reconstructed during polls).
+pub struct OAuthShared {
+    pub armed: bool = false
+    pub port: u64 = 0
+    pub code: str = ""
+    pub error: str = ""
+    pub listener_raw: i64 = 0
+}
+
+pub struct EngineRuntime {
+    tx: std.sync.Sink<EngineCmd>
+    state: std.sync.Shared<std.sync.Mutex<EngineShared>>
+    oauth: std.sync.Shared<std.sync.Mutex<OAuthShared>>
+}
+
+pub fn make_engine_channels() -> (std.sync.Sink<EngineCmd>, std.sync.Channel<EngineCmd>) {
+    let ch = std.sync.Channel.new<EngineCmd>(0u64)
+    let tx = ch.sink()
+    (tx, ch)
+}
+
+pub fn make_engine_runtime(move tx: std.sync.Sink<EngineCmd>, device: str) -> std.sync.Shared<EngineRuntime> {
+    let state = std.sync.Shared.new_mutex<EngineShared>(EngineShared { device: device.clone() })
+    let oauth = std.sync.Shared.new_mutex<OAuthShared>(OAuthShared {})
+    std.sync.Shared.new(EngineRuntime { tx: move tx, state, oauth })
+}
+
+priv fn state_of(inner: std.sync.Shared<EngineRuntime>) -> std.sync.Shared<std.sync.Mutex<EngineShared>> {
+    std.sync.Shared.with<EngineRuntime, std.sync.Shared<std.sync.Mutex<EngineShared>>>(inner) { r => r.state.share() }
+}
+
+priv fn oauth_of(inner: std.sync.Shared<EngineRuntime>) -> std.sync.Shared<std.sync.Mutex<OAuthShared>> {
+    std.sync.Shared.with<EngineRuntime, std.sync.Shared<std.sync.Mutex<OAuthShared>>>(inner) { r => r.oauth.share() }
+}
+
+priv fn tx_of(inner: std.sync.Shared<EngineRuntime>) -> std.sync.Sink<EngineCmd> {
+    std.sync.Shared.with<EngineRuntime, std.sync.Sink<EngineCmd>>(inner, |r: EngineRuntime| -> std.sync.Sink<EngineCmd> { std.sync.Sink.share(r.tx) })
+}
+
+pub fn release_runtime(move inner: std.sync.Shared<EngineRuntime>) {
+    std.sync.Shared.release_with(move inner) { move r =>
+        std.sync.Sink.release(move r.tx)
+        std.sync.Shared.release_mutex(move r.state)
+        std.sync.Shared.release_mutex(move r.oauth)
     }
 }
 
-priv fn probe(base: str) -> bool needs { std.sys.Host, http.HostLookup } {
-    let req = http.ClientRequest.get("$base/status").with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 800, total_ms: 1_200, idle_ms: 800 })
-    match local_execute(req) {
-        .Ok(resp) => resp.status == 200u16
+/// Closes the command channel so the engine worker exits its loop.
+pub fn close_runtime(inner: std.sync.Shared<EngineRuntime>) {
+    let tx = tx_of(inner)
+    std.sync.Sink.close(tx)
+    std.sync.Sink.release(move tx)
+}
+
+priv fn cfg_of(cell: std.sync.Shared<std.sync.Mutex<Config>>) -> Config {
+    std.sync.Shared.with_mutex<Config, Config>(cell, |mut c: Config| -> Config { c.clone() })
+}
+
+priv fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn clamp_u64(v: u64, hi: u64) -> u64 {
+    if v > hi { hi } else { v }
+}
+
+/// Interpolated playback position from the last Soloist anchor.
+priv fn position_now(s: EngineShared, now_ns: u64) -> u64 {
+    if s.pos_speed <= 0.0 || s.pos_anchor_ns == 0u64 { return s.pos_anchor_ms }
+    let elapsed_ns = if now_ns > s.pos_anchor_ns { now_ns - s.pos_anchor_ns } else { 0u64 }
+    let elapsed_ms = (elapsed_ns / 1_000_000u64).to_f64()
+    let pos = s.pos_anchor_ms.to_f64() + elapsed_ms * s.pos_speed
+    if pos < 0.0 { 0u64 } else { pos.to_u64() }
+}
+
+/// Reads the current snapshot; `ensure_started` asks the worker to spawn Soloist on first use.
+pub fn status(inner: std.sync.Shared<EngineRuntime>) -> Status needs { std.sys.Clock } {
+    let state = state_of(inner)
+    let started_now: bool = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool {
+        if !s.started {
+            s.started = true
+            s.auth = "connecting"
+            s.error = ""
+            true
+        } else {
+            false
+        }
+    })
+    if started_now {
+        let tx = tx_of(inner)
+        let sent = tx.try_send(EngineCmd { kind: 12 })
+        std.sync.Sink.release(move tx)
+        match sent { .Ok(_) => {}, .Err(_) => {} }
+    }
+    let now = now_ns()
+    let out = std.sync.Shared.with_mutex<EngineShared, Status>(state, |mut s: EngineShared| -> Status {
+        Status {
+            auth: s.auth.clone()
+            error: s.error.clone()
+            playback: s.playback.clone()
+            uri: s.uri.clone()
+            name: s.name.clone()
+            artist: s.artist.clone()
+            album: s.album.clone()
+            duration_ms: s.duration_ms
+            position_ms: position_now(s, now)
+            volume: s.volume
+            art_url: s.art_url.clone()
+            soloist_version: s.soloist_version.clone()
+            soloist_expiry_days: s.soloist_expiry_days
+            soloist_key_saved: s.soloist_key_saved
+        }
+    })
+    std.sync.Shared.release_mutex(move state)
+    out
+}
+
+priv fn send_cmd(inner: std.sync.Shared<EngineRuntime>, move cmd: EngineCmd) -> Result<(), EngineError> {
+    let tx = tx_of(inner)
+    let sent = tx.try_send(move cmd)
+    std.sync.Sink.release(move tx)
+    match sent {
+        .Ok(_) => Result<(), EngineError>.Ok(())
+        .Err(_) => Result<(), EngineError>.Err(EngineError { message: "The player engine is not running." })
+    }
+}
+
+priv fn require_ready(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    let state = state_of(inner)
+    let auth = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.auth.clone() })
+    let error = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.error.clone() })
+    let device = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.device.clone() })
+    std.sync.Shared.release_mutex(move state)
+    if auth == "ready" {
+        return Result<(), EngineError>.Ok(())
+    } else if auth == "connecting" || auth == "logging_in" {
+        return Result<(), EngineError>.Err(EngineError { message: "Soloist is starting…" })
+    } else if auth == "needs_login" {
+        return Result<(), EngineError>.Err(EngineError { message: "Soloist is not signed in yet. Open Spotify on your phone or computer, tap Devices, and pick \"${device}\" to connect Corti." })
+    }
+    Result<(), EngineError>.Err(EngineError { message: if error.len() > 0 { error } else { "The player engine failed to start." } })
+}
+
+pub fn login(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    let state = state_of(inner)
+    let auth = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.auth.clone() })
+    let error = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.error.clone() })
+    std.sync.Shared.release_mutex(move state)
+    if auth == "error" {
+        return Result<(), EngineError>.Err(EngineError { message: if error.len() > 0 { error } else { "Soloist failed to start." } })
+    }
+    send_cmd(inner, EngineCmd { kind: 9 })
+}
+
+pub fn play(inner: std.sync.Shared<EngineRuntime>, uris: Vec<str>, start: u64) -> Result<(), EngineError> needs { std.sys.Clock } {
+    match require_ready(inner) {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    if uris.len() == 0 {
+        return Result<(), EngineError>.Err(EngineError { message: "No tracks to play." })
+    }
+    let start_clamped = if start < uris.len() { start } else { uris.len() - 1 }
+    let first = uris[start_clamped].clone()
+    if !first.starts_with("spotify:") {
+        return Result<(), EngineError>.Err(EngineError { message: "Invalid Spotify URI ${first}" })
+    }
+    let payload = std.text.join(uris, "\n")
+    let sent = send_cmd(inner, EngineCmd { kind: 0, payload, start: start_clamped })
+    match sent {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    let state = state_of(inner)
+    let now = now_ns()
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+        s.error = ""
+        s.uri = first.clone()
+        s.name = ""
+        s.artist = ""
+        s.album = ""
+        s.duration_ms = 0
+        s.art_url = ""
+        s.playback = "playing"
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = now
+        s.pos_speed = 0.0
+    })
+    std.sync.Shared.release_mutex(move state)
+    Result<(), EngineError>.Ok(())
+}
+
+pub fn control(inner: std.sync.Shared<EngineRuntime>, command: str) -> Result<(), EngineError> {
+    match require_ready(inner) {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    let kind: u8 = if command == "toggle" { 1u8 } else if command == "next" { 2u8 } else if command == "previous" { 3u8 } else if command == "pause" { 4u8 } else if command == "resume" { 5u8 } else if command == "stop" { 6u8 } else { 255u8 }
+    if kind == 255u8 {
+        return Result<(), EngineError>.Err(EngineError { message: "Unknown player command ${command}" })
+    }
+    send_cmd(inner, EngineCmd { kind })
+}
+
+pub fn toggle(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    control(inner, "toggle")
+}
+
+pub fn next(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    control(inner, "next")
+}
+
+pub fn previous(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    control(inner, "previous")
+}
+
+pub fn seek(inner: std.sync.Shared<EngineRuntime>, position_ms: u64) -> Result<(), EngineError> needs { std.sys.Clock } {
+    match require_ready(inner) {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    let sent = send_cmd(inner, EngineCmd { kind: 7, value: position_ms })
+    match sent {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    let state = state_of(inner)
+    let now = now_ns()
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+        s.pos_anchor_ms = position_ms
+        s.pos_anchor_ns = now
+        s.pos_speed = if s.playback == "playing" { 1.0 } else { 0.0 }
+    })
+    std.sync.Shared.release_mutex(move state)
+    Result<(), EngineError>.Ok(())
+}
+
+pub fn set_volume(inner: std.sync.Shared<EngineRuntime>, volume: u64) -> Result<(), EngineError> {
+    match require_ready(inner) {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    let vol = clamp_u64(volume, 100u64)
+    let sent = send_cmd(inner, EngineCmd { kind: 8, value: vol })
+    match sent {
+        .Err(err) => return Result<(), EngineError>.Err(err)
+        .Ok(_) => {}
+    }
+    let state = state_of(inner)
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.volume = vol })
+    std.sync.Shared.release_mutex(move state)
+    Result<(), EngineError>.Ok(())
+}
+
+pub fn shutdown(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    let state = state_of(inner)
+    let started = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.started })
+    std.sync.Shared.release_mutex(move state)
+    if !started {
+        return Result<(), EngineError>.Ok(())
+    }
+    send_cmd(inner, EngineCmd { kind: 10 })
+}
+
+pub fn restart(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    send_cmd(inner, EngineCmd { kind: 11 })
+}
+
+// ---------------------------------------------------------------------------------------------
+// OAuth redirect listener
+// ---------------------------------------------------------------------------------------------
+
+pub fn oauth_arm(inner: std.sync.Shared<EngineRuntime>, port: u64) -> Result<(), EngineError> needs { std.sys.Net } {
+    if port == 0u64 || port > 65535u64 {
+        return Result<(), EngineError>.Err(EngineError { message: "Invalid OAuth redirect port ${port}." })
+    }
+    let o = oauth_of(inner)
+    let (same, old_raw) = std.sync.Shared.with_mutex<OAuthShared, (bool, i64)>(o, |mut s: OAuthShared| -> (bool, i64) {
+        s.code = ""
+        s.error = ""
+        if s.armed && s.port == port {
+            (true, 0i64)
+        } else {
+            let old = s.listener_raw
+            s.listener_raw = 0i64
+            s.armed = false
+            s.port = 0u64
+            (false, old)
+        }
+    })
+    if same {
+        std.sync.Shared.release_mutex(move o)
+        return Result<(), EngineError>.Ok(())
+    }
+    if old_raw != 0i64 {
+        let old_fd = std.os.from_raw(old_raw.to_i32())
+        std.sys.Net.close_quiet(move old_fd)
+    }
+    let addr = std.sys.SocketAddr.localhost(port.to_u16())
+    let listener_res = try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16i32 })
+    let listener = match listener_res {
+        .Ok(fd) => fd
+        .Err(err) => {
+            std.sync.Shared.release_mutex(move o)
+            let _ = err
+            return Result<(), EngineError>.Err(EngineError { message: "Could not listen on 127.0.0.1:${port} for the OAuth redirect." })
+        }
+    }
+    let nonblock_res = try std.sys.Net.set_nonblocking(listener, true)
+    match nonblock_res {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = err
+            std.sys.Net.close_quiet(move listener)
+            std.sync.Shared.release_mutex(move o)
+            return Result<(), EngineError>.Err(EngineError { message: "Could not prepare the OAuth listener on 127.0.0.1:${port}." })
+        }
+    }
+    let raw = std.os.into_raw(move listener)
+    std.sync.Shared.with_mutex<OAuthShared, ()>(o, |mut s: OAuthShared| -> () {
+        s.armed = true
+        s.port = port
+        s.listener_raw = raw.to_i64()
+    })
+    std.sync.Shared.release_mutex(move o)
+    Result<(), EngineError>.Ok(())
+}
+
+pub fn oauth_result(inner: std.sync.Shared<EngineRuntime>) -> Result<OAuthStatus, EngineError> needs { std.sys.Net } {
+    poll_oauth_listener(inner)
+    let o = oauth_of(inner)
+    let out = std.sync.Shared.with_mutex<OAuthShared, OAuthStatus>(o, |mut s: OAuthShared| -> OAuthStatus {
+        OAuthStatus { armed: s.armed, code: s.code.clone(), error: s.error.clone() }
+    })
+    std.sync.Shared.release_mutex(move o)
+    Result<OAuthStatus, EngineError>.Ok(out)
+}
+
+pub fn oauth_clear(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
+    let o = oauth_of(inner)
+    std.sync.Shared.with_mutex<OAuthShared, ()>(o, |mut s: OAuthShared| -> () {
+        s.code = ""
+        s.error = ""
+    })
+    std.sync.Shared.release_mutex(move o)
+    Result<(), EngineError>.Ok(())
+}
+
+priv fn poll_oauth_listener(inner: std.sync.Shared<EngineRuntime>) needs { std.sys.Net } {
+    let o = oauth_of(inner)
+    let raw = std.sync.Shared.with_mutex<OAuthShared, i64>(o, |mut s: OAuthShared| -> i64 {
+        let r = s.listener_raw
+        s.listener_raw = 0i64
+        r
+    })
+    if raw == 0i64 {
+        std.sync.Shared.release_mutex(move o)
+        return
+    }
+    let listener = std.os.from_raw(raw.to_i32())
+    let keep = true
+    while keep {
+        let accept_res = try std.sys.Net.accept_nonblocking(listener)
+        let conn = match accept_res {
+            .Ok(fd) => fd
+            .Err(err) => {
+                let _ = err
+                keep = false
+                break
+            }
+        }
+        std.sys.Net.set_nonblocking(conn, false) catch { err => { let _ = err } }
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(conn, mut buf) catch { err => { let _ = err; 0u64 } }
+        let text = std.bytes.to_str(buf.view_of()) ?? ""
+        let path = request_path(text)
+        let body = handle_oauth_callback(o, path)
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let out_bytes = std.bytes.of_str(resp)
+        std.sys.Net.send(conn, out_bytes) catch { err => { let _ = err } }
+        std.sys.Net.shutdown_write(conn) catch { err => { let _ = err } }
+        std.sys.Net.close_quiet(move conn)
+    }
+    let raw2 = std.os.into_raw(listener)
+    std.sync.Shared.with_mutex<OAuthShared, ()>(o, |mut s: OAuthShared| -> () { s.listener_raw = raw2.to_i64() })
+    std.sync.Shared.release_mutex(move o)
+}
+
+priv fn request_path(request: str) -> str {
+    let lines = request.lines()
+    if lines.len() == 0 { return "/" }
+    let first = lines[0]
+    let parts = first.split(" ")
+    if parts.len() >= 2 { parts[1].clone() } else { "/" }
+}
+
+priv fn handle_oauth_callback(o: std.sync.Shared<std.sync.Mutex<OAuthShared>>, path: str) -> str {
+    let parts = path.split("?")
+    let query = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let code = ""
+    let error = ""
+    for pair in query.split("&") {
+        let eq_opt: Option<u64> = try { Option.Some(pair.find("=")?) } catch { std.NotFound { .. } => Option.None }
+        if eq_opt is .Some(pos) {
+            let key = pair[..pos]
+            let value = pair[pos + 1u64..]
+            if key == "code" {
+                code = percent_decode(value)
+            } else if key == "error" {
+                error = percent_decode(value)
+            }
+        }
+    }
+    if code.len() > 0 {
+        std.sync.Shared.with_mutex<OAuthShared, ()>(o, |mut s: OAuthShared| -> () {
+            s.code = code.clone()
+            s.error = ""
+        })
+        return "<!doctype html><html><body style='font-family:-apple-system,sans-serif;background:#121212;color:#eee;text-align:center;padding-top:80px'><h2>Spotify connected</h2><p>You can close this tab and return to Corti.</p></body></html>"
+    }
+    if error.len() > 0 {
+        std.sync.Shared.with_mutex<OAuthShared, ()>(o, |mut s: OAuthShared| -> () {
+            s.error = error.clone()
+            s.code = ""
+        })
+        return "<!doctype html><html><body style='font-family:-apple-system,sans-serif;background:#121212;color:#eee;text-align:center;padding-top:80px'><h2>Spotify connection failed</h2><p>You can close this tab and try again from Corti.</p></body></html>"
+    }
+    "<!doctype html><html><body style='font-family:-apple-system,sans-serif;background:#121212;color:#eee;text-align:center;padding-top:80px'><h2>Waiting for Spotify…</h2><p>Finish approving access in your Spotify tab.</p></body></html>"
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { b - 48u8 }
+    else if b >= 65u8 && b <= 70u8 { b - 55u8 }
+    else if b >= 97u8 && b <= 102u8 { b - 87u8 }
+    else { 255u8 }
+}
+
+pub fn percent_decode(input: str) -> str {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 37u8 && i + 2u64 < input.len() {
+            let hi = hex_val(input.byte(i + 1u64))
+            let lo = hex_val(input.byte(i + 2u64))
+            if hi < 16u8 && lo < 16u8 {
+                out.push((hi << 4u8) | lo)
+                i += 3u64
+                continue
+            }
+        }
+        if b == 43u8 { out.push(32u8) } else { out.push(b) }
+        i += 1u64
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Soloist child process and WebSocket worker
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum SessionEnd { Restart, Shutdown, Closed, Lost }
+
+const SOLOIST_DOWNLOAD_URL: str = "https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates"
+const SOLOIST_KEY_URL: str = "https://developer.spotify.com/dashboard/soloist"
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn missing_msg(bin: str, detail: str) -> str {
+    "Soloist was not found at `${bin}` (${detail}). Download the Apple Silicon Mac build from ${SOLOIST_DOWNLOAD_URL} and either put `soloist` on your PATH or set soloist_path in ~/.config/corti/config."
+}
+
+priv fn key_hint(msg: str) -> str {
+    if msg.contains("API key") {
+        "${msg} Generate a key at ${SOLOIST_KEY_URL} and add soloist_api_key=<key> to ~/.config/corti/config (or export SOLOIST_API_KEY), then restart Corti."
+    } else {
+        msg.clone()
+    }
+}
+
+priv fn last_log_line(log_file: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(log_file) ?? ""
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = lines[i].trim()
+        if line.len() > 0 { return line.clone() }
+    }
+    ""
+}
+
+priv fn parse_expiry_days(line: str) -> u64 {
+    let marker = "client expires in "
+    let pos: Option<u64> = try { Option.Some(line.find(marker)?) } catch { std.NotFound { .. } => Option.None }
+    if pos is .Some(at) {
+        let start = at + marker.len()
+        let digits: str = ""
+        let j = start
+        while j < line.len() {
+            let b = line.byte(j)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push(line[j..j + 1u64])
+                j += 1u64
+            } else {
+                break
+            }
+        }
+        if digits.len() > 0 {
+            return std.num.parse_u64(digits) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn expiry_from_log(log_file: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(log_file) ?? ""
+    let days = 0u64
+    for line in text.lines() {
+        let d = parse_expiry_days(line)
+        if d > 0u64 { days = d }
+    }
+    days
+}
+
+priv fn set_fatal(state: std.sync.Shared<std.sync.Mutex<EngineShared>>, msg: str) {
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+        s.auth = "error"
+        s.error = msg.clone()
+    })
+}
+
+priv fn reset_session(state: std.sync.Shared<std.sync.Mutex<EngineShared>>, cfg: Config) {
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+        s.auth = "connecting"
+        s.error = ""
+        s.playback = "stopped"
+        s.uri = ""
+        s.name = ""
+        s.artist = ""
+        s.album = ""
+        s.duration_ms = 0
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = 0
+        s.pos_speed = 0.0
+        s.art_url = ""
+        s.soloist_expiry_days = 0
+        s.device = if cfg.soloist_device.len() > 0 { cfg.soloist_device.clone() } else { "Corti" }
+    })
+}
+
+priv fn abort_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+    let pid = std.sys.IoChild.pid(child)
+    std.sys.Process.kill(pid.to_u64(), 15i32) catch { err => { let _ = err } }
+    std.time.sleep(std.time.millis(80))
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn ws_send(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    let res: Result<(), http.WsConnError> = try {
+        ws.send_text(text, deadline)?
+        Result<(), http.WsConnError>.Ok(())
+    } catch {
+        err => Result<(), http.WsConnError>.Err(err)
+    }
+    match res {
+        .Ok(_) => true
         .Err(_) => false
     }
 }
 
-priv fn fetch_status(base: str) -> Result<Status, EngineError> needs { std.sys.Host, http.HostLookup } {
-    let req = http.ClientRequest.get("$base/status").with_timeout(http.ClientTimeout { connect_ms: 800, headers_ms: 1_500, total_ms: 3_000, idle_ms: 1_500 })
-    let resp = match local_execute(req) {
-        .Ok(r) => r
-        .Err(e) => return .Err(move e)
-    }
-    if resp.status != 200u16 {
-        return .Err(EngineError { message: "The player engine answered ${resp.status}." })
-    }
-    let st: Status = std.json.decode_bytes<Status>(resp.body.view_of()) catch {
-        err => { let _ = err; return .Err(EngineError { message: "The player engine sent a response Corti could not read." }) }
-    }
-    .Ok(move st)
+priv fn send_cmd_json(mut ws: http.WsConn, command: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let text = "{\"type\":\"command\",\"command\":\"${command}\"}"
+    ws_send(mut ws, text)
 }
 
-/// The engine reads the request body as JSON without checking Content-Type, so no header is needed.
-priv fn post_command(base: str, path: str, body: str) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let req = http.ClientRequest.post("$base$path").with_timeout(http.ClientTimeout { connect_ms: 800, headers_ms: 2_000, total_ms: 4_000, idle_ms: 2_000 })
-    if body.len() > 0 { req = req.with_text_body(body) }
-    let resp = match local_execute(req) {
-        .Ok(r) => r
-        .Err(e) => return .Err(move e)
-    }
-    let reply: Reply = std.json.decode_bytes<Reply>(resp.body.view_of()) catch {
-        err => { let _ = err; return .Err(EngineError { message: "The player engine sent a response Corti could not read." }) }
-    }
-    if !reply.ok {
-        return .Err(EngineError { message: if reply.error.len() > 0 { reply.error } else { "The player engine refused the request." } })
-    }
-    .Ok(())
+priv fn send_deterministic(mut ws: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_shuffle\",\"enabled\":false}")
+    let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":false}")
+    let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":false}")
 }
 
-/// Finds the engine binary: `cfg.engine_bin`, then beside the running Corti binary, then the
-/// default Cargo output paths relative to the working directory.
-priv fn find_bin(cfg: Config) -> Option<str> needs { std.sys.Host } {
-    if cfg.engine_bin.len() > 0 {
-        if std.sys.Fs.exists(cfg.engine_bin) ?? false { return .Some(cfg.engine_bin.clone()) }
-        return .None
-    }
-    let candidates: Vec<str> = []
-    candidates.push("engine/target/release/corti-engine")
-    candidates.push("engine/target/debug/corti-engine")
-    for c in candidates {
-        if std.sys.Fs.exists(c) ?? false { return .Some(c.clone()) }
-    }
-    let exe = std.sys.Process.self_path() ?? ""
-    if exe.len() > 0 {
-        let dir = std.path.parent(exe) ?? ""
-        if dir.len() > 0 {
-            let beside = std.path.join(dir, "corti-engine")
-            if std.sys.Fs.exists(beside) ?? false { return .Some(move beside) }
+priv fn playback_of(status: str) -> str {
+    if status == "playing" || status == "buffering" { "playing" }
+    else if status == "paused" { "paused" }
+    else { "stopped" }
+}
+
+// ---- JSON cursor helpers ----
+
+priv fn c_str(c: std.json.Cursor, key: str) -> str {
+    let v: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => Option.None }
+    v ?? ""
+}
+
+priv fn c_u64(c: std.json.Cursor, key: str) -> u64 {
+    let v: Option<u64> = try { c.opt_u64(key)? } catch { std.json.Bad { .. } => Option.None }
+    v ?? 0u64
+}
+
+priv fn c_f64(c: std.json.Cursor, key: str) -> f64 {
+    let v: Option<f64> = try { c.opt_f64(key)? } catch { std.json.Bad { .. } => Option.None }
+    v ?? 0.0
+}
+
+priv fn c_bool_opt(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn c_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.opt_field(key)? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn entity_name(entity: std.json.Cursor) -> str {
+    if c_field(entity, "decorations") is .Some(dec) {
+        if c_field(dec, "identity") is .Some(ident) {
+            return c_str(ident, "name")
         }
     }
-    .None
+    ""
 }
 
-const ENGINE_MISSING: str = "The player engine (corti-engine) was not found. Build it with `cargo build --release --manifest-path engine/Cargo.toml` or set CORTI_ENGINE."
+priv fn cover_art_url(decorations: std.json.Cursor) -> str {
+    if c_field(decorations, "visual_identity") is .Some(vis) {
+        if c_field(vis, "cover") is .Some(cover_cursor) {
+            let it = cover_cursor
+            let first = ""
+            let small = ""
+            let more = true
+            while more {
+                let elem_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+                match move elem_opt {
+                    .Some(entry) => {
+                        let url = c_str(entry, "url")
+                        if url.len() > 0 {
+                            if first.len() == 0 { first = url.clone() }
+                            if c_str(entry, "size") == "small" && small.len() == 0 { small = url.clone() }
+                        }
+                    }
+                    .None => more = false
+                }
+            }
+            if small.len() > 0 { return small }
+            return first
+        }
+    }
+    ""
+}
 
-/// Returns the engine's base URL, starting the engine if it is not already running.
-priv fn ensure(cfg: Config) -> Result<str, EngineError> needs { std.sys.Host, http.HostLookup } {
-    let saved = std.sys.Fs.read_text(cfg.port_file) ?? ""
-    if saved.trim().len() > 0 {
-        let base = parse_base(saved)
-        if probe(base) { return .Ok(move base) }
+/// Reads a Soloist entity (see its WebSocket API docs) into the shared track fields.
+priv fn track_from_entity(item: std.json.Cursor) -> EngineShared {
+    let uri = c_str(item, "uri")
+    let name = entity_name(item)
+    let artist = ""
+    let album = ""
+    let duration_ms = 0u64
+    let art = ""
+    if c_field(item, "decorations") is .Some(dec) {
+        if c_field(dec, "creators") is .Some(creators_cursor) {
+            let it = creators_cursor
+            let more = true
+            while more {
+                let elem_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => Option.None }
+                match move elem_opt {
+                    .Some(creator) => {
+                        if c_field(creator, "entity") is .Some(ent) {
+                            let ename = entity_name(ent)
+                            if ename.len() > 0 {
+                                if artist.len() > 0 { artist.push(", ") }
+                                artist.push(ename)
+                            }
+                        }
+                    }
+                    .None => more = false
+                }
+            }
+        }
+        if c_field(dec, "parent") is .Some(parent) {
+            if c_field(parent, "entity") is .Some(album_ent) {
+                album = entity_name(album_ent)
+            }
+        }
+        if c_field(dec, "playback") is .Some(pb) {
+            duration_ms = c_u64(pb, "duration_ms")
+        }
+        art = cover_art_url(dec)
     }
-    let bin = match find_bin(cfg) {
-        .Some(b) => b
-        .None => return .Err(EngineError { message: ENGINE_MISSING })
+    EngineShared {
+        uri
+        name
+        artist
+        album
+        duration_ms
+        art_url: art
     }
-    std.sys.Fs.make_dir_all(cfg.cache_dir) catch {
-        err => { let _ = err; return .Err(EngineError { message: "Could not create ${cfg.cache_dir}." }) }
+}
+
+priv fn apply_position(mut s: EngineShared, pos_cursor: std.json.Cursor, now: u64) {
+    let pos_ms = c_u64(pos_cursor, "position_ms")
+    let speed = c_f64(pos_cursor, "speed")
+    s.pos_anchor_ms = pos_ms
+    s.pos_anchor_ns = now
+    s.pos_speed = speed
+}
+
+priv fn handle_soloist_event(text: str, state: std.sync.Shared<std.sync.Mutex<EngineShared>>, now: u64) {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind = c_str(root, "type")
+    if kind == "auth_state" || kind == "device_changed" {
+        let logged = c_bool_opt(root, "logged_in")
+        if logged is .Some(v) {
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+                if v {
+                    s.auth = "ready"
+                    s.error = ""
+                } else if s.auth != "error" {
+                    s.auth = "needs_login"
+                }
+            })
+        }
+    } else if kind == "playback_state" {
+        let status = c_str(root, "status")
+        let p = playback_of(status)
+        let item_opt = c_field(root, "item")
+        let pos_opt = c_field(root, "position")
+        let vol_opt: Option<u64> = try { root.opt_u64("volume")? } catch { std.json.Bad { .. } => Option.None }
+        let mut_track = EngineShared {}
+        if item_opt is .Some(item) {
+            mut_track = track_from_entity(item)
+        }
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            s.playback = p.clone()
+            if mut_track.uri.len() > 0 {
+                let stale = s.uri.len() == 0 || s.uri != mut_track.uri
+                if stale || s.name.len() == 0 {
+                    s.uri = mut_track.uri.clone()
+                    s.name = mut_track.name.clone()
+                    s.artist = mut_track.artist.clone()
+                    s.album = mut_track.album.clone()
+                    s.duration_ms = mut_track.duration_ms
+                    s.art_url = mut_track.art_url.clone()
+                }
+            }
+            if pos_opt is .Some(pos) {
+                apply_position(mut s, pos, now)
+            }
+            if vol_opt is .Some(vol) {
+                s.volume = clamp_u64(vol, 100u64)
+            }
+        })
+    } else if kind == "volume_changed" {
+        let vol_opt: Option<u64> = try { root.opt_u64("volume")? } catch { std.json.Bad { .. } => Option.None }
+        if vol_opt is .Some(vol) {
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.volume = clamp_u64(vol, 100u64) })
+        }
+    } else if kind == "track_changed" {
+        if c_field(root, "item") is .Some(item) {
+            let tr = track_from_entity(item)
+            if tr.uri.len() > 0 {
+                std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+                    let changed = s.uri.len() == 0 || s.uri != tr.uri
+                    s.uri = tr.uri.clone()
+                    s.name = tr.name.clone()
+                    s.artist = tr.artist.clone()
+                    s.album = tr.album.clone()
+                    s.duration_ms = tr.duration_ms
+                    s.art_url = tr.art_url.clone()
+                    if changed {
+                        s.pos_anchor_ms = 0
+                        s.pos_anchor_ns = now
+                        s.pos_speed = 0.0
+                    }
+                })
+            }
+        }
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.error = "" })
+    } else if kind == "playback_changed" {
+        let status = c_str(root, "status")
+        let p = playback_of(status)
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            s.playback = p.clone()
+            if p == "playing" {
+                s.error = ""
+            } else if p == "paused" {
+                let cur = position_now(s, now)
+                s.pos_anchor_ms = cur
+                s.pos_anchor_ns = now
+                s.pos_speed = 0.0
+            }
+        })
+    } else if kind == "position_sync" {
+        if c_field(root, "position") is .Some(pos) {
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { apply_position(mut s, pos, now) })
+        }
+    } else if kind == "error" {
+        let message = c_str(root, "message")
+        if message.len() > 0 {
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.error = "Soloist: ${message}" })
+        }
     }
-    std.sys.Fs.remove(cfg.port_file) catch { err => { let _ = err } }
-    let cmd = std.sys.command(bin)
-    cmd.args.push("--port-file")
-    cmd.args.push(cfg.port_file.clone())
-    cmd.args.push("--cache-dir")
-    cmd.args.push(cfg.cache_dir.clone())
-    if cfg.log_file.len() > 0 {
-        cmd.args.push("--log-file")
-        cmd.args.push(cfg.log_file.clone())
+}
+
+priv fn split_uris(payload: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in payload.split("\n") {
+        if line.len() > 0 { out.push(line.clone()) }
     }
-    if cfg.soloist_path.len() > 0 {
-        cmd.args.push("--soloist-path")
-        cmd.args.push(cfg.soloist_path.clone())
+    out
+}
+
+/// Handles one worker command while connected. Returns an end reason when the session must stop.
+priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.Shared<std.sync.Mutex<EngineShared>>, now: u64) -> Option<SessionEnd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if cmd.kind == 0u8 {
+        let uris = split_uris(cmd.payload)
+        if uris.len() == 0 { return Option.None }
+        let start = if cmd.start < uris.len() { cmd.start } else { uris.len() - 1u64 }
+        let uri = uris[start].clone()
+        send_deterministic(mut ws)
+        let _ = send_cmd_json(mut ws, "activate")
+        let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"play\",\"uri\":\"${uri}\"}")
+        let j = start + 1u64
+        while j < uris.len() {
+            let next_uri = uris[j].clone()
+            let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"add_to_queue\",\"uri\":\"${next_uri}\"}")
+            j += 1u64
+        }
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            s.error = ""
+            s.uri = uri.clone()
+            s.name = ""
+            s.artist = ""
+            s.album = ""
+            s.duration_ms = 0
+            s.art_url = ""
+            s.playback = "playing"
+            s.pos_anchor_ms = 0
+            s.pos_anchor_ns = now
+            s.pos_speed = 0.0
+        })
+    } else if cmd.kind == 1u8 {
+        // toggle
+        let playing = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.playback == "playing" })
+        if playing {
+            let _ = send_cmd_json(mut ws, "pause")
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+                let cur = position_now(s, now)
+                s.playback = "paused"
+                s.pos_anchor_ms = cur
+                s.pos_anchor_ns = now
+                s.pos_speed = 0.0
+            })
+        } else {
+            let _ = send_cmd_json(mut ws, "activate")
+            let _ = send_cmd_json(mut ws, "play")
+            let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
+            if has_track {
+                std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+                    s.playback = "playing"
+                    s.pos_anchor_ns = now
+                    s.pos_speed = 1.0
+                })
+            }
+        }
+    } else if cmd.kind == 2u8 {
+        let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
+        if has_track { let _ = send_cmd_json(mut ws, "skip_next") }
+    } else if cmd.kind == 3u8 {
+        let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
+        if has_track { let _ = send_cmd_json(mut ws, "skip_prev") }
+    } else if cmd.kind == 4u8 {
+        let _ = send_cmd_json(mut ws, "pause")
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.playback = "paused" })
+    } else if cmd.kind == 5u8 {
+        let _ = send_cmd_json(mut ws, "activate")
+        let _ = send_cmd_json(mut ws, "play")
+        let has_track = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.uri.len() > 0 })
+        if has_track {
+            std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.playback = "playing" })
+        }
+    } else if cmd.kind == 6u8 {
+        let _ = send_cmd_json(mut ws, "pause")
+        let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"seek\",\"position_ms\":0}")
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            s.playback = "stopped"
+            s.pos_anchor_ms = 0
+            s.pos_anchor_ns = now
+            s.pos_speed = 0.0
+        })
+    } else if cmd.kind == 7u8 {
+        let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"seek\",\"position_ms\":${cmd.value}}")
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            s.pos_anchor_ms = cmd.value
+            s.pos_anchor_ns = now
+            s.pos_speed = if s.playback == "playing" { 1.0 } else { 0.0 }
+        })
+    } else if cmd.kind == 8u8 {
+        let vol = clamp_u64(cmd.value, 100u64)
+        let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_volume\",\"volume\":${vol}}")
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.volume = vol })
+    } else if cmd.kind == 9u8 {
+        let _ = send_cmd_json(mut ws, "get_auth_state")
+    } else if cmd.kind == 10u8 {
+        return Option.Some(SessionEnd.Shutdown)
+    } else if cmd.kind == 11u8 {
+        return Option.Some(SessionEnd.Restart)
     }
-    if cfg.soloist_api_key.len() > 0 {
-        cmd.args.push("--soloist-api-key")
-        cmd.args.push(cfg.soloist_api_key.clone())
+    Option.None
+}
+
+priv fn connect_ws(ws_url: str) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let tries = 0u64
+    while tries < 30u64 {
+        let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+        let res: Result<http.WsConn, http.WsConnError> = try {
+            Result<http.WsConn, http.WsConnError>.Ok(http.WsConn.connect(ws_url, [], Option.None, cfg)?)
+        } catch {
+            err => Result<http.WsConn, http.WsConnError>.Err(err)
+        }
+        match move res {
+            .Ok(c) => return Option.Some(move c)
+            .Err(err) => {
+                let _ = err
+                std.time.sleep(std.time.millis(100))
+                tries += 1u64
+            }
+        }
     }
-    if cfg.soloist_device.len() > 0 {
-        cmd.args.push("--soloist-device-name")
-        cmd.args.push(cfg.soloist_device.clone())
+    Option.None
+}
+
+pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, move inner: std.sync.Shared<EngineRuntime>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let state = state_of(inner)
+    let alive = true
+    let immediate = false
+    while alive {
+        if immediate {
+            immediate = false
+            let end = run_session(rx, cfg_cell, state)
+            match end {
+                .Restart => immediate = true
+                .Shutdown | .Closed => alive = false
+                .Lost => {}
+            }
+        } else {
+            let cmd_opt: Option<EngineCmd> = match rx.try_recv() {
+                .Ok(c) => Option.Some(c)
+                .Err(_) => Option.None
+            }
+            let closed = std.sync.Channel.is_closed(rx)
+            if cmd_opt is .Some(cmd) {
+                if cmd.kind == 10u8 {
+                    alive = false
+                } else if cmd.kind == 12u8 || cmd.kind == 11u8 {
+                    let started = std.sync.Shared.with_mutex<EngineShared, bool>(state, |mut s: EngineShared| -> bool { s.started })
+                    if started || cmd.kind == 12u8 {
+                        immediate = true
+                    }
+                }
+            } else if closed {
+                alive = false
+            } else {
+                std.time.sleep(std.time.millis(20))
+            }
+        }
     }
-    let options = std.sys.SpawnOptions {
+    std.sync.Shared.release_mutex(move cfg_cell)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move oauth_of(inner))
+    std.sync.Shared.release_with(move inner) { move r =>
+        std.sync.Sink.release(move r.tx)
+        std.sync.Shared.release_mutex(move r.state)
+        std.sync.Shared.release_mutex(move r.oauth)
+    }
+}
+
+priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, state: std.sync.Shared<std.sync.Mutex<EngineShared>>) -> SessionEnd needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let cfg = cfg_of(cfg_cell)
+    reset_session(state, cfg)
+    let data_dir = std.path.join(cfg.cache_dir, "soloist")
+    let soloist_cache = std.path.join(cfg.cache_dir, "soloist-cache")
+    let log_file = if cfg.log_file.len() > 0 { cfg.log_file.clone() } else { std.path.join(cfg.cache_dir, "soloist.log") }
+
+    // Preflight: fail fast with setup instructions when the binary is missing.
+    let vcmd = std.sys.command(cfg.soloist_path)
+    vcmd.args.push("--version")
+    let vres = std.sys.Process.run_status(vcmd) catch {
+        err => {
+            let _ = err
+            set_fatal(state, missing_msg(cfg.soloist_path, "could not run it"))
+            return SessionEnd.Lost
+        }
+    }
+    if !exit_ok(vres.status) {
+        set_fatal(state, "Soloist at `${cfg.soloist_path}` did not run. Download a current build from ${SOLOIST_DOWNLOAD_URL}.")
+        return SessionEnd.Lost
+    }
+    let version = vres.stdout.trim().clone()
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.soloist_version = version.clone() })
+
+    let mk1 = try std.sys.Fs.make_dir_all(data_dir)
+    match mk1 {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = err
+            set_fatal(state, "Could not create ${data_dir}.")
+            return SessionEnd.Lost
+        }
+    }
+    let mk2 = try std.sys.Fs.make_dir_all(soloist_cache)
+    match mk2 {
+        .Ok(_) => {}
+        .Err(err) => {
+            let _ = err
+            set_fatal(state, "Could not create ${soloist_cache}.")
+            return SessionEnd.Lost
+        }
+    }
+
+    if cfg.soloist_api_key.trim().len() > 0 {
+        let kcmd = std.sys.command(cfg.soloist_path)
+        kcmd.args.push("setup-api-key")
+        kcmd.args.push("--data-dir")
+        kcmd.args.push(data_dir.clone())
+        let kchild_res = try std.sys.spawn_stdin(kcmd)
+        let kchild = match kchild_res {
+            .Ok(c) => c
+            .Err(err) => {
+                let _ = err
+                set_fatal(state, missing_msg(cfg.soloist_path, "could not run it"))
+                return SessionEnd.Lost
+            }
+        }
+        let key_text = "${cfg.soloist_api_key.trim()}\n"
+        let key_bytes = std.bytes.of_str(key_text)
+        let wrote = try kchild.write_all(key_bytes)
+        match wrote {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.PipeChild.abort(move kchild)
+                set_fatal(state, "Could not save the Soloist API key.")
+                return SessionEnd.Lost
+            }
+        }
+        kchild.close_stdin()
+        let kout_res = try kchild.close()
+        let kout = match kout_res {
+            .Ok(o) => o
+            .Err(err) => {
+                let _ = err
+                set_fatal(state, "Could not save the Soloist API key.")
+                return SessionEnd.Lost
+            }
+        }
+        if !exit_ok(kout.status) {
+            let detail = kout.stderr.trim()
+            let msg = if detail.len() > 0 { detail.clone() } else { "soloist setup-api-key failed" }
+            set_fatal(state, "Could not save the Soloist API key: ${msg}")
+            return SessionEnd.Lost
+        }
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.soloist_key_saved = true })
+    }
+
+    let ws_addr_file = std.path.join(data_dir, "ws.addr")
+    let ws_port_file = std.path.join(data_dir, "ws.port")
+    std.sys.Fs.remove(ws_addr_file) catch { err => { let _ = err } }
+    std.sys.Fs.remove(ws_port_file) catch { err => { let _ = err } }
+
+    // Spawn Soloist with its output appended to the log file.
+    let scmd = std.sys.command(cfg.soloist_path)
+    let device = if cfg.soloist_device.trim().len() > 0 { cfg.soloist_device.trim().clone() } else { "Corti" }
+    scmd.args.push("--device-name")
+    scmd.args.push(device)
+    scmd.args.push("--integrator-name")
+    scmd.args.push("corti")
+    scmd.args.push("--data-dir")
+    scmd.args.push(data_dir.clone())
+    scmd.args.push("--cache-dir")
+    scmd.args.push(soloist_cache.clone())
+    scmd.args.push("--cache-size")
+    scmd.args.push("2048")
+    scmd.args.push("--ws")
+    scmd.args.push("127.0.0.1:0")
+    let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null
-        stdout: std.sys.Stream.Null
-        stderr: std.sys.Stream.Null
+        stdout: std.sys.Stream.File { path: log_file.clone(), append: true }
+        stderr: std.sys.Stream.File { path: log_file.clone(), append: true }
         own_group: true
         reset_sigpipe: true
-        detached: true
+        detached: false
     }
-    let child = std.sys.spawn_io(cmd, options) catch {
-        err => { let _ = err; return .Err(EngineError { message: "Could not start the player engine at $bin." }) }
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_pid) => {}
-        .Err(detach) => {
-            let std.sys.IoDetachError { child, error } = detach
-            let _ = error
-            std.sys.IoChild.abort(move child)
-            return .Err(EngineError { message: "Could not detach the player engine." })
+    let child_res = try std.sys.spawn_io(scmd, opts)
+    let child = match child_res {
+        .Ok(c) => c
+        .Err(err) => {
+            let _ = err
+            set_fatal(state, missing_msg(cfg.soloist_path, "could not run it"))
+            return SessionEnd.Lost
         }
     }
-    let waited: u64 = 0
-    while waited < 8_000_000_000u64 {
-        let text = std.sys.Fs.read_text(cfg.port_file) ?? ""
-        if text.trim().len() > 0 {
-            let base = parse_base(text)
-            if probe(base) { return .Ok(move base) }
+
+    // Wait for Soloist to write its WebSocket address and port files.
+    let ws_url = ""
+    let waited = 0u64
+    while waited < 10_000_000_000u64 {
+        let exited: Option<std.sys.Exit> = child.try_wait() catch { err => { let _ = err; Option.None } }
+        if exited is .Some(exit) {
+            let last = last_log_line(log_file)
+            let msg = if last.len() > 0 { "Soloist exited (${exit}): ${last}" } else { "Soloist exited (${exit}) before opening its WebSocket API.".clone() }
+            set_fatal(state, key_hint(msg))
+            abort_child(move child)
+            return SessionEnd.Lost
         }
-        std.time.sleep(std.time.millis(60))
-        waited += 60_000_000u64
+        let addr = std.sys.Fs.read_text(ws_addr_file) ?? ""
+        let port = std.sys.Fs.read_text(ws_port_file) ?? ""
+        let a = addr.trim()
+        let p = port.trim()
+        if a.len() > 0 && p.len() > 0 {
+            ws_url = "ws://${a}:${p}"
+            break
+        }
+        std.time.sleep(std.time.millis(200))
+        waited += 200_000_000u64
     }
-    .Err(EngineError { message: "The player engine did not start. See ${cfg.log_file}." })
-}
+    if ws_url.len() == 0 {
+        let last = last_log_line(log_file)
+        abort_child(move child)
+        set_fatal(state, key_hint("Soloist did not open its local WebSocket API within 10s. ${last}"))
+        return SessionEnd.Lost
+    }
 
-/// True when an engine answering on `cfg.port_file` is already running.
-pub fn is_live(cfg: Config) -> bool needs { std.sys.Host, http.HostLookup } {
-    let saved = std.sys.Fs.read_text(cfg.port_file) ?? ""
-    if saved.trim().len() == 0 { return false }
-    probe(parse_base(saved))
-}
+    let conn_opt = connect_ws(ws_url)
+    let conn = match conn_opt {
+        .Some(c) => c
+        .None => {
+            abort_child(move child)
+            set_fatal(state, "Could not connect to Soloist's WebSocket API at ${ws_url}.")
+            return SessionEnd.Lost
+        }
+    }
+    let expiry = expiry_from_log(log_file)
+    std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+        s.soloist_key_saved = true
+        s.soloist_expiry_days = expiry
+    })
 
-pub fn status(cfg: Config) -> Result<Status, EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    fetch_status(base)
-}
+    let _ = send_cmd_json(mut conn, "get_auth_state")
+    send_deterministic(mut conn)
 
-/// Arms the engine's OAuth redirect listener on `port` (127.0.0.1) and clears any stale code.
-pub fn oauth_arm(cfg: Config, port: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
+    let end = SessionEnd.Lost
+    let running = true
+    while running {
+        // Drain queued commands.
+        let draining = true
+        while draining {
+            let cmd_opt: Option<EngineCmd> = match rx.try_recv() {
+                .Ok(c) => Option.Some(c)
+                .Err(_) => Option.None
+            }
+            let closed = std.sync.Channel.is_closed(rx)
+            if cmd_opt is .Some(cmd) {
+                let now = now_ns()
+                let step = handle_worker_cmd(cmd, mut conn, state, now)
+                if step is .Some(kind) {
+                    end = kind
+                    running = false
+                    draining = false
+                }
+            } else {
+                if closed {
+                    end = SessionEnd.Closed
+                    running = false
+                }
+                draining = false
+            }
+        }
+        if !running { break }
+        let deadline = now_ns() + 20_000_000u64
+        let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            Result<Option<http.WsEvent>, http.WsConnError>.Ok(conn.next_event(deadline)?)
+        } catch {
+            err => Result<Option<http.WsEvent>, http.WsConnError>.Err(err)
+        }
+        let do_event = true
+        match move ev_res {
+            .Ok(ev_opt) => {
+                match move ev_opt {
+                    .Some(ev) => {
+                        match move ev {
+                            .Message(msg) => {
+                                match move msg {
+                                    .Text(text) => handle_soloist_event(text, state, now_ns())
+                                    .Binary(_) => {}
+                                }
+                            }
+                            .Closed(_) => {
+                                end = SessionEnd.Lost
+                                running = false
+                            }
+                            _ => {}
+                        }
+                    }
+                    .None => {
+                        end = SessionEnd.Lost
+                        running = false
+                    }
+                }
+            }
+            .Err(err) => {
+                let timed_out = err is http.WsConnError.Transport { .. }
+                let _ = timed_out
+                match move err {
+                    .Transport(http.FetchError.Timeout { .. }) => {}
+                    _ => {
+                        end = SessionEnd.Lost
+                        running = false
+                    }
+                }
+            }
+        }
+        let _ = do_event
     }
-    let body = std.json.encode(ArmBody { port })
-    post_command(base, "/oauth/arm", body)
-}
 
-/// Reads the OAuth callback status (captured code / error) from the engine.
-pub fn oauth_result(cfg: Config) -> Result<OAuthStatus, EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
+    if end is .Restart || end is .Shutdown {
+        let _ = send_cmd_json(mut conn, "deactivate")
+        std.time.sleep(std.time.millis(20))
     }
-    let req = http.ClientRequest.get("$base/oauth/result").with_timeout(http.ClientTimeout { connect_ms: 800, headers_ms: 1_500, total_ms: 3_000, idle_ms: 1_500 })
-    let resp = match local_execute(req) {
-        .Ok(r) => r
-        .Err(e) => return .Err(move e)
+    if end is .Lost {
+        http.WsConn.abort(move conn)
+    } else {
+        http.WsConn.close(move conn, http.WsClose.normal(), 300u64)
     }
-    if resp.status != 200u16 {
-        return .Err(EngineError { message: "The player engine answered ${resp.status}." })
+    stop_child(move child)
+    if end is .Lost {
+        let auth = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.auth.clone() })
+        if auth != "error" {
+            let last = last_log_line(log_file)
+            let msg = key_hint("Soloist disconnected unexpectedly. ${last} Restart Corti to reconnect.")
+            set_fatal(state, msg)
+        }
     }
-    let st: OAuthStatus = std.json.decode_bytes<OAuthStatus>(resp.body.view_of()) catch {
-        err => { let _ = err; return .Err(EngineError { message: "The player engine sent a response Corti could not read." }) }
-    }
-    .Ok(move st)
-}
-
-/// Clears any captured OAuth code/error on the engine.
-pub fn oauth_clear(cfg: Config) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    post_command(base, "/oauth/clear", "")
-}
-
-/// Asks the engine to re-check the Soloist session; sign-in itself happens when the user picks
-/// the Corti device in Spotify's device picker, and the returning status reflects it.
-pub fn login(cfg: Config) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    post_command(base, "/login", "")
-}
-
-/// Plays `uris[start]` and remembers the whole list as the queue for next/previous.
-pub fn play(cfg: Config, uris: Vec<str>, start: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    let body = std.json.encode(PlayBody { uris: uris.clone(), start })
-    post_command(base, "/play", body)
-}
-
-/// Seeks playback to `position_ms` within the current track.
-pub fn seek(cfg: Config, position_ms: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    post_command(base, "/seek", std.json.encode(SeekBody { position_ms }))
-}
-
-/// Sets Soloist's output volume (clamped to 0-100 by the engine).
-pub fn set_volume(cfg: Config, volume: u64) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    post_command(base, "/volume", std.json.encode(VolumeBody { volume }))
-}
-
-/// Sends a parameterless command: `toggle`, `next`, `previous`, `pause`, `resume`, `stop`, `shutdown`.
-pub fn control(cfg: Config, command: str) -> Result<(), EngineError> needs { std.sys.Host, http.HostLookup } {
-    let base = match ensure(cfg) {
-        .Ok(b) => b
-        .Err(e) => return .Err(move e)
-    }
-    post_command(base, "/$command", "")
+    end
 }

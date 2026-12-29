@@ -64,9 +64,9 @@ test "unknown engine status strings fall back safely" {
     assert snap.now.state is .Stopped
 }
 
-test "engine address parsing builds a base url" {
-    assert engine.parse_base("127.0.0.1:41234") == "http://127.0.0.1:41234"
-    assert engine.parse_base("  127.0.0.1:41234\n") == "http://127.0.0.1:41234"
-    assert engine.parse_base("http://127.0.0.1:41234") == "http://127.0.0.1:41234"
-    assert engine.parse_base("") == ""
+test "oauth redirect query values are percent-decoded" {
+    assert engine.percent_decode("abc%2Fdef+ghi") == "abc/def ghi"
+    assert engine.percent_decode("plain") == "plain"
+    assert engine.percent_decode("%ZZ") == "%ZZ"
+    assert engine.percent_decode("") == ""
 }

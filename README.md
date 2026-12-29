@@ -1,4 +1,4 @@
-<img src="docs/logo-rounded.png" width="96" alt="Corti">
+<img src="assets/logo-rounded.png" width="96" alt="Corti">
 
 # Corti
 

@@ -52,14 +52,14 @@ pub fn Palette.blood() -> Palette {
     Palette {
         // OpenCode-style neutral chrome: gray titlebar over a black rounded content shell,
         // with the crimson accent reserved for controls/highlights.
-        chrome: ui.Color.from_rgb(0x1b1b1eu32, 1.0)
-        bg: ui.Color.from_rgb(0x0d0d0fu32, 1.0)
-        surface: ui.Color.from_rgb(0x17171au32, 1.0)
+        chrome: ui.Color.from_rgb(0x1a1a1du32, 1.0)
+        bg: ui.Color.from_rgb(0x0b0b0du32, 1.0)
+        surface: ui.Color.from_rgb(0x151518u32, 1.0)
         elevated: ui.Color.from_rgb(0x27272bu32, 1.0)
-        inset: ui.Color.from_rgb(0x0a0a0cu32, 1.0)
-        hover: ui.Color.from_rgb(0x212125u32, 1.0)
-        pressed: ui.Color.from_rgb(0x2c2c31u32, 1.0)
-        line: ui.Color.from_rgb(0x2e2e34u32, 1.0)
+        inset: ui.Color.from_rgb(0x08080au32, 1.0)
+        hover: ui.Color.from_rgb(0x1f1f23u32, 1.0)
+        pressed: ui.Color.from_rgb(0x2b2b31u32, 1.0)
+        line: ui.Color.from_rgb(0x28282eu32, 1.0)
         text: ui.Color.from_rgb(0xf5f5f7u32, 1.0)
         muted: ui.Color.from_rgb(0xa1a1a9u32, 1.0)
         subtle: ui.Color.from_rgb(0x70707au32, 1.0)

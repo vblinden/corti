@@ -116,68 +116,65 @@ priv fn cfg_of(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>) -> co
     std.sync.Shared.with_mutex<corti.engine.Config, corti.engine.Config>(cell, |mut c: corti.engine.Config| -> corti.engine.Config { c.clone() })
 }
 
-/// The real player: corti-engine (Soloist) on its localhost HTTP API. Settings live in the
-/// shared cell (not app state, whose type must stay droppable for the UI scene); the
-/// onboarding wizard reaches it through `Player.reconfigure`.
-pub layer Player.Engine(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>): Player needs { std.sys.Host, std.sys.Env, std.sys.Fs, http.HostLookup } {
+/// The real player: the built-in Blood Soloist driver. Settings live in the shared cell (not
+/// app state, whose type must stay droppable for the UI scene); the onboarding wizard reaches
+/// them through `Player.reconfigure`.
+pub layer Player.Engine(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>, rt: std.sync.Shared<corti.engine.EngineRuntime>): Player needs { std.sys.Host, std.sys.Env, std.sys.Fs, http.HostLookup } {
     fn snapshot() -> Snapshot fails { PlayerError } {
-        let st = corti.engine.status(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+        let st = corti.engine.status(rt)
         snapshot_from_status(move st)
     }
 
     fn login() -> () fails { PlayerError } {
-        corti.engine.login(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+        corti.engine.login(rt) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn oauth_arm(port: u64) -> () fails { PlayerError } {
-        corti.engine.oauth_arm(cfg_of(cell), port) catch { err => fail PlayerError { message: err.message } }
+        corti.engine.oauth_arm(rt, port) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn oauth_poll() -> OAuthPoll fails { PlayerError } {
-        let st = corti.engine.oauth_result(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+        let st = corti.engine.oauth_result(rt) catch { err => fail PlayerError { message: err.message } }
         OAuthPoll { code: st.code, error: st.error }
     }
 
     fn oauth_clear() -> () fails { PlayerError } {
-        corti.engine.oauth_clear(cfg_of(cell)) catch { err => fail PlayerError { message: err.message } }
+        corti.engine.oauth_clear(rt) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn reconfigure() -> () fails { PlayerError } {
         let fresh = corti.engine_config(corti.config_load())
         let current = cfg_of(cell)
         if fresh.soloist_path == current.soloist_path && fresh.soloist_api_key == current.soloist_api_key && fresh.soloist_device == current.soloist_device { return }
-        let live = corti.engine.is_live(current)
-        std.sync.Shared.with_mutex<corti.engine.Config, ()>(cell, |mut stored: corti.engine.Config| -> () { stored = move fresh })
-        if live {
-            corti.engine.control(current, "shutdown") catch { err => { let _ = err } }
-        }
+        std.sync.Shared.with_mutex<corti.engine.Config, ()>(cell, |mut stored: corti.engine.Config| -> () { stored = fresh.clone() })
+        corti.engine.restart(rt) catch { err => { let _ = err } }
     }
 
     fn play_tracks(uris: Vec<str>, start: u64) -> () fails { PlayerError } {
-        corti.engine.play(cfg_of(cell), uris, start) catch { err => fail PlayerError { message: err.message } }
+        corti.engine.play(rt, uris, start) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn toggle() -> () fails { PlayerError } {
-        corti.engine.control(cfg_of(cell), "toggle") catch { err => fail PlayerError { message: err.message } }
+        corti.engine.toggle(rt) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn next() -> () fails { PlayerError } {
-        corti.engine.control(cfg_of(cell), "next") catch { err => fail PlayerError { message: err.message } }
+        corti.engine.next(rt) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn previous() -> () fails { PlayerError } {
-        corti.engine.control(cfg_of(cell), "previous") catch { err => fail PlayerError { message: err.message } }
+        corti.engine.previous(rt) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn seek(position_ms: u64) -> () fails { PlayerError } {
-        corti.engine.seek(cfg_of(cell), position_ms) catch { err => fail PlayerError { message: err.message } }
+        corti.engine.seek(rt, position_ms) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn set_volume(volume: u64) -> () fails { PlayerError } {
-        corti.engine.set_volume(cfg_of(cell), volume) catch { err => fail PlayerError { message: err.message } }
+        corti.engine.set_volume(rt, volume) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn shutdown() -> () fails { PlayerError } {
-        corti.engine.control(cfg_of(cell), "shutdown") catch { err => fail PlayerError { message: err.message } }
+        corti.engine.shutdown(rt) catch { err => fail PlayerError { message: err.message } }
     }
 }

@@ -1411,6 +1411,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 clip_children: true
             })
             v.col("shell", ui.Box { w: .Fill, h: .Fill, style: shell_st, gap: 0.0 }) { mut v =>
+                if !(s.phase is .Welcome) && !(s.phase is .SignIn) { draw_breadcrumb(s, p, mut v) }
                 if s.active_tab is .Some(tab_idx) {
                     if tab_idx < s.tabs.len() {
                         if s.notice.len() > 0 { draw_notice(s, p, mut v) }
@@ -1565,47 +1566,91 @@ priv fn lucide_history(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>)
     })
 }
 
+/// Brand mark used in the titlebar tab and breadcrumb: a red circle with a white note.
+priv fn brand_badge(p: Palette, side: f32, key: str, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    let ic = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: side * 0.58, tint: .Color { color: p.on_accent } }
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bg })
+        v.row("ic", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.icon("i", "music.note", ui.Size { w: side * 0.62, h: side * 0.62 }, ic)
+        }
+    }
+}
+
+/// Muted icon in an inactive tab: search for result tabs, list-music for playlist tabs.
+priv fn tab_kind_icon(kind: u8, tint: ui.Color, key: str, mut v: ui.View<Msg>) {
+    if kind == 1u8 {
+        lucide_playlist(tint, 15.0, key, mut v)
+    } else {
+        let spec = ui.IconSpec { kind: .Symbol, weight: 2u8, pt_size: 13.0, tint: .Color { color: tint } }
+        v.icon(key, "pencil", ui.Size { w: 14.0, h: 14.0 }, spec)
+    }
+}
+
 /// Square icon button for the titlebar. `icon_kind`: 0 search, 1 playlist, 2 history.
 priv fn title_icon_button(p: Palette, key: str, label: str, active: bool, icon_kind: u8, move msg: Msg, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style {
         bg: .Some(if active { p.elevated } else { ui.Color.clear() })
         hover_bg: .Some(if active { p.elevated } else { p.hover })
         pressed_bg: .Some(p.pressed)
-        border_w: if active { 1.0 } else { 0.0 }
-        border: .Some(p.line)
+        border_w: 0.0
         corners: .Rounded
         radius: 6.0
         pad: ui.Insets.zero()
         font: ui.Font.sized(0.0, 0u8)
     })
     let ink = if active { p.text } else { p.muted }
-    v.stack(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
         v.button_box("hit", label, .Fill, .Fill, st, move msg)
         v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
             if icon_kind == 0u8 {
-                lucide_search(ink, 17.0, "i", mut v)
+                lucide_search(ink, 16.0, "i", mut v)
             } else if icon_kind == 1u8 {
-                lucide_playlist(ink, 17.0, "i", mut v)
+                lucide_playlist(ink, 16.0, "i", mut v)
             } else {
-                lucide_history(ink, 17.0, "i", mut v)
+                lucide_history(ink, 16.0, "i", mut v)
             }
         }
     }
 }
 
-/// One open titlebar tab (search results or a playlist): raised pill with title and close ×.
+/// The + button after the open tabs: opens the search/command palette.
+priv fn title_plus_button(p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 6.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.stack("newtab", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        v.button_box("hit", "New search", .Fill, .Fill, st, .OpenPalette)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("glyph", "+", tx)
+        }
+    }
+}
+
+/// One open titlebar tab (search results or a playlist): raised pill with brand/kind icon, title
+/// and close ×.
 priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
     let tb = s.tabs[i]
     let active = s.active_tab is .Some(a) && a == i
     let title = truncate(tb.title, 22)
-    let w = 42.0 + title.len().to_f32() * 7.2
+    let w = 68.0 + title.len().to_f32() * 7.2
     let tab_st = v.style(ui.Style {
         bg: .Some(if active { p.elevated } else { ui.Color.clear() })
         hover_bg: .Some(if active { p.elevated } else { p.hover })
         pressed_bg: .Some(p.pressed)
-        border_w: 1.0
-        border: .Some(if active { p.line } else { ui.Color.clear() })
+        border_w: if active { 1.0 } else { 0.0 }
+        border: .Some(p.line)
         corners: .Rounded
         radius: 8.0
         pad: ui.Insets.zero()
@@ -1613,11 +1658,19 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
     })
     let tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(if active { p.text } else { p.muted }) })
     let close_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), corners: .Rounded, radius: 4.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
-    let close_tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.subtle), text_align: .Some(.Center) })
+    let close_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if active { p.subtle } else { p.subtle }), text_align: .Some(.Center) })
     v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(30.0) }) { mut v =>
         v.stack("t", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.button_box("hit", title, .Fill, .Fill, tab_st, move Msg.ActivateTab(i))
-            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 5.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 5.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                if active {
+                    brand_badge(p, 18.0, "brand", mut v)
+                } else {
+                    v.row("kic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        tab_kind_icon(tb.kind, p.muted, "i", mut v)
+                    }
+                }
                 v.text_box("title", title, .Fill, .Fixed(18.0), tx)
                 v.stack("x", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0) }) { mut v =>
                     v.button_box("hit", "Close tab", .Fill, .Fill, close_st, move Msg.CloseTab(i))
@@ -1632,43 +1685,51 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let configured = s.config.is_complete()
-    let connected = configured && s.account is .Ready
-    let chip_st = v.style(ui.Style {
-        bg: .Some(if connected { p.accent_soft } else { p.hover })
-        border_w: 1.0
-        border: .Some(p.line)
-        corners: .Capsule
-        pad: ui.Insets { left: 10.0, right: 12.0, top: 5.0, bottom: 5.0 }
-    })
-    let chip_tx = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(if connected { p.accent } else { p.muted }) })
-    let dot_st = v.style(ui.Style {
-        bg: .Some(if connected { p.accent } else if configured { p.muted } else { p.subtle })
-        corners: .Capsule
-    })
-    let chip_label = if !configured { "Setup needed" } else if connected { "Connected" } else { "Not signed in" }
     v.row("top", ui.Box {
         w: .Fill
-        h: .Fixed(46.0)
+        h: .Fixed(42.0)
         align: .Center
-        justify: .SpaceBetween
-        pad: ui.Insets { left: 84.0, right: 14.0, top: 0.0, bottom: 0.0 }
+        justify: .Start
+        pad: ui.Insets { left: 82.0, right: 14.0, top: 0.0, bottom: 0.0 }
     }) { mut v =>
-        v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
             title_icon_button(p, "playlistsbtn", "Playlists", s.tab is .Playlists && s.active_tab is .None, 1u8, Msg.TabPlaylists, mut v)
             title_icon_button(p, "historybtn", "History", s.tab is .History && s.active_tab is .None, 2u8, Msg.TabHistory, mut v)
-            v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
                 for i in 0..s.tabs.len() {
                     open_tab_chip(s, p, i, mut v)
                 }
             }
+            title_plus_button(p, mut v)
         }
-        v.row("account", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: chip_st }) { mut v =>
-            v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
-            v.text("label", chip_label, chip_tx)
+    }
+}
+
+/// OpenCode-style breadcrumb at the top of the content shell: brand mark, `corti /` and the
+/// active tab or base view title.
+priv fn draw_breadcrumb(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let title: str = if s.active_tab is .Some(tab_idx) && tab_idx < s.tabs.len() {
+        truncate(s.tabs[tab_idx].title, 64)
+    } else {
+        match s.tab {
+            .Search => "Search"
+            .Playlists => "Playlists"
+            .History => "History"
         }
+    }
+    let root_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let slash_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let more_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    v.row("crumbs", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 4.0, bottom: 2.0 } }) { mut v =>
+        v.decorative()
+        brand_badge(p, 19.0, "crumbmark", mut v)
+        v.text("root", "corti", root_st)
+        v.text("slash", "/", slash_st)
+        v.text_box("title", title, .Hug, .Fixed(21.0), title_st)
+        v.text("more", "···", more_st)
     }
 }
 

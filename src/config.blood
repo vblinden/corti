@@ -102,8 +102,8 @@ pub fn Config.same_as(c: Config, other: Config) -> bool {
     c.client_id == other.client_id && c.client_secret == other.client_secret && c.soloist_path == other.soloist_path && c.soloist_api_key == other.soloist_api_key && c.soloist_device == other.soloist_device && c.redirect_uri == other.redirect_uri
 }
 
-/// Engine sidecar settings: paths under `~/.cache/corti`, the Soloist player settings, and an
-/// optional `CORTI_ENGINE` / `CORTI_SOLOIST` override for the engine / Soloist binaries.
+/// Built-in player settings: paths under `~/.cache/corti`, the Soloist player settings, and an
+/// optional `CORTI_SOLOIST` override for the Soloist binary.
 pub fn engine_config(c: Config) -> engine.Config needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     let root = std.path.join(home, ".cache/corti")
@@ -112,9 +112,7 @@ pub fn engine_config(c: Config) -> engine.Config needs { std.sys.Env } {
         soloist_path: if soloist_path.len() > 0 { soloist_path } else { c.soloist_path.clone() }
         soloist_api_key: c.soloist_api_key.clone()
         soloist_device: if c.soloist_device.len() > 0 { c.soloist_device.clone() } else { "Corti" }
-        port_file: std.path.join(root, "engine.addr")
         cache_dir: std.path.join(root, "engine")
         log_file: std.path.join(root, "engine.log")
-        engine_bin: std.sys.Env.var("CORTI_ENGINE") ?? ""
     }
 }
