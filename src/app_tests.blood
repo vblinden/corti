@@ -1468,13 +1468,31 @@ test "settings shows version, update status and manual check controls" {
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
-        let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody")
-        assert w.slab.v.decl.find(base.child("versioncard").child("version")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("updatecard").child("status")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("updatecard").child("actions").child("installupdate").child("hit")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("aicard").child("ai_token")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("aicard").child("actions").child("saveai").child("hit")) is .Some(_)
+        let settings = ui.key("root").child("shellwrap").child("shell").child("settings")
+        let sidebar = settings.child("settingssidebar")
+        assert w.slab.v.decl.find(sidebar.child("back")) is .Some(_)
+        assert w.slab.v.decl.find(sidebar.child("nav_general")) is .Some(_)
+        assert w.slab.v.decl.find(sidebar.child("nav_ai")) is .Some(_)
+        let base = settings.child("settingsscroll").child("settingsbody")
+        let general = base.child("generalcard")
+        assert w.slab.v.decl.find(general.child("versioncard").child("version")) is .Some(_)
+        assert w.slab.v.decl.find(general.child("updatecard").child("right").child("status")) is .Some(_)
+        assert w.slab.v.decl.find(general.child("updatecard").child("right").child("actions").child("installupdate").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("aicard")) is .None
+        // Switching to the AI section shows the provider card instead.
+        let tab_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SettingsTab(1u64), mut tab_cmds)
+        assert st.settings_tab == 1u64
+        let w2 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        let ai = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
+        assert w2.slab.v.decl.find(ai.child("tokenrow").child("control").child("ai_token")) is .Some(_)
+        assert w2.slab.v.decl.find(ai.child("actions").child("saveai").child("hit")) is .Some(_)
         // Manual check via the explicit message increments the worker request count.
+        st.settings_tab = 0u64
         st.update_version = ""
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.CheckUpdates, mut cmds)
@@ -1514,6 +1532,7 @@ test "settings switches AI curator between Cloudflare AI Gateway and OpenCode AP
         let st = ready_state()
         st.tab = Tab.Settings
         st.config.ai_provider = "cloudflare"
+        st.settings_tab = 1u64
         let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -1522,8 +1541,8 @@ test "settings switches AI curator between Cloudflare AI Gateway and OpenCode AP
         let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
         assert w.slab.v.decl.find(base.child("providers").child("prov_cf").child("hit")) is .Some(_)
         assert w.slab.v.decl.find(base.child("providers").child("prov_oc").child("hit")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("ai_token")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("ai_oc_key")) is .None
+        assert w.slab.v.decl.find(base.child("tokenrow").child("control").child("ai_token")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("keyrow")) is .None
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.AiProviderChanged("opencode"), mut cmds)
         assert st.config.ai_provider == "opencode"
@@ -1537,8 +1556,8 @@ test "settings switches AI curator between Cloudflare AI Gateway and OpenCode AP
         let text2 = ui.OutlineText {}
         let _ = w2.step_with(st, mut sh2, text2, draw)
         let base2 = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
-        assert w2.slab.v.decl.find(base2.child("ai_oc_key")) is .Some(_)
-        assert w2.slab.v.decl.find(base2.child("ai_token")) is .None
+        assert w2.slab.v.decl.find(base2.child("keyrow").child("control").child("ai_oc_key")) is .Some(_)
+        assert w2.slab.v.decl.find(base2.child("tokenrow")) is .None
         let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
         assert saved.contains("ai_provider=opencode")
         assert saved.contains("ai_opencode_api_key=oc_sk_test")

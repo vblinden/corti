@@ -128,6 +128,7 @@ pub enum Msg {
     TabPlaylists
     TabHistory
     TabSettings
+    SettingsTab(u64)
     PlaylistConnect
     PlaylistsRefresh
     OpenPlaylist(u64)
@@ -341,6 +342,8 @@ pub struct State {
     pub for_you_candidates: Vec<spotify.Track> = []
     pub for_you_prompt: str = ""
     pub ai_save_msg: str = ""
+    /// Active Settings section: 0 = General, 1 = AI.
+    pub settings_tab: u64 = 0
     /// Open playlist tab to restore when leaving Settings (else History).
     pub settings_return_playlist: Option<u64> = .None
 }
@@ -621,6 +624,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
         }
         .TabSettings => toggle_settings(mut s)
+        .SettingsTab(tab) => { s.settings_tab = if tab == 1u64 { 1u64 } else { 0u64 } }
         .TabHistory => {
             s.sort_menu_open = false
             if s.tab is .History && s.active_tab is .None {
@@ -3525,6 +3529,29 @@ priv fn lucide_history(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>)
     })
 }
 
+/// Lucide `sliders-horizontal` icon: two horizontal rails with knobs (General settings).
+priv fn lucide_sliders(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(4.0, 8.0, s), icon_pt(20.0, 8.0, s), st)
+        c.arc(icon_pt(9.0, 8.0, s), 2.2 * s, 0.0, 6.2831853, st)
+        c.line(icon_pt(4.0, 16.0, s), icon_pt(20.0, 16.0, s), st)
+        c.arc(icon_pt(15.0, 16.0, s), 2.2 * s, 0.0, 6.2831853, st)
+    })
+}
+
+/// Lucide `arrow-left` icon: back navigation.
+priv fn lucide_arrow_left(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(19.0, 12.0, s), icon_pt(5.0, 12.0, s), st)
+        c.line(icon_pt(12.0, 5.0, s), icon_pt(5.0, 12.0, s), st)
+        c.line(icon_pt(12.0, 19.0, s), icon_pt(5.0, 12.0, s), st)
+    })
+}
+
 /// Lucide `sparkles` icon: four-point star with a small companion sparkle.
 priv fn lucide_sparkles(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
@@ -4327,111 +4354,230 @@ priv fn draw_loading(p: Palette, mut v: ui.View<Msg>) {
 
 /// Settings page: current app version plus manual/automatic GitHub update status and actions.
 priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let h_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
-    let val_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let section_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let row_label_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let row_desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let value_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.text) })
     let err_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger) })
     let card_st = v.style(ui.Style {
         bg: .Some(p.surface)
         border_w: 1.0
         border: .Some(p.line)
         corners: .Rounded
-        radius: 10.0
-        pad: ui.Insets.all(18.0)
+        radius: 12.0
+        pad: ui.Insets.zero()
     })
+    let sep_st = v.style(ui.Style { bg: .Some(p.line) })
     let field_st = v.style(ui.Style { bg: .Some(p.inset), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 8.0 })
-    v.col("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.scroll("settingsscroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 16.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 32.0, bottom: 24.0 } }) { mut v =>
-            v.text("title", "Settings", h_st)
-            v.col("versioncard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 5.0 }) { mut v =>
-                v.decorative()
-                v.text("label", "VERSION", lab_st)
-                v.text("version", "Corti ${APP_VERSION}", val_st)
-                v.text("detail", "Native macOS Spotify client written in Blood, playing through Soloist.", body_st)
+    let nav_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+    })
+    let nav_active_st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        hover_bg: .Some(p.elevated)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+    })
+    let nav_tx_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let nav_active_tx_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    v.row("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        // Left sidebar navigation (Preferences-style)
+        v.col("settingssidebar", ui.Box { w: .Fixed(206.0), h: .Fill, gap: 3.0, pad: ui.Insets { left: 14.0, right: 10.0, top: 26.0, bottom: 20.0 } }) { mut v =>
+            v.row("back", ui.Box { style: nav_st, w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.TabSettings)
+                lucide_arrow_left(p.muted, 16.0, "i", mut v)
+                v.text("label", "Back to app", nav_tx_st)
             }
-            v.col("updatecard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 8.0 }) { mut v =>
-                v.decorative()
-                v.text("label", "UPDATES", lab_st)
-                if s.update_version.len() > 0u64 {
-                    let tag = if s.update_version.starts_with("v") { s.update_version.clone() } else { "v${s.update_version}" }
-                    v.text("status", "Update available: ${tag}", val_st)
-                    if s.update_checking {
-                        v.text("desc", "Checking GitHub for a newer release…", body_st)
-                    } else {
-                        v.text("desc", "A newer version is published on GitHub Releases.", body_st)
-                    }
-                    if s.update_error.len() > 0u64 { v.text("error", s.update_error, err_st) }
-                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        flat_button(p, "installupdate", if s.update_installing { "Installing…" } else { "Install update" }, Msg.InstallUpdate, true, mut v)
-                        if s.update_page_url.len() > 0u64 {
-                            flat_button(p, "viewrelease", "View release", Msg.OpenUrl(s.update_page_url.clone()), false, mut v)
-                        }
-                        flat_button(p, "checkagain", "Check again", Msg.CheckUpdates, false, mut v)
-                    }
-                } else if s.update_checking {
-                    v.row("checkingrow", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.decorative()
-                        lucide_loader(p.accent, 16.0, "spin", mut v)
-                        v.text("status", "Checking for updates…", val_st)
-                    }
-                    v.text("desc", "Looking at the latest published GitHub release.", body_st)
-                } else if s.update_error.len() > 0u64 {
-                    let no_release = s.update_error == "No GitHub release has been published yet."
-                    v.text("status", if no_release { "No releases published yet" } else { "Could not check for updates" }, val_st)
-                    if no_release {
-                        v.text("error", "Tag a version on GitHub to publish the first release.", body_st)
-                    } else {
-                        v.text("error", s.update_error, err_st)
-                    }
-                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.decorative()
-                        flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)
-                    }
-                } else {
-                    v.text("status", "Corti is up to date", val_st)
-                    v.text("desc", "You are running the latest published version.", body_st)
-                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        v.decorative()
-                        flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)
-                    }
-                }
+            v.text("sidelabel", "SETTINGS", v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 10.0, top: 18.0, bottom: 4.0 } }))
+            let general_active = s.settings_tab == 0u64
+            v.row("nav_general", ui.Box { style: if general_active { nav_active_st } else { nav_st }, w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.SettingsTab(0u64))
+                lucide_sliders(if general_active { p.text } else { p.muted }, 16.0, "i", mut v)
+                v.text("label", "General", if general_active { nav_active_tx_st } else { nav_tx_st })
             }
-            v.col("aicard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 8.0 }) { mut v =>
-                v.decorative()
-                v.text("label", "AI CURATOR", lab_st)
-                let provider = ai_provider_name(s)
-                let configured = s.config.to_ai_config().is_configured()
-                let provider_label = if provider == ai.PROVIDER_OPENCODE { "OpenCode API" } else { "Cloudflare AI Gateway" }
-                v.text("status", if configured { "${provider_label} connected" } else { "Optional: ${provider_label}" }, val_st)
-                if provider == ai.PROVIDER_OPENCODE {
-                    v.text_box("desc", "Curates extra For You mixes from your Spotify top tracks, recently played and Corti history through the OpenCode API. Uses a cheap model by default (gpt-6-luna); paste an OpenCode Console API key. For a Go plan, set the base URL to https://opencode.ai/inference/go/openai/v1.", .Fill, .Hug, body_st)
-                } else {
-                    v.text_box("desc", "Curates extra For You mixes from your Spotify top tracks, recently played and Corti history. Uses a cheap Workers AI model by default; add a Cloudflare API token (with AI Gateway Run permission) and your account ID.", .Fill, .Hug, body_st)
-                }
-                v.row("providers", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                    flat_button(p, "prov_cf", "Cloudflare AI Gateway", Msg.AiProviderChanged(ai.PROVIDER_CLOUDFLARE), provider == ai.PROVIDER_CLOUDFLARE, mut v)
-                    flat_button(p, "prov_oc", "OpenCode API", Msg.AiProviderChanged(ai.PROVIDER_OPENCODE), provider == ai.PROVIDER_OPENCODE, mut v)
-                }
-                if provider == ai.PROVIDER_OPENCODE {
-                    v.field("ai_oc_key", "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiOpencodeKeyChanged(move text) })
-                    v.field("ai_oc_model", "Model (blank = gpt-6-luna)", s.config.ai_opencode_model, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiOpencodeModelChanged(move text) })
-                    v.field("ai_oc_base", "Base URL (blank = pay-as-you-go)", s.config.ai_opencode_base_url, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiOpencodeBaseChanged(move text) })
-                } else {
-                    v.field("ai_token", "Cloudflare API token", s.config.ai_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiKeyChanged(move text) })
-                    v.field("ai_account", "Cloudflare account ID", s.config.ai_account_id, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiAccountChanged(move text) })
-                    v.field("ai_gateway", "AI Gateway ID (blank = default)", s.config.ai_gateway_id, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiGatewayChanged(move text) })
-                    v.field("ai_model", "Model (blank = workers-ai/@cf/qwen/qwen3-30b-a3b-fp8)", s.config.ai_model, ui.FieldSpec { w: .Fill, h: .Fixed(40.0), style: field_st }, { move text => .AiModelChanged(move text) })
-                }
-                v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                    flat_button(p, "saveai", "Save AI settings", Msg.SaveAiSettings, false, mut v)
-                    if s.ai_save_msg.len() > 0u64 {
-                        v.text_box("msg", truncate(s.ai_save_msg, 96), .Fixed(360.0), .Fixed(18.0), body_st)
-                    }
-                }
+            let ai_active = s.settings_tab == 1u64
+            v.row("nav_ai", ui.Box { style: if ai_active { nav_active_st } else { nav_st }, w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.SettingsTab(1u64))
+                lucide_sparkles(if ai_active { p.text } else { p.muted }, 16.0, "i", mut v)
+                v.text("label", "AI", if ai_active { nav_active_tx_st } else { nav_tx_st })
             }
         }
+        // Main content pane
+        v.scroll("settingsscroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 14.0, pad: ui.Insets { left: 26.0, right: 30.0, top: 28.0, bottom: 24.0 } }) { mut v =>
+                let is_ai = s.settings_tab == 1u64
+                v.col("settingsheader", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("title", if is_ai { "AI" } else { "Settings" }, title_st)
+                    v.text("subtitle", if is_ai { "Curate extra For You mixes from your listening with a cheap AI model" } else { "General preferences and app updates" }, subtitle_st)
+                }
+                if is_ai {
+                    v.text("section", "AI curator", section_st)
+                    v.col("aicard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                        let provider = ai_provider_name(s)
+                        let configured = s.config.to_ai_config().is_configured()
+                        let provider_label = if provider == ai.PROVIDER_OPENCODE { "OpenCode API" } else { "Cloudflare AI Gateway" }
+                        v.row("providers", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Provider", row_label_st)
+                                v.text_box("detail", if configured { "${provider_label} connected. For You mixes fall back to local if AI fails." } else { "Choose Cloudflare AI Gateway or OpenCode API. Optional; local For You mixes always work." }, .Fill, .Hug, row_desc_st)
+                            }
+                            flat_button(p, "prov_cf", "Cloudflare", Msg.AiProviderChanged(ai.PROVIDER_CLOUDFLARE), provider == ai.PROVIDER_CLOUDFLARE, mut v)
+                            flat_button(p, "prov_oc", "OpenCode", Msg.AiProviderChanged(ai.PROVIDER_OPENCODE), provider == ai.PROVIDER_OPENCODE, mut v)
+                        }
+                        v.rect("sep_provider", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        if provider == ai.PROVIDER_OPENCODE {
+                            v.row("keyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "API key", row_label_st)
+                                    v.text_box("detail", "OpenCode Console API key (oc_sk_…). Used only to curate your For You mixes.", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_oc_key", "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeKeyChanged(move text) })
+                                }
+                            }
+                            v.rect("sep_key", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                            v.row("ocmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "Model", row_label_st)
+                                    v.text_box("detail", "Default: gpt-6-luna (cheap OpenCode API model).", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_oc_model", "Model (blank = gpt-6-luna)", s.config.ai_opencode_model, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeModelChanged(move text) })
+                                }
+                            }
+                            v.rect("sep_ocmodel", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                            v.row("ocbaserow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "Base URL", row_label_st)
+                                    v.text_box("detail", "Blank uses pay-as-you-go. For Go, set https://opencode.ai/inference/go/openai/v1.", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_oc_base", "Base URL (blank = pay-as-you-go)", s.config.ai_opencode_base_url, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeBaseChanged(move text) })
+                                }
+                            }
+                        } else {
+                            v.row("tokenrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "API token", row_label_st)
+                                    v.text_box("detail", "Cloudflare API token with AI Gateway Run or Workers AI Read permission.", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_token", "Cloudflare API token", s.config.ai_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiKeyChanged(move text) })
+                                }
+                            }
+                            v.rect("sep_token", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                            v.row("accountrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "Account ID", row_label_st)
+                                    v.text_box("detail", "Your Cloudflare account ID; the gateway URL is built from this.", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_account", "Cloudflare account ID", s.config.ai_account_id, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiAccountChanged(move text) })
+                                }
+                            }
+                            v.rect("sep_account", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                            v.row("gatewayrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "Gateway ID", row_label_st)
+                                    v.text_box("detail", "Blank uses the default AI Gateway.", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_gateway", "AI Gateway ID (blank = default)", s.config.ai_gateway_id, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiGatewayChanged(move text) })
+                                }
+                            }
+                            v.rect("sep_gateway", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                            v.row("cfmodelrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.text("label", "Model", row_label_st)
+                                    v.text_box("detail", "Default: workers-ai/@cf/qwen/qwen3-30b-a3b-fp8 (very cheap Workers AI).", .Fill, .Hug, row_desc_st)
+                                }
+                                v.col("control", ui.Box { w: .Fixed(320.0), h: .Hug }) { mut v =>
+                                    v.field("ai_model", "Model (blank = default)", s.config.ai_model, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiModelChanged(move text) })
+                                }
+                            }
+                        }
+                        v.rect("sep_actions", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            if s.ai_save_msg.len() > 0u64 {
+                                v.text_box("msg", truncate(s.ai_save_msg, 110), .Fill, .Hug, row_desc_st)
+                            } else {
+                                v.text_box("msg", "Settings are stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
+                            }
+                            flat_button(p, "saveai", "Save AI settings", Msg.SaveAiSettings, false, mut v)
+                        }
+                    }
+                } else {
+                    v.text("section", "General", section_st)
+                    v.col("generalcard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                        v.row("versioncard", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Version", row_label_st)
+                                v.text_box("detail", "Native macOS Spotify client written in Blood, playing through Soloist.", .Fill, .Hug, row_desc_st)
+                            }
+                            v.text("version", "Corti ${APP_VERSION}", value_st)
+                        }
+                        v.rect("sep_version", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        let no_release = s.update_error == "No GitHub release has been published yet."
+                        let update_desc = if s.update_version.len() > 0u64 {
+                            if s.update_checking { "Checking GitHub for a newer release…" } else { "A newer version is published on GitHub Releases." }
+                        } else if s.update_checking {
+                            "Checking GitHub for the latest published release."
+                        } else if s.update_error.len() > 0u64 {
+                            if no_release { "Tag a version on GitHub to publish the first release." } else { s.update_error.clone() }
+                        } else {
+                            "You are running the latest published version."
+                        }
+                        v.row("updatecard", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Updates", row_label_st)
+                                v.text_box("detail", update_desc, .Fill, .Hug, row_desc_st)
+                            }
+                            v.col("right", ui.Box { w: .Hug, h: .Hug, align: .End, gap: 8.0 }) { mut v =>
+                                if s.update_version.len() > 0u64 {
+                                    let tag = if s.update_version.starts_with("v") { s.update_version.clone() } else { "v${s.update_version}" }
+                                    v.text("status", "Update available: ${tag}", val_st)
+                                    if s.update_error.len() > 0u64 { v.text("error", s.update_error, err_st) }
+                                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        flat_button(p, "installupdate", if s.update_installing { "Installing…" } else { "Install update" }, Msg.InstallUpdate, true, mut v)
+                                        if s.update_page_url.len() > 0u64 {
+                                            flat_button(p, "viewrelease", "View release", Msg.OpenUrl(s.update_page_url.clone()), false, mut v)
+                                        }
+                                        flat_button(p, "checkagain", "Check again", Msg.CheckUpdates, false, mut v)
+                                    }
+                                } else if s.update_checking {
+                                    v.row("checkingrow", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.decorative()
+                                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                                        v.text("status", "Checking for updates…", val_st)
+                                    }
+                                } else if s.update_error.len() > 0u64 {
+                                    v.text("status", if no_release { "No releases published yet" } else { "Could not check for updates" }, val_st)
+                                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.decorative()
+                                        flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)
+                                    }
+                                } else {
+                                    v.text("status", "Corti is up to date", val_st)
+                                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.decorative()
+                                        flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
