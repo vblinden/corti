@@ -1224,6 +1224,36 @@ test "date sorting refreshes restored tracks that lack added-at timestamps" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "session restore requests cached art for every saved track, queue item and now-playing cover" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.tabs = [
+            OpenTab { kind: 1, key: "p1", title: "Mix", tracks: [
+                spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1", art_url: "https://img.example/1.jpg" }
+                spotify.Track { id: "t2", name: "Two", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t2", art_url: "https://img.example/2.jpg" }
+            ] }
+            OpenTab { kind: 0, key: "q", title: "q", tracks: [
+                spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1", art_url: "https://img.example/1.jpg" }
+                spotify.Track { id: "t3", name: "Three", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t3", art_url: "https://img.example/3.jpg" }
+            ] }
+        ]
+        st.queue = [spotify.Track { id: "t4", name: "Four", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t4", art_url: "https://img.example/4.jpg" }]
+        st.now.uri = "spotify:track:t5"
+        st.now.art_url = "https://img.example/5.jpg"
+        queue_restored_tab_art(mut st)
+        assert st.art_pending.len() == 5u64
+        assert str_in(st.art_pending, "spotify:track:t1")
+        assert str_in(st.art_pending, "spotify:track:t2")
+        assert str_in(st.art_pending, "spotify:track:t3")
+        assert str_in(st.art_pending, "spotify:track:t4")
+        assert str_in(st.art_pending, "spotify:track:t5")
+    }
+    let r = recorded(rec)
+    assert r.art_fetches == 5u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "every tab draws headlessly" {
     for tab in [Tab.Search, Tab.Playlists, Tab.History] {
         let st = sample_state("results")

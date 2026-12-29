@@ -585,7 +585,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.ui_scale = 1000u64
             session_save(s)
         }
-        .WindowResized(w) => s.window_w = w
+        .WindowResized(w) => {
+            let first_size = s.window_w <= 0.0
+            s.window_w = w
+            if first_size && art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+        }
         .ToggleSortMenu => {
             if s.sort_menu_open {
                 s.sort_menu_open = false
@@ -760,32 +764,49 @@ priv fn without_str(list: Vec<str>, needle: str) -> Vec<str> {
     out
 }
 
-/// Loads album art for the first track of each restored tab so tab icons show real covers.
-priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
-    if s.demo { return }
-    for tab in s.tabs {
-        if tab.tracks.len() == 0 { continue }
-        let tr = tab.tracks[0]
-        if tr.art_url.len() == 0 { continue }
-        if s.art.contains(tr.uri) || str_in(s.art_pending, tr.uri) { continue }
-        SearchWorker.fetch_art(tr.uri, tr.art_url)
-        s.art_pending.push(tr.uri.clone())
-    }
-}
-
-/// Kicks off a background artwork fetch for the now-playing track when its art is not
-/// already cached, queued for upload, or in flight.
-priv fn maybe_fetch_now_art(mut s: State) needs { SearchWorker } {
-    if s.demo { return }
-    let uri = s.now.uri.clone()
-    let url = s.now.art_url.clone()
-    if uri.len() == 0 || url.len() == 0 { return }
+/// Requests artwork for one track if it is not already loaded, queued or in flight. Cached
+/// images are served from disk by the worker, so restoring a session does not refetch them.
+priv fn queue_art_job(mut s: State, uri: str, url: str) needs { SearchWorker } {
+    if s.demo || uri.len() == 0 || url.len() == 0 { return }
     if s.art.contains(uri) || str_in(s.art_pending, uri) { return }
     for job in s.art_outbox {
         if job.uri == uri { return }
     }
     SearchWorker.fetch_art(uri, url)
-    s.art_pending.push(move uri)
+    s.art_pending.push(uri.clone())
+}
+
+priv fn queue_tab_art(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() { return }
+    let n = s.tabs[index].tracks.len()
+    for k in 0..n {
+        let uri = s.tabs[index].tracks[k].uri.clone()
+        let url = s.tabs[index].tracks[k].art_url.clone()
+        queue_art_job(mut s, uri, url)
+    }
+}
+
+/// Restores album art for every saved track in the open tabs, play queue and now-playing row
+/// (active tab first). Disk-cached covers are decoded in the background without network calls.
+priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
+    if s.demo { return }
+    match s.active_tab {
+        .Some(ti) => queue_tab_art(mut s, ti),
+        .None => {}
+    }
+    for i in 0..s.tabs.len() {
+        queue_tab_art(mut s, i)
+    }
+    for t in s.queue {
+        queue_art_job(mut s, t.uri.clone(), t.art_url.clone())
+    }
+    queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
+}
+
+/// Kicks off a background artwork fetch for the now-playing track when its art is not
+/// already cached, queued for upload, or in flight.
+priv fn maybe_fetch_now_art(mut s: State) needs { SearchWorker } {
+    queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -966,7 +987,24 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
 /// for texture upload (by `main` between turns) and clear their pending mark; search
 /// outcomes apply unless superseded by a newer search. Re-arms the short poll timer while
 /// anything is in flight. A non-blocking shared-slot read, so this never stalls the UI turn.
+/// Drains up to 32 finished worker outcomes per turn (artwork preloads arrive one per
+/// image) and re-arms the timer while anything is still in flight.
 priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let processed = 0u64
+    let more = true
+    while more && processed < 32u64 {
+        if poll_search_step(mut s, mut cmds) {
+            processed += 1u64
+        } else {
+            more = false
+        }
+    }
+    if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+    if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+}
+
+/// Processes one worker outcome (if any) and reports whether one was consumed.
+priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { SearchWorker, std.sys.Env, std.sys.Fs } {
     match SearchWorker.poll() {
         .Some(outcome) => {
             if outcome.art_uri.len() > 0 {
@@ -975,8 +1013,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                     s.art_outbox.push(ArtJob { uri: uri.clone(), px: outcome.art })
                 }
                 s.art_pending = without_str(s.art_pending, uri)
-                if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
-                return
+                return true
             }
             if outcome.kind == 5u64 {
                 if s.pending_meta > 0 { s.pending_meta -= 1u64 }
@@ -1001,8 +1038,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         }
                     }
                 }
-                if s.pending_meta > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
-                return
+                return true
             }
             if outcome.kind == 4u64 || outcome.kind == 2u64 {
                 s.playlists_loading = false
@@ -1027,7 +1063,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         }
                     }
                 }
-                return
+                return true
             }
             if outcome.kind == 3u64 {
                 if s.pending_tracks > 0 { s.pending_tracks -= 1u64 }
@@ -1064,12 +1100,10 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         }
                     }
                 }
-                if art_active(s) || s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
-                return
+                return true
             }
             if outcome.generation != s.search_generation {
-                if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
-                return
+                return true
             }
             s.searching = false
             match outcome.error {
@@ -1080,7 +1114,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         s.palette_searching = false
                         s.palette_results = []
                         s.palette_playlists = []
-                        return
+                        return true
                     }
                     let msg = spotify.Error.message(err)
                     let q = s.pending_query.clone()
@@ -1094,7 +1128,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                     s.error = msg
                     s.phase = Phase.Failed
                     session_save(s)
-                    return
+                    return true
                 }
                 .None => {}
             }
@@ -1107,7 +1141,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                     s.palette_results = clone_tracks(found)
                     s.palette_playlists = clone_playlists(found_pls)
                 }
-                return
+                return true
             }
             let query = s.pending_query.clone()
             s.tracks = clone_tracks(found)
@@ -1144,12 +1178,9 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                 }
                 if !queued { s.art_pending.push(t.uri.clone()) }
             }
-            if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+            true
         }
-        .None => {
-            if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
-            if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
-        }
+        .None => false
     }
 }
 
