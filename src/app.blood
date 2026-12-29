@@ -201,6 +201,7 @@ pub fn shell(_s: State, mut sh: ui.app.Shell<Win, Msg>) {
         kind: .Standard {
             initial_size: ui.Size { w: 860.0, h: 640.0 }
             min: .Some(ui.Size { w: 620.0, h: 480.0 })
+            toolbar: ui.app.Toolbar.Unified { sidebar_w: 0.0 }
         }
         capacity: 1400u64
     })
@@ -1687,10 +1688,10 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
 priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.row("top", ui.Box {
         w: .Fill
-        h: .Fixed(30.0)
+        h: .Fixed(52.0)
         align: .Center
         justify: .Start
-        pad: ui.Insets { left: 82.0, right: 14.0, top: 0.0, bottom: 0.0 }
+        pad: ui.Insets { left: 94.0, right: 14.0, top: 0.0, bottom: 0.0 }
     }) { mut v =>
         v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
