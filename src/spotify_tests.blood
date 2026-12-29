@@ -78,6 +78,27 @@ test "playlists decode the 2026 items.total track count" {
     }
 }
 
+test "search fetches albums and artists with images, plus their tracks" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=album&limit=10&q=honeybee" }, 200u16, r#"{"albums":{"items":[null,{"id":"al1","name":"Honeybee","uri":"spotify:album:al1","total_tracks":10,"release_date":"2024-01-01","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/a.jpg","width":null,"height":null}]}]}}"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=artist&limit=10&q=honeybee" }, 200u16, r#"{"artists":{"items":[{"id":"ar1","name":"Olivia Rodrigo","uri":"spotify:artist:ar1","images":[{"url":"https://img.example/r.jpg","width":640,"height":640}]}]}}"#)
+        let albums = spotify.search_albums("tok", "honeybee")?
+        assert albums.len() == 1u64
+        assert albums[0].name == "Honeybee" && albums[0].artists == "Olivia Rodrigo"
+        assert albums[0].track_count == 10u64 && albums[0].image_url == "https://img.example/a.jpg"
+        let artists = spotify.search_artists("tok", "honeybee")?
+        assert artists.len() == 1u64
+        assert artists[0].name == "Olivia Rodrigo" && artists[0].image_url == "https://img.example/r.jpg"
+
+        http.ClientStubCtrl.on_get("/v1/albums/al1/tracks", 200u16, r#"{"items":[{"id":"t1","name":"honeybee","uri":"spotify:track:t1","duration_ms":1000,"artists":[{"name":"Olivia Rodrigo"}]}]}"#)
+        let atracks = spotify.fetch_album_tracks("tok", "al1")?
+        assert atracks.len() == 1u64 && atracks[0].name == "honeybee"
+        http.ClientStubCtrl.on_get("/v1/artists/ar1/top-tracks", 200u16, r#"{"tracks":[{"id":"t2","name":"vampire","uri":"spotify:track:t2","duration_ms":1000,"artists":[{"name":"Olivia Rodrigo"}],"album":{"name":"GUTS","images":[{"url":"https://img.example/g.jpg","width":64,"height":64}]}}]}"#)
+        let rtracks = spotify.fetch_artist_top_tracks("tok", "ar1")?
+        assert rtracks.len() == 1u64 && rtracks[0].name == "vampire" && rtracks[0].art_url == "https://img.example/g.jpg"
+    }
+}
+
 test "playlist search skips null entries and reads items.total" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"playlists":{"items":[null,{"id":"p1","name":"Chill Techno","uri":"spotify:playlist:p1","items":{"total":61},"owner":{"display_name":"Emma"},"images":[{"url":"https://img.example/cover.jpg","width":null,"height":null}]},null]}}"#)

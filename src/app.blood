@@ -89,6 +89,27 @@ pub struct SessionPlaylist {
     pub image_url: str = ""
 }
 
+/// Persisted album search result inside a restored search tab.
+@derive(std.Json)
+pub struct SessionAlbum {
+    pub id: str = ""
+    pub name: str = ""
+    pub artists: str = ""
+    pub uri: str = ""
+    pub track_count: u64 = 0
+    pub release_date: str = ""
+    pub image_url: str = ""
+}
+
+/// Persisted artist search result inside a restored search tab.
+@derive(std.Json)
+pub struct SessionArtist {
+    pub id: str = ""
+    pub name: str = ""
+    pub uri: str = ""
+    pub image_url: str = ""
+}
+
 /// Persisted open titlebar tab.
 @derive(std.Json)
 pub struct SessionTab {
@@ -97,6 +118,9 @@ pub struct SessionTab {
     pub title: str = ""
     pub tracks: Vec<SessionTrack> = []
     pub playlists: Vec<SessionPlaylist> = []
+    pub albums: Vec<SessionAlbum> = []
+    pub artists: Vec<SessionArtist> = []
+    pub image_url: str = ""
     pub description: str = ""
     pub owner: str = ""
     pub followers: u64 = 0
@@ -154,6 +178,10 @@ pub struct OpenTab {
     pub title: str = ""
     pub tracks: Vec<spotify.Track> = []
     pub playlists: Vec<spotify.Playlist> = []
+    pub albums: Vec<spotify.Album> = []
+    pub artists: Vec<spotify.Artist> = []
+    /// Cover image for album/artist tabs (playlist tabs use their metadata elsewhere).
+    pub image_url: str = ""
     /// Combined relevance-ranked order for search tabs (0 = track, 1 = playlist).
     pub search_hits: Vec<SearchHit> = []
     pub description: str = ""
@@ -249,6 +277,8 @@ pub enum Msg {
     ScrollbarMove(f32, f32)
     ScrollbarRelease
     OpenTabPlaylist(u64, u64)
+    OpenTabAlbum(u64, u64)
+    OpenTabArtist(u64, u64)
     QueryChanged(str)
     Search
     SearchPoll
@@ -421,6 +451,8 @@ pub struct State {
     pub palette_results: Vec<spotify.Track> = []
     /// Catalogue playlist results from the live palette search.
     pub palette_playlists: Vec<spotify.Playlist> = []
+    pub palette_albums: Vec<spotify.Album> = []
+    pub palette_artists: Vec<spotify.Artist> = []
     pub palette_searching: bool = false
     pub palette_search_seq: u64 = 0
     pub palette_selected: u64 = 0
@@ -687,6 +719,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.palette_search_seq += 1
             s.palette_results = []
             s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
             s.palette_searching = false
             let seq = s.palette_search_seq
             if s.palette_query.trim().len() >= 2 && s.config.is_complete() && s.account is .Ready {
@@ -713,7 +747,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             let entries = palette_entries(s)
             let has_query = s.palette_query.trim().len() > 0
             let can_search = s.config.is_complete() && s.account is .Ready
-            let open_results_tab = has_query && can_search && (entries.len() == 0 || (s.palette_selected == 0u64 && (entries[0].kind == 0u8 || entries[0].kind == 3u8)))
+            let open_results_tab = has_query && can_search && (entries.len() == 0 || (s.palette_selected == 0u64 && (entries[0].kind == 0u8 || entries[0].kind == 3u8 || entries[0].kind == 4u8 || entries[0].kind == 5u8)))
             if open_results_tab {
                 submit_palette_search(mut s, mut cmds)
             } else if entries.len() > 0 {
@@ -746,6 +780,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.palette_open = false
             s.palette_results = []
             s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
             s.palette_searching = false
         }
         .PaletteAction(code) => run_palette_action(mut s, code, mut cmds)
@@ -914,6 +950,22 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             if tab < s.tabs.len() && idx < s.tabs[tab].playlists.len() {
                 let pl = s.tabs[tab].playlists[idx].clone()
                 open_catalog_playlist(mut s, pl)
+                session_save(s)
+                cmds.after(std.time.millis(80), Msg.SearchPoll)
+            }
+        }
+        .OpenTabAlbum(tab, idx) => {
+            if tab < s.tabs.len() && idx < s.tabs[tab].albums.len() {
+                let al = s.tabs[tab].albums[idx].clone()
+                open_album(mut s, al)
+                session_save(s)
+                cmds.after(std.time.millis(80), Msg.SearchPoll)
+            }
+        }
+        .OpenTabArtist(tab, idx) => {
+            if tab < s.tabs.len() && idx < s.tabs[tab].artists.len() {
+                let ar = s.tabs[tab].artists[idx].clone()
+                open_artist(mut s, ar)
                 session_save(s)
                 cmds.after(std.time.millis(80), Msg.SearchPoll)
             }
@@ -1276,6 +1328,9 @@ priv fn active_art_keep(s: State) -> Vec<str> {
                         }
                     } else {
                         for tr in s.tabs[ti].tracks { keep.push(tr.uri.clone()) }
+                        for pl in s.tabs[ti].playlists { if pl.image_url.len() > 0u64 { keep.push(playlist_art_key(pl)) } }
+                        for al in s.tabs[ti].albums { if al.image_url.len() > 0u64 { keep.push(album_art_key(al)) } }
+                        for ar in s.tabs[ti].artists { if ar.image_url.len() > 0u64 { keep.push(artist_art_key(ar)) } }
                     }
                 }
             }
@@ -1293,6 +1348,12 @@ priv fn active_art_keep(s: State) -> Vec<str> {
         }
         for pl in s.palette_playlists {
             keep.push(playlist_art_key(pl))
+        }
+        for al in s.palette_albums {
+            if al.image_url.len() > 0u64 { keep.push(album_art_key(al)) }
+        }
+        for ar in s.palette_artists {
+            if ar.image_url.len() > 0u64 { keep.push(artist_art_key(ar)) }
         }
         let matches = palette_playlist_matches(s, s.palette_query.trim())
         for k in 0..matches.len() {
@@ -1331,6 +1392,21 @@ priv fn queue_tab_art(mut s: State, index: u64) {
         let uri = s.tabs[index].tracks[k].uri.clone()
         let url = s.tabs[index].tracks[k].art_url.clone()
         queue_art_job(mut s, uri, url)
+    }
+    let pn = s.tabs[index].playlists.len()
+    for k in 0..pn {
+        let pl = s.tabs[index].playlists[k]
+        if pl.image_url.len() > 0u64 { queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone()) }
+    }
+    let an = s.tabs[index].albums.len()
+    for k in 0..an {
+        let al = s.tabs[index].albums[k]
+        if al.image_url.len() > 0u64 { queue_art_job(mut s, album_art_key(al), al.image_url.clone()) }
+    }
+    let rn = s.tabs[index].artists.len()
+    for k in 0..rn {
+        let ar = s.tabs[index].artists[k]
+        if ar.image_url.len() > 0u64 { queue_art_job(mut s, artist_art_key(ar), ar.image_url.clone()) }
     }
 }
 
@@ -2403,10 +2479,22 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         }
                         .None => {
                             s.tabs[ti].error = ""
+                            let tab_key = s.tabs[ti].key.clone()
+                            let tab_title = s.tabs[ti].title.clone()
+                            let tab_image = s.tabs[ti].image_url.clone()
+                            let prepared: Vec<spotify.Track> = []
+                            for tr in outcome.tracks {
+                                let t = tr.clone()
+                                if tab_key.starts_with("album:") {
+                                    if t.album.len() == 0u64 { t.album = tab_title.clone() }
+                                    if t.art_url.len() == 0u64 { t.art_url = tab_image.clone() }
+                                }
+                                prepared.push(t)
+                            }
                             if first_page {
-                                s.tabs[ti].tracks = outcome.tracks
+                                s.tabs[ti].tracks = move prepared
                             } else {
-                                for tr in outcome.tracks { s.tabs[ti].tracks.push(tr.clone()) }
+                                for tr in prepared { s.tabs[ti].tracks.push(tr.clone()) }
                             }
                             // Keep the VList (and its scroll offset); ensure_active_track_list
                             // rebuilds it for the new length. Force sort cache recomputation.
@@ -2441,6 +2529,8 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         s.palette_searching = false
                         s.palette_results = []
                         s.palette_playlists = []
+                        s.palette_albums = []
+                        s.palette_artists = []
                         return true
                     }
                     let msg = spotify.Error.message(err)
@@ -2461,12 +2551,16 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             let found = outcome.tracks
             let found_pls = outcome.playlists
+            let found_albums = outcome.albums
+            let found_artists = outcome.artists
             if s.search_is_palette {
                 s.search_is_palette = false
                 s.palette_searching = false
                 if s.palette_open {
                     s.palette_results = clone_tracks(found)
                     s.palette_playlists = clone_playlists(found_pls)
+                    s.palette_albums = clone_albums(found_albums)
+                    s.palette_artists = clone_artists(found_artists)
                 }
                 return true
             }
@@ -2474,6 +2568,8 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             s.tracks = clone_tracks(found)
             let tabs = clone_tracks(s.tracks)
             let tab_pls = clone_playlists(found_pls)
+            let tab_albums = clone_albums(found_albums)
+            let tab_artists = clone_artists(found_artists)
             // Each search result set becomes its own titlebar tab (keyed by query).
             let tab_idx: Option<u64> = .None
             for j in 0..s.tabs.len() {
@@ -2483,11 +2579,13 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 .Some(ti) => {
                     s.tabs[ti].tracks = tabs
                     s.tabs[ti].playlists = tab_pls
+                    s.tabs[ti].albums = tab_albums
+                    s.tabs[ti].artists = tab_artists
                     s.tabs[ti].loading = false
                     s.tabs[ti].error = ""
                 }
                 .None => {
-                    s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks: tabs, playlists: tab_pls })
+                    s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks: tabs, playlists: tab_pls, albums: tab_albums, artists: tab_artists })
                     tab_idx = .Some(s.tabs.len() - 1)
                 }
             }
@@ -2752,6 +2850,54 @@ priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playli
     out
 }
 
+priv fn session_albums(list: Vec<spotify.Album>) -> Vec<SessionAlbum> {
+    let out: Vec<SessionAlbum> = []
+    for a in list {
+        out.push(SessionAlbum { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn from_session_albums(list: Vec<SessionAlbum>) -> Vec<spotify.Album> {
+    let out: Vec<spotify.Album> = []
+    for a in list {
+        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn session_artists(list: Vec<spotify.Artist>) -> Vec<SessionArtist> {
+    let out: Vec<SessionArtist> = []
+    for a in list {
+        out.push(SessionArtist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn from_session_artists(list: Vec<SessionArtist>) -> Vec<spotify.Artist> {
+    let out: Vec<spotify.Artist> = []
+    for a in list {
+        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn clone_albums(list: Vec<spotify.Album>) -> Vec<spotify.Album> {
+    let out: Vec<spotify.Album> = []
+    for a in list {
+        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn clone_artists(list: Vec<spotify.Artist>) -> Vec<spotify.Artist> {
+    let out: Vec<spotify.Artist> = []
+    for a in list {
+        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
 priv fn session_playlist_sorts(s: State) -> Vec<PlaylistSortPref> {
     let out: Vec<PlaylistSortPref> = []
     for p in s.playlist_sorts {
@@ -2783,7 +2929,7 @@ priv fn remember_playlist_sort(mut s: State, id: str, sort: u64) {
 priv fn session_snapshot(s: State) -> SessionData {
     let tabs: Vec<SessionTab> = []
     for t in s.tabs {
-        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), albums: session_albums(t.albums), artists: session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
     }
     let tab_kind: u8 = match s.tab {
         .Search => 0u8
@@ -2876,7 +3022,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
-        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), albums: from_session_albums(t.albums), artists: from_session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
     }
     s.tabs = move tabs
     for i in 0..s.tabs.len() {
@@ -3656,6 +3802,19 @@ priv fn search_playlist_score(q: str, pl: spotify.Playlist) -> u64 {
     else { combined_s }
 }
 
+/// Relevance score of one album against a lowercase query.
+priv fn search_album_score(q: str, a: spotify.Album) -> u64 {
+    let name_s = search_match_score(q, a.name, 1000u64)
+    let artist_s = search_match_score(q, a.artists, 580u64)
+    let combined_s = search_match_score(q, "${a.name} ${a.artists}", 730u64)
+    if name_s >= artist_s && name_s >= combined_s { name_s } else if artist_s >= combined_s { artist_s } else { combined_s }
+}
+
+/// Relevance score of one artist against a lowercase query.
+priv fn search_artist_score(q: str, a: spotify.Artist) -> u64 {
+    search_match_score(q, a.name, 1000u64)
+}
+
 /// Ordering for combined search hits: score, then original result order, then kind/index.
 priv fn search_hit_order(a: SearchHit, b: SearchHit) -> std.Ordering {
     if a.score > b.score { .Less }
@@ -3669,7 +3828,7 @@ priv fn search_hit_order(a: SearchHit, b: SearchHit) -> std.Ordering {
 
 /// Combines songs and playlists into one list ordered by closeness to `query`. Spotify's own
 /// result order is the tiebreaker, then songs before playlists.
-pub fn rank_search_results(query: str, tracks: Vec<spotify.Track>, playlists: Vec<spotify.Playlist>) -> Vec<SearchHit> {
+pub fn rank_search_results(query: str, tracks: Vec<spotify.Track>, playlists: Vec<spotify.Playlist>, albums: Vec<spotify.Album>, artists: Vec<spotify.Artist>) -> Vec<SearchHit> {
     let q = std.text.lower(query.trim())
     let out: Vec<SearchHit> = []
     for i in 0..tracks.len() {
@@ -3677,6 +3836,12 @@ pub fn rank_search_results(query: str, tracks: Vec<spotify.Track>, playlists: Ve
     }
     for j in 0..playlists.len() {
         out.push(SearchHit { kind: 1u8, index: j, score: search_playlist_score(q, playlists[j]), order: j })
+    }
+    for k in 0..albums.len() {
+        out.push(SearchHit { kind: 2u8, index: k, score: search_album_score(q, albums[k]), order: k })
+    }
+    for m in 0..artists.len() {
+        out.push(SearchHit { kind: 3u8, index: m, score: search_artist_score(q, artists[m]), order: m })
     }
     out.sort_by { a, b => search_hit_order(a, b) }
     move out
@@ -3686,7 +3851,7 @@ pub fn rank_search_results(query: str, tracks: Vec<spotify.Track>, playlists: Ve
 priv fn refresh_tab_search_hits(mut s: State, tab_idx: u64) {
     if tab_idx >= s.tabs.len() || s.tabs[tab_idx].kind != 0u8 { return }
     let q = s.tabs[tab_idx].key.clone()
-    let hits = rank_search_results(q, clone_tracks(s.tabs[tab_idx].tracks), clone_playlists(s.tabs[tab_idx].playlists))
+    let hits = rank_search_results(q, clone_tracks(s.tabs[tab_idx].tracks), clone_playlists(s.tabs[tab_idx].playlists), clone_albums(s.tabs[tab_idx].albums), clone_artists(s.tabs[tab_idx].artists))
     s.tabs[tab_idx].search_hits = move hits
 }
 
@@ -3824,7 +3989,7 @@ priv fn begin_tab_tracks_load(mut s: State, index: u64, catalog: bool) needs { S
 /// Re-fetches a playlist tab's tracks so date sorting has `added_at` timestamps.
 priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorker } {
     if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].key.len() == 0 { return }
-    if s.tabs[index].key.starts_with("for-you:") || s.tabs[index].tracks_loading { return }
+    if s.tabs[index].key.starts_with("for-you:") || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") || s.tabs[index].tracks_loading { return }
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0 {
             s.tabs[index].fetch_catalog = false
@@ -3839,7 +4004,7 @@ priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorke
 /// or a catalogue result whose description/search metadata was incomplete).
 priv fn request_tab_meta(mut s: State, index: u64) needs { SearchWorker } {
     if index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].meta_loaded { return }
-    if s.tabs[index].key.starts_with("for-you:") { return }
+    if s.tabs[index].key.starts_with("for-you:") || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") { return }
     if s.tabs[index].key == spotify.LIKED_PLAYLIST_ID {
         s.tabs[index].description = "Your saved tracks"
         s.tabs[index].owner = "You"
@@ -3925,6 +4090,106 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
     }
 }
 
+/// Stable art-cache key for an album cover.
+priv fn album_art_key(a: spotify.Album) -> str {
+    if a.uri.len() > 0u64 { return a.uri.clone() }
+    "spotify:album:${a.id}"
+}
+
+/// Stable art-cache key for an artist image.
+priv fn artist_art_key(a: spotify.Artist) -> str {
+    if a.uri.len() > 0u64 { return a.uri.clone() }
+    "spotify:artist:${a.id}"
+}
+
+/// Opens (or focuses) an album search result as a playlist-like track tab.
+priv fn open_album(mut s: State, album: spotify.Album) needs { SearchWorker } {
+    if album.id.len() == 0u64 { return }
+    let tab_key = "album:${album.id}"
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == tab_key { existing = .Some(j); break }
+    }
+    let target = match existing {
+        .Some(ti) => {
+            s.active_tab = .Some(ti)
+            if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = album.image_url.clone() }
+            ti
+        }
+        .None => {
+            let saved_sort = playlist_sort_for(s, tab_key)
+            s.tabs.push(OpenTab {
+                kind: 1
+                key: tab_key.clone()
+                title: album.name.clone()
+                description: if album.release_date.len() > 0u64 { "Album - ${album.release_date}" } else { "Album" }
+                owner: album.artists.clone()
+                followers: 0
+                track_count: album.track_count
+                meta_loaded: true
+                loading: true
+                sort: saved_sort
+                image_url: album.image_url.clone()
+            })
+            let ti = s.tabs.len() - 1
+            s.active_tab = .Some(ti)
+            ti
+        }
+    }
+    s.tab = .Playlists
+    s.pending_playlist_id = tab_key.clone()
+    if s.tabs[target].tracks.len() == 0u64 {
+        s.tabs[target].loading = true
+        s.tabs[target].error = ""
+        let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
+        SearchWorker.fetch_album_tracks(s.config.to_credentials(), token, album.id, tab_key)
+    }
+}
+
+/// Opens (or focuses) an artist search result as a tab of their top tracks.
+priv fn open_artist(mut s: State, artist: spotify.Artist) needs { SearchWorker } {
+    if artist.id.len() == 0u64 { return }
+    let tab_key = "artist:${artist.id}"
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == tab_key { existing = .Some(j); break }
+    }
+    let target = match existing {
+        .Some(ti) => {
+            s.active_tab = .Some(ti)
+            if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = artist.image_url.clone() }
+            ti
+        }
+        .None => {
+            let saved_sort = playlist_sort_for(s, tab_key)
+            s.tabs.push(OpenTab {
+                kind: 1
+                key: tab_key.clone()
+                title: artist.name.clone()
+                description: "Artist top tracks"
+                owner: ""
+                followers: 0
+                track_count: 0
+                meta_loaded: true
+                loading: true
+                sort: saved_sort
+                image_url: artist.image_url.clone()
+            })
+            let ti = s.tabs.len() - 1
+            s.active_tab = .Some(ti)
+            ti
+        }
+    }
+    s.tab = .Playlists
+    s.pending_playlist_id = tab_key.clone()
+    if s.tabs[target].tracks.len() == 0u64 {
+        s.tabs[target].loading = true
+        s.tabs[target].error = ""
+        let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
+        SearchWorker.fetch_artist_tracks(s.config.to_credentials(), token, artist.id, tab_key)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Command palette
 // ---------------------------------------------------------------------------------------------
@@ -3942,6 +4207,8 @@ priv fn open_palette(mut s: State) {
     s.palette_query = ""
     s.palette_results = []
     s.palette_playlists = []
+    s.palette_albums = []
+    s.palette_artists = []
     s.palette_searching = false
     s.palette_search_seq += 1
     s.palette_selected = 0
@@ -3969,6 +4236,12 @@ priv fn palette_ranked_hits(s: State, q: str) -> Vec<SearchHit> {
     for j in 0..s.palette_playlists.len() {
         all.push(SearchHit { kind: 3u8, index: j, score: search_playlist_score(ql, s.palette_playlists[j]), order: j })
     }
+    for k in 0..s.palette_albums.len() {
+        all.push(SearchHit { kind: 4u8, index: k, score: search_album_score(ql, s.palette_albums[k]), order: k })
+    }
+    for m in 0..s.palette_artists.len() {
+        all.push(SearchHit { kind: 5u8, index: m, score: search_artist_score(ql, s.palette_artists[m]), order: m })
+    }
     all.sort_by { a, b => search_hit_order(a, b) }
     let top: Vec<SearchHit> = []
     for h in all {
@@ -3990,7 +4263,7 @@ pub fn palette_playlist_matches(s: State, q: str) -> Vec<u64> {
 }
 
 /// Finds or creates the search-results tab for `query`, filling it with `tracks`.
-priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Track>, move playlists: Vec<spotify.Playlist>) -> u64 {
+priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Track>, move playlists: Vec<spotify.Playlist>, move albums: Vec<spotify.Album>, move artists: Vec<spotify.Artist>) -> u64 {
     let idx: Option<u64> = .None
     for j in 0..s.tabs.len() {
         if s.tabs[j].kind == 0u8 && s.tabs[j].key == query { idx = .Some(j); break }
@@ -3999,12 +4272,14 @@ priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Tra
         .Some(ti) => {
             s.tabs[ti].tracks = tracks
             s.tabs[ti].playlists = playlists
+            s.tabs[ti].albums = albums
+            s.tabs[ti].artists = artists
             s.tabs[ti].loading = false
             s.tabs[ti].error = ""
             ti
         }
         .None => {
-            s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks, playlists })
+            s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks, playlists, albums, artists })
             s.tabs.len() - 1
         }
     }
@@ -4018,10 +4293,12 @@ priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     let query = s.palette_query.trim()
     let list = clone_tracks(s.palette_results)
     let pls = clone_playlists(s.palette_playlists)
+    let albs = clone_albums(s.palette_albums)
+    let ars = clone_artists(s.palette_artists)
     s.palette_open = false
     let table = clone_tracks(list)
     s.tracks = clone_tracks(list)
-    let tab_idx = ensure_search_tab(mut s, query, move table, move pls)
+    let tab_idx = ensure_search_tab(mut s, query, move table, move pls, move albs, move ars)
     s.active_tab = .Some(tab_idx)
     s.tab = .Search
     s.phase = Phase.Results
@@ -4066,6 +4343,12 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
             } else if h.kind == 3u8 {
                 let pl = s.palette_playlists[h.index]
                 out.push(PaletteEntry { kind: 3, index: h.index, label: pl.name.clone(), hint: "Playlist", section: "RESULTS" })
+            } else if h.kind == 4u8 {
+                let al = s.palette_albums[h.index]
+                out.push(PaletteEntry { kind: 4, index: h.index, label: al.name.clone(), hint: "Album", section: "RESULTS" })
+            } else if h.kind == 5u8 {
+                let ar = s.palette_artists[h.index]
+                out.push(PaletteEntry { kind: 5, index: h.index, label: ar.name.clone(), hint: "Artist", section: "RESULTS" })
             }
         }
     }
@@ -4160,6 +4443,12 @@ priv fn queue_palette_playlist_art(mut s: State) {
             if pl.image_url.len() > 0u64 {
                 queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone())
             }
+        } else if e.kind == 4u8 && e.index < s.palette_albums.len() {
+            let al = s.palette_albums[e.index]
+            if al.image_url.len() > 0u64 { queue_art_job(mut s, album_art_key(al), al.image_url.clone()) }
+        } else if e.kind == 5u8 && e.index < s.palette_artists.len() {
+            let ar = s.palette_artists[e.index]
+            if ar.image_url.len() > 0u64 { queue_art_job(mut s, artist_art_key(ar), ar.image_url.clone()) }
         }
     }
 }
@@ -4171,6 +4460,8 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
         s.palette_open = false
         s.palette_results = []
         s.palette_playlists = []
+        s.palette_albums = []
+        s.palette_artists = []
         s.palette_searching = false
         open_playlist(mut s, index)
         cmds.after(std.time.millis(80), Msg.SearchPoll)
@@ -4180,8 +4471,36 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
             s.palette_open = false
             s.palette_results = []
             s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
             s.palette_searching = false
             open_catalog_playlist(mut s, pl)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+    } else if kind == 4u8 {
+        if index < s.palette_albums.len() {
+            let al = s.palette_albums[index].clone()
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_album(mut s, al)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+    } else if kind == 5u8 {
+        if index < s.palette_artists.len() {
+            let ar = s.palette_artists[index].clone()
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_artist(mut s, ar)
             session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
@@ -4197,19 +4516,25 @@ priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Sear
     if q.len() == 0 { return }
     let preview = clone_tracks(s.palette_results)
     let preview_pls = clone_playlists(s.palette_playlists)
+    let preview_albs = clone_albums(s.palette_albums)
+    let preview_ars = clone_artists(s.palette_artists)
     s.palette_open = false
     s.palette_query = ""
     s.palette_search_seq += 1
     s.palette_results = []
     s.palette_playlists = []
+    s.palette_albums = []
+    s.palette_artists = []
     s.palette_searching = false
     s.search_is_palette = false
     s.pending_query = q.clone()
-    if preview.len() > 0 || preview_pls.len() > 0 {
+    if preview.len() > 0 || preview_pls.len() > 0 || preview_albs.len() > 0 || preview_ars.len() > 0 {
         let table = clone_tracks(preview)
         let table_pls = clone_playlists(preview_pls)
+        let table_albs = clone_albums(preview_albs)
+        let table_ars = clone_artists(preview_ars)
         s.tracks = preview
-        let tab_idx = ensure_search_tab(mut s, q, move table, move table_pls)
+        let tab_idx = ensure_search_tab(mut s, q, move table, move table_pls, move table_albs, move table_ars)
         s.tabs[tab_idx].loading = false
         s.active_tab = .Some(tab_idx)
         s.tab = .Search
@@ -4424,6 +4749,14 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                             } else if e.kind == 1u8 || e.kind == 3u8 {
                                 let pentry = if e.kind == 1u8 { s.playlists[e.index] } else { s.palette_playlists[e.index] }
                                 draw_playlist_tile(s, p, pentry, "art", 28.0, is_sel, mut v)
+                            } else if e.kind == 4u8 {
+                                let al = s.palette_albums[e.index]
+                                let akey = album_art_key(al)
+                                cover_art("art", akey, al.id, 28.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                            } else if e.kind == 5u8 {
+                                let ar = s.palette_artists[e.index]
+                                let rkey = artist_art_key(ar)
+                                cover_art("art", rkey, ar.id, 28.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
                             } else {
                                 v.row("cmdicon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                                     v.decorative()
@@ -4639,29 +4972,29 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             }
         }
     }
-    if t.tracks.len() == 0 && t.playlists.len() == 0 {
+    if t.tracks.len() == 0 && t.playlists.len() == 0 && t.albums.len() == 0 && t.artists.len() == 0 {
         draw_tab_gate(p, "tabempty", Msg.CloseTab(tab_idx), "No tracks", "This tab has no playable tracks.", "Close tab", mut v)
         return
     }
     let playing = s.now.state is .Playing
     let shown_tracks: Vec<spotify.Track> = if t.kind == 1u8 { [] } else { sorted_tracks(clone_tracks(t.tracks), t.sort) }
     let search_order: Vec<SearchHit> = if t.kind == 0u8 {
-        let expected = t.tracks.len() + t.playlists.len()
+        let expected = t.tracks.len() + t.playlists.len() + t.albums.len() + t.artists.len()
         if expected > 0u64 && t.search_hits.len() == expected {
             t.search_hits.clone()
         } else {
-            rank_search_results(t.key, clone_tracks(t.tracks), clone_playlists(t.playlists))
+            rank_search_results(t.key, clone_tracks(t.tracks), clone_playlists(t.playlists), clone_albums(t.albums), clone_artists(t.artists))
         }
     } else { [] }
     let sel_key = "tab:${t.kind}:${t.key}"
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
-    let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
+    let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() + t.albums.len() + t.artists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
     let head_count = if t.kind == 1u8 {
         if t.tracks_loading && t.track_count > t.tracks.len() {
             "${t.tracks.len()} of ${t.track_count} tracks"
         } else if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }
-    } else if t.playlists.len() > 0 { "${t.tracks.len()} tracks - ${t.playlists.len()} playlists" } else { "${t.tracks.len()} results" }
+    } else if t.playlists.len() + t.albums.len() + t.artists.len() > 0 { "${t.tracks.len() + t.playlists.len() + t.albums.len() + t.artists.len()} results" } else { "${t.tracks.len()} results" }
     let sort_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
     let sort_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
     let pl_row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(9.0, 7.0) })
@@ -4727,7 +5060,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                         let selected = s.selected_track_key == sel_key && s.selected_track_index == hit.index
                         draw_track_row(p, hit.index, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, hit.index), mut v)
                     }
-                } else if hit.index < t.playlists.len() {
+                } else if hit.kind == 1u8 && hit.index < t.playlists.len() {
                     let pl = t.playlists[hit.index]
                     let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
                     v.row_ix(1000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
@@ -4738,6 +5071,31 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
                         }
                         v.text_box("type", "Playlist", .Fixed(60.0), .Fixed(18.0), pl_type_st)
+                    }
+                } else if hit.kind == 2u8 && hit.index < t.albums.len() {
+                    let al = t.albums[hit.index]
+                    let akey = album_art_key(al)
+                    let meta = if al.artists.len() > 0u64 { "${al.artists} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
+                    v.row_ix(2000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabAlbum(tab_idx, hit.index))
+                        cover_art("art", akey, al.id, 42.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), pl_title_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
+                        }
+                        v.text_box("type", "Album", .Fixed(60.0), .Fixed(18.0), pl_type_st)
+                    }
+                } else if hit.kind == 3u8 && hit.index < t.artists.len() {
+                    let ar = t.artists[hit.index]
+                    let rkey = artist_art_key(ar)
+                    v.row_ix(3000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabArtist(tab_idx, hit.index))
+                        cover_art("art", rkey, ar.id, 42.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(ar.name, 90), .Fill, .Fixed(21.0), pl_title_st)
+                            v.text_box("meta", "Artist", .Fill, .Fixed(17.0), pl_meta_st)
+                        }
+                        v.text_box("type", "Artist", .Fixed(60.0), .Fixed(18.0), pl_type_st)
                     }
                 }
             }

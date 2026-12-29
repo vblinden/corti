@@ -30,6 +30,7 @@ pub struct SearchCmd {
     pub art_url: str = ""
     pub token: str = ""
     pub playlist_id: str = ""
+    pub media_id: str = ""
     pub track_offset: u64 = 0
     pub code: str = ""
     pub verifier: str = ""
@@ -53,6 +54,8 @@ pub struct SearchOutcome {
     pub art_uri: str = ""
     pub art: ArtPixels = ArtPixels {}
     pub playlists: Vec<spotify.Playlist> = []
+    pub albums: Vec<spotify.Album> = []
+    pub artists: Vec<spotify.Artist> = []
     pub user_token: Option<spotify.UserToken> = .None
     /// Liked Songs count from `/v1/me/tracks` (0 when unavailable) and its error, e.g. a
     /// 403 "Insufficient client scope" for tokens granted before `user-library-read`.
@@ -115,6 +118,10 @@ pub service SearchWorker {
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> ()
     /// Loads the first few tracks (with album art URLs) for a playlist cover collage.
     fn fetch_playlist_preview(creds: spotify.Credentials, token: str, playlist_id: str) -> ()
+    /// Loads an album's tracks into a playlist-like tab keyed by `tab_key`.
+    fn fetch_album_tracks(creds: spotify.Credentials, token: str, album_id: str, tab_key: str) -> ()
+    /// Loads an artist's top tracks into a playlist-like tab keyed by `tab_key`.
+    fn fetch_artist_tracks(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str) -> ()
     /// Refreshes an expired/revoked user access token from its refresh token.
     fn refresh_token(client_id: str, refresh_token: str) -> ()
     /// Remembers the current OAuth client id + refresh token so 401s can auto-refresh.
@@ -304,6 +311,32 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         }
     }
 
+    fn fetch_album_tracks(creds: spotify.Credentials, token: str, album_id: str, tab_key: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 15, generation, creds: creds.clone(), token: token.clone(), playlist_id: tab_key.clone(), media_id: album_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn fetch_artist_tracks(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 16, generation, creds: creds.clone(), token: token.clone(), playlist_id: tab_key.clone(), media_id: artist_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
     fn check_update() -> () {
         let slot = slot_of(inner)
         let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
@@ -438,6 +471,8 @@ priv fn worker_token(creds: spotify.Credentials, cached: Option<spotify.Token>) 
 priv struct SearchBundle {
     pub tracks: Vec<spotify.Track> = []
     pub playlists: Vec<spotify.Playlist> = []
+    pub albums: Vec<spotify.Album> = []
+    pub artists: Vec<spotify.Artist> = []
 }
 
 priv fn search_bundle(token: str, query: str) -> Result<SearchBundle, spotify.Error> needs { http.Client } {
@@ -450,7 +485,17 @@ priv fn search_bundle(token: str, query: str) -> Result<SearchBundle, spotify.Er
                 .Ok(list) => list,
                 .Err(_) => []
             }
-            Result<SearchBundle, spotify.Error>.Ok(SearchBundle { tracks, playlists })
+            let al_res: Result<Vec<spotify.Album>, spotify.Error> = try spotify.search_albums(token, query)
+            let albums = match al_res {
+                .Ok(list) => list,
+                .Err(_) => []
+            }
+            let ar_res: Result<Vec<spotify.Artist>, spotify.Error> = try spotify.search_artists(token, query)
+            let artists = match ar_res {
+                .Ok(list) => list,
+                .Err(_) => []
+            }
+            Result<SearchBundle, spotify.Error>.Ok(SearchBundle { tracks, playlists, albums, artists })
         }
     }
 }
@@ -480,6 +525,27 @@ priv fn worker_search(creds: spotify.Credentials, query: str, cached: Option<spo
                 (.Err(err), cache)
             }
         }
+    }
+}
+
+/// Album tracks / artist top tracks with user-token preference and app-credential fallback.
+priv fn worker_collection_tracks(creds: spotify.Credentials, token: str, media_id: str, kind: u64, cached: Option<spotify.Token>) -> (Result<Vec<spotify.Track>, spotify.Error>, Option<spotify.Token>) needs { http.Client, std.sys.Clock } {
+    if token.len() > 0u64 {
+        let first: Result<Vec<spotify.Track>, spotify.Error> = if kind == 15u64 { try spotify.fetch_album_tracks(token, media_id) } else { try spotify.fetch_artist_top_tracks(token, media_id) }
+        match first {
+            .Ok(tracks) => return (.Ok(tracks), cached.clone()),
+            .Err(_) => {}
+        }
+    }
+    let token_result: Result<(str, spotify.Token), spotify.Error> = try worker_token(creds, cached)
+    let (access, cache) = match token_result {
+        .Ok((token_str, token_obj)) => (token_str, Option.Some(token_obj)),
+        .Err(err) => return (.Err(err), cached.clone()),
+    }
+    let result: Result<Vec<spotify.Track>, spotify.Error> = if kind == 15u64 { try spotify.fetch_album_tracks(access, media_id) } else { try spotify.fetch_artist_top_tracks(access, media_id) }
+    match result {
+        .Ok(tracks) => (.Ok(tracks), cache),
+        .Err(err) => (.Err(err), cache),
     }
 }
 
@@ -905,6 +971,14 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                     .Err(err) => SearchOutcome { kind: 8, generation: cmd.generation, error: .Some(err), user_token: refreshed },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 15u64 || cmd.kind == 16u64 {
+                let (res, new_cached) = worker_collection_tracks(cmd.creds, cmd.token, cmd.media_id, cmd.kind, cached)
+                cached = new_cached
+                let outcome = match res {
+                    .Ok(tracks) => SearchOutcome { kind: 3, generation: cmd.generation, tracks, playlist_id: cmd.playlist_id.clone() },
+                    .Err(err) => SearchOutcome { kind: 3, generation: cmd.generation, error: .Some(err), playlist_id: cmd.playlist_id.clone() },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 14u64 {
                 let (preview_res, new_cached) = worker_preview_tracks(cmd.creds, cmd.token, cmd.playlist_id, cached)
                 cached = new_cached
@@ -986,7 +1060,7 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                     let (result, new_cached) = worker_search(cmd.creds, cmd.query, cached)
                     cached = new_cached
                     let outcome = match result {
-                        .Ok(bundle) => SearchOutcome { generation: cmd.generation, tracks: bundle.tracks, playlists: bundle.playlists }
+                        .Ok(bundle) => SearchOutcome { generation: cmd.generation, tracks: bundle.tracks, playlists: bundle.playlists, albums: bundle.albums, artists: bundle.artists }
                         .Err(err) => SearchOutcome { generation: cmd.generation, error: .Some(err) },
                     }
                     let jobs: Vec<(str, str)> = []

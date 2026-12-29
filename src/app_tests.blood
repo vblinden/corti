@@ -37,6 +37,8 @@ priv struct Recorder {
     pub playlist_fetches: u64 = 0
     pub playlist_track_fetches: u64 = 0
     pub playlist_preview_fetches: u64 = 0
+    pub album_track_fetches: u64 = 0
+    pub artist_track_fetches: u64 = 0
     pub playlist_track_offsets: Vec<u64> = []
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
@@ -232,6 +234,14 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.playlist_preview_fetches += 1
         })
+    }
+
+    fn fetch_album_tracks(creds: spotify.Credentials, token: str, album_id: str, tab_key: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.album_track_fetches += 1 })
+    }
+
+    fn fetch_artist_tracks(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.artist_track_fetches += 1 })
     }
 
     fn refresh_token(client_id: str, refresh_token: str) -> () {
@@ -1050,6 +1060,63 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
         }
         assert max_reach >= 100.0 * 62.0 - 0.75
         assert str_in(st.art_pending, "spotify:track:h99")
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "search ranking includes albums and artists" {
+    let no_tracks: Vec<spotify.Track> = []
+    let no_playlists: Vec<spotify.Playlist> = []
+    let albums: Vec<spotify.Album> = [spotify.Album { id: "a1", name: "Honeybee", artists: "Olivia Rodrigo", uri: "spotify:album:a1", track_count: 10, image_url: "https://img.example/a.jpg" }]
+    let artists: Vec<spotify.Artist> = [spotify.Artist { id: "r1", name: "Honeybee", uri: "spotify:artist:r1", image_url: "https://img.example/r.jpg" }]
+    let hits = rank_search_results("Honeybee", no_tracks, no_playlists, albums, artists)
+    assert hits.len() == 2u64
+    assert hits[0].kind == 2u8 && hits[0].index == 0u64
+    assert hits[1].kind == 3u8 && hits[1].index == 0u64
+    assert hits[0].score == 1000u64 && hits[1].score == 1000u64
+}
+
+test "opening an album or artist result loads a playlist-like tab" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let al = spotify.Album { id: "al1", name: "Honeybee", artists: "Olivia Rodrigo", uri: "spotify:album:al1", track_count: 1, release_date: "2024-01-01", image_url: "https://img.example/a.jpg" }
+        open_album(mut st, al)
+        assert st.tabs.len() == 1u64
+        assert st.tabs[0].kind == 1u8 && st.tabs[0].key == "album:al1"
+        assert st.tabs[0].title == "Honeybee" && st.tabs[0].owner == "Olivia Rodrigo"
+        assert recorded(rec).album_track_fetches == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 3
+                playlist_id: "album:al1"
+                tracks: [spotify.Track { id: "t1", name: "honeybee", artists: "Olivia Rodrigo", album: "", duration_ms: 1000, uri: "spotify:track:t1" }]
+            })
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.tabs[0].loading
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].tracks[0].album == "Honeybee"
+        assert st.tabs[0].tracks[0].art_url == "https://img.example/a.jpg"
+
+        let ar = spotify.Artist { id: "ar1", name: "Olivia Rodrigo", uri: "spotify:artist:ar1", image_url: "https://img.example/r.jpg" }
+        open_artist(mut st, ar)
+        assert recorded(rec).artist_track_fetches == 1u64
+        let artist_tab = st.tabs.len() - 1u64
+        assert st.tabs[artist_tab].key == "artist:ar1" && st.tabs[artist_tab].title == "Olivia Rodrigo"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 3
+                playlist_id: "artist:ar1"
+                tracks: [spotify.Track { id: "t2", name: "vampire", artists: "Olivia Rodrigo", album: "GUTS", duration_ms: 1000, uri: "spotify:track:t2", art_url: "https://img.example/g.jpg" }]
+            })
+        })
+        let cmds2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds2)
+        assert st.tabs[artist_tab].tracks.len() == 1u64
+        assert st.tabs[artist_tab].tracks[0].name == "vampire"
+        assert st.tabs[artist_tab].tracks[0].art_url == "https://img.example/g.jpg"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -1915,7 +1982,9 @@ test "search results combine and rank songs and playlists by query closeness" {
         spotify.Playlist { id: "p1", name: "Songs like the instrumental in honeybee", uri: "spotify:playlist:p1", track_count: 20, owner: "grace" }
         spotify.Playlist { id: "p2", name: "Other", uri: "spotify:playlist:p2", track_count: 30, owner: "honeybee fan" }
     ]
-    let hits = rank_search_results("Honeybee", tracks, playlists)
+    let no_albums: Vec<spotify.Album> = []
+    let no_artists: Vec<spotify.Artist> = []
+    let hits = rank_search_results("Honeybee", tracks, playlists, no_albums, no_artists)
     assert hits.len() == 6u64
     assert hits[0].kind == 0u8 && hits[0].index == 0u64
     assert hits[1].kind == 1u8 && hits[1].index == 0u64
