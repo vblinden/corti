@@ -682,6 +682,48 @@ test "tabs switch with the header messages" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "tabs reorder by dragging and the close button only shows on hover" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.tabs = [
+            OpenTab { kind: 0, key: "a", title: "First" }
+            OpenTab { kind: 0, key: "b", title: "Second" }
+            OpenTab { kind: 0, key: "c", title: "Third" }
+        ]
+        st.active_tab = .Some(0u64)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.DragTab(0, 300.0), mut cmds)
+        assert st.tabs[0].title == "Second"
+        assert st.tabs[1].title == "Third"
+        assert st.tabs[2].title == "First"
+        assert st.active_tab is .Some(2u64)
+        update(mut st, move Msg.DragTab(2, -300.0), mut cmds)
+        assert st.tabs[0].title == "First"
+        assert st.tabs[1].title == "Second"
+        assert st.tabs[2].title == "Third"
+        assert st.active_tab is .Some(0u64)
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let row = ui.key("root").child("top").child("left").child("opentabs").child("tabrow").index(1u64)
+        let close_hit = row.child("t").child("vis").child("x").child("hit")
+        assert w.slab.v.decl.find(close_hit) is .None
+        let .Some(rix) = w.slab.shown.find(row) else { assert false; return }
+        let r = w.slab.shown.presented[rix]
+        w.input_with(mut st, ui.Input.Move { x: r.x + 12.0, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(close_hit) is .Some(_)
+        // A plain press/release on the tab (no drag) still activates it.
+        w.input_with(mut st, ui.Input.Down { x: r.x + 12.0, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x: r.x + 12.0, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.active_tab is .Some(1u64)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "Cmd+1 and Cmd+2 switch open tabs" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {

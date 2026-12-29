@@ -102,6 +102,7 @@ pub enum Msg {
     PlayHistory(u64)
     ActivateTab(u64)
     SelectTab(u64)
+    DragTab(u64, f32)
     CloseTab(u64)
     PlayTabTrack(u64, u64)
     OpenTabPlaylist(u64, u64)
@@ -491,6 +492,36 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
                 session_save(s)
+            }
+        }
+        .DragTab(from, dx) => {
+            let n = s.tabs.len()
+            if n > 1u64 && from < n {
+                let widths: Vec<f32> = []
+                for t in s.tabs { widths.push(tab_chip_width(t.title)) }
+                let centers: Vec<f32> = []
+                let cur = 0.0
+                for k in 0..n {
+                    centers.push(cur + widths[k] * 0.5)
+                    cur += widths[k] + 4.0
+                }
+                let c = centers[from] + dx
+                let target = from
+                if dx > 0.0 {
+                    for j in from + 1u64..n {
+                        if c > centers[j] { target = j } else { break }
+                    }
+                } else if dx < 0.0 {
+                    let j = from
+                    while j > 0u64 {
+                        j -= 1u64
+                        if c < centers[j] { target = j } else { break }
+                    }
+                }
+                if target != from {
+                    reorder_tab(mut s, from, target)
+                    session_save(s)
+                }
             }
         }
         .CloseTab(i) => {
@@ -2237,6 +2268,16 @@ priv fn lucide_volume(tint: ui.Color, size: f32, muted: bool, key: str, mut v: u
     })
 }
 
+/// Lucide `x` icon: two crossed lines.
+priv fn lucide_x(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(6.0, 6.0, s), icon_pt(18.0, 18.0, s), st)
+        c.line(icon_pt(18.0, 6.0, s), icon_pt(6.0, 18.0, s), st)
+    })
+}
+
 /// Lucide `loader-circle` spinner (rotates with frame time).
 priv fn lucide_loader(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas(key, ui.Size { w: size, h: size }, |mut c, t| {
@@ -2406,13 +2447,43 @@ priv fn title_plus_button(p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+/// Width of a titlebar tab chip (matches `open_tab_chip`'s fixed layout).
+priv fn tab_chip_width(raw_title: str) -> f32 {
+    let title = truncate(raw_title, 22)
+    72.0 + title.len().to_f32() * 7.2
+}
+
+/// Moves tab `from` to index `to`, keeping the active-tab selection on the same tab.
+priv fn reorder_tab(mut s: State, from: u64, to: u64) {
+    let n = s.tabs.len()
+    if from >= n || to >= n || from == to { return }
+    let tab = match s.tabs.try_remove(from) {
+        .Some(t) => t
+        .None => return
+    }
+    s.tabs.insert(to, move tab) catch { err => { let _ = err; return } }
+    match s.active_tab {
+        .Some(a) => {
+            if a == from {
+                s.active_tab = .Some(to)
+            } else if from < to && a > from && a <= to {
+                s.active_tab = .Some(a - 1u64)
+            } else if from > to && a >= to && a < from {
+                s.active_tab = .Some(a + 1u64)
+            }
+        }
+        .None => {}
+    }
+}
+
 /// One open titlebar tab (search results or a playlist): raised pill with brand/kind icon, title
 /// and close ×.
 priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
     let tb = s.tabs[i]
     let active = s.active_tab is .Some(a) && a == i
     let title = truncate(tb.title, 22)
-    let w = 68.0 + title.len().to_f32() * 7.2
+    let w = tab_chip_width(tb.title)
+    let row_id = v.id_at("tabrow", i)
     let tab_st = v.style(ui.Style {
         bg: .Some(if active { p.elevated } else { ui.Color.clear() })
         hover_bg: .Some(if active { p.elevated } else { p.hover })
@@ -2425,12 +2496,19 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
         font: ui.Font.sized(0.0, 0u8)
     })
     let tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(if active { p.text } else { p.muted }) })
-    let close_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), corners: .Rounded, radius: 4.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
-    let close_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(if active { p.subtle } else { p.subtle }), text_align: .Some(.Center) })
-    v.row_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+    let close_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let pad_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.row_at("tabrow", i, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+        let show_close = v.hover_within(row_id)
         v.stack("t", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.button_box("hit", title, .Fill, .Fill, tab_st, move Msg.ActivateTab(i))
-            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 5.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                match ev.kind {
+                    .End => if std.f32.abs(ev.dx) >= 4.0 { Option.Some(Msg.DragTab(i, ev.dx)) } else { Option.Some(Msg.ActivateTab(i)) }
+                    _ => Option.None
+                }
+            })
+            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 3.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 if tb.tracks.len() > 0 {
                     let tr = tb.tracks[0]
                     cover_art("art", tr.uri, tr.id, 18.0, s.art, mut v)
@@ -2443,11 +2521,15 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
                     }
                 }
                 v.text_box("title", title, .Fill, .Fixed(18.0), tx)
-                v.stack("x", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0) }) { mut v =>
-                    v.button_box("hit", "Close tab", .Fill, .Fill, close_st, move Msg.CloseTab(i))
-                    v.row("xvis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        v.decorative()
-                        v.text("glyph", "×", close_tx)
+                v.stack("x", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v =>
+                    if show_close {
+                        v.button_box("hit", "Close tab", .Fill, .Fill, close_st, move Msg.CloseTab(i))
+                        v.row("xvis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.decorative()
+                            lucide_x(if active { p.muted } else { p.subtle }, 15.0, "glyph", mut v)
+                        }
+                    } else {
+                        v.rect("pad", ui.Box { w: .Fill, h: .Fill, style: pad_st })
                     }
                 }
             }
@@ -2456,12 +2538,17 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
+    // Compensate for UI zoom so the custom titlebar keeps its physical 52 pt height and 94 pt
+    // leading inset; this keeps our icons centered on the native macOS traffic lights.
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let top_h = 52.0 / ui_sc
+    let left_pad = 94.0 / ui_sc
     v.row("top", ui.Box {
         w: .Fill
-        h: .Fixed(52.0)
+        h: .Fixed(top_h)
         align: .Center
         justify: .Start
-        pad: ui.Insets { left: 94.0, right: 14.0, top: 0.0, bottom: 0.0 }
+        pad: ui.Insets { left: left_pad, right: 14.0, top: 0.0, bottom: 0.0 }
     }) { mut v =>
         v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
