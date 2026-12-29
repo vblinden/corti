@@ -227,6 +227,7 @@ pub fn curate(cfg_in: Config, prompt: str) -> Vec<Mix> needs { http.Client } fai
         if is_oc { req = req.with_header("x-opencode-session", "ses_corti_curator") ?? fail .Request }
     }
     req = req.with_header("Accept", "application/json") ?? fail .Request
+    req = req.with_header("User-Agent", "Corti/${corti.APP_VERSION}") ?? fail .Request
     req = req.with_json_body(payload)
     req = req.with_timeout(timeout())
     req = req.with_max_response_bytes(2_000_000u64)
