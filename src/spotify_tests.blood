@@ -121,6 +121,35 @@ test "playlist details fetch description, owner, followers and track total" {
     }
 }
 
+test "devices decode and transfer sends PUT with device id" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/me/player/devices", 200u16, r#"{"devices":[{"id":"d1","name":"Phone","type":"Smartphone","is_active":true,"is_private_session":false,"is_restricted":false,"volume_percent":55},{"id":"d2","name":"Corti","type":"Computer","is_active":false,"is_restricted":false}]}"#)
+        http.ClientStubCtrl.on_put("/v1/me/player", 204u16, "")
+        let devices = spotify.fetch_devices("tok")?
+        assert devices.len() == 2u64
+        assert devices[0].id == "d1"
+        assert devices[0].name == "Phone"
+        assert devices[0].kind == "Smartphone"
+        assert devices[0].is_active
+        assert devices[0].volume_percent is .Some(55u64)
+        assert devices[1].kind == "Computer"
+        assert !devices[1].is_active
+        spotify.transfer_playback("tok", "d1", false)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[1].method == http.Method.Put
+        assert sent[1].url == "https://api.spotify.com/v1/me/player"
+        assert sent[1].headers.get("Authorization") == .Some("Bearer tok")
+        match sent[1].body {
+            .Text { data } => {
+                assert data.contains("\"device_ids\":[\"d1\"]")
+                assert data.contains("\"play\":false")
+            }
+            _ => assert false,
+        }
+    }
+}
+
 test "search decodes an empty result set" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[]}}"#)

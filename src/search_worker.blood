@@ -34,6 +34,8 @@ pub struct SearchCmd {
     pub verifier: str = ""
     pub client_id: str = ""
     pub redirect_uri: str = ""
+    pub device_id: str = ""
+    pub play_on_device: bool = false
 }
 
 /// One worker outcome: search results / playlist tracks (`tracks`), playlists (`playlists`),
@@ -61,6 +63,8 @@ pub struct SearchOutcome {
     pub update_url: str = ""
     pub update_page_url: str = ""
     pub update_error: str = ""
+    /// Available Spotify Connect devices (kind 7 outcomes).
+    pub devices: Vec<spotify.Device> = []
 }
 
 /// Background search/art control for the app.
@@ -85,6 +89,10 @@ pub service SearchWorker {
     fn set_user_auth(client_id: str, refresh_token: str) -> ()
     /// Checks GitHub for the latest published Corti release.
     fn check_update() -> ()
+    /// Lists available Spotify Connect playback devices.
+    fn fetch_devices(token: str) -> ()
+    /// Transfers playback to a Spotify Connect device.
+    fn transfer_playback(token: str, device_id: str, play: bool) -> ()
     /// Takes the next finished outcome (FIFO), if one has landed.
     fn poll() -> Option<SearchOutcome>
     fn is_running() -> bool
@@ -255,6 +263,32 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 9, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, client_id: client_id.clone(), token: refresh_token.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn fetch_devices(token: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 10, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn transfer_playback(token: str, device_id: str, play: bool) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 11, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), device_id: device_id.clone(), play_on_device: play })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -559,6 +593,54 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                         library_outcome(4u64, cmd.generation, tok)
                     }
                     .Err(err) => SearchOutcome { kind: 4, generation: cmd.generation, error: .Some(err) },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 10u64 {
+                let access = cmd.token.clone()
+                let refreshed: Option<spotify.UserToken> = .None
+                let result: Result<Vec<spotify.Device>, spotify.Error> = try spotify.fetch_devices(access)
+                let unauthorized = match result {
+                    .Err(err) => is_unauthorized(err),
+                    .Ok(_) => false,
+                }
+                if unauthorized {
+                    match refresh_worker_user(user_client_id, user_refresh_token) {
+                        .Some(tok) => {
+                            access = tok.access_token.clone()
+                            if tok.refresh_token.len() > 0u64 { user_refresh_token = tok.refresh_token.clone() }
+                            refreshed = .Some(tok)
+                            result = try spotify.fetch_devices(access)
+                        }
+                        .None => {}
+                    }
+                }
+                let outcome = match result {
+                    .Ok(devices) => SearchOutcome { kind: 7, generation: cmd.generation, devices, user_token: refreshed },
+                    .Err(err) => SearchOutcome { kind: 7, generation: cmd.generation, error: .Some(err), user_token: refreshed },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 11u64 {
+                let access = cmd.token.clone()
+                let refreshed: Option<spotify.UserToken> = .None
+                let result: Result<(), spotify.Error> = try spotify.transfer_playback(access, cmd.device_id, cmd.play_on_device)
+                let unauthorized = match result {
+                    .Err(err) => is_unauthorized(err),
+                    .Ok(_) => false,
+                }
+                if unauthorized {
+                    match refresh_worker_user(user_client_id, user_refresh_token) {
+                        .Some(tok) => {
+                            access = tok.access_token.clone()
+                            if tok.refresh_token.len() > 0u64 { user_refresh_token = tok.refresh_token.clone() }
+                            refreshed = .Some(tok)
+                            result = try spotify.transfer_playback(access, cmd.device_id, cmd.play_on_device)
+                        }
+                        .None => {}
+                    }
+                }
+                let outcome = match result {
+                    .Ok(_) => SearchOutcome { kind: 8, generation: cmd.generation, user_token: refreshed },
+                    .Err(err) => SearchOutcome { kind: 8, generation: cmd.generation, error: .Some(err), user_token: refreshed },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 8u64 {

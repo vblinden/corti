@@ -278,9 +278,27 @@ pub struct Playlist {
     pub followers: u64 = 0
 }
 
+/// One Spotify Connect playback device returned by `/me/player/devices`.
+@derive(std.Json)
+pub struct Device {
+    pub id: str = ""
+    pub name: str = ""
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub is_active: bool = false
+    pub is_private_session: bool = false
+    pub is_restricted: bool = false
+    pub volume_percent: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct DevicesBody {
+    devices: Vec<Device> = []
+}
+
 const AUTHORIZE_URL: str = "https://accounts.spotify.com/authorize"
 const ME_PLAYLISTS_URL: str = "https://api.spotify.com/v1/me/playlists?limit=50&offset="
-const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read"
+const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read user-read-playback-state user-modify-playback-state"
 
 /// A fresh PKCE code verifier (86 chars, base64url of 64 random bytes).
 pub fn pkce_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -486,6 +504,35 @@ pub fn fetch_playlist_details(token: str, playlist_id: str) -> Playlist needs { 
     let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
     Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers }
+}
+
+/// Lists the account's available Spotify Connect devices.
+pub fn fetch_devices(token: str) -> Vec<Device> needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.get("https://api.spotify.com/v1/me/player/devices")
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let body: DevicesBody = std.json.decode_bytes<DevicesBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    body.devices
+}
+
+/// Transfers playback to `device_id`. `play = false` keeps the account's current playback state.
+pub fn transfer_playback(token: str, device_id: str, play: bool) -> () needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.put("https://api.spotify.com/v1/me/player")
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_header("Content-Type", "application/json") ?? fail Error.Request
+    let play_json = if play { "true" } else { "false" }
+    req = req.with_text_body("{\"device_ids\":[\"${device_id}\"],\"play\":${play_json}}")
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 204u16 && resp.status != 200u16 {
+        fail .Api { status: resp.status, message: api_error_message(resp) }
+    }
 }
 
 @derive(std.Json)

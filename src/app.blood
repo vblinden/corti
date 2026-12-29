@@ -159,6 +159,10 @@ pub enum Msg {
     DownloadSoloist
     InstallUpdate
     CheckUpdates
+    ToggleDevices
+    CloseDevices
+    RefreshDevices
+    SelectDevice(u64)
     OpenUrl(str)
     OpenSpotifyApp
     ZoomIn
@@ -296,6 +300,15 @@ pub struct State {
     pub update_error: str = ""
     pub update_last_check_ns: i64 = 0
     pub update_installing: bool = false
+    /// Spotify Connect playback-device picker state.
+    pub devices: Vec<spotify.Device> = []
+    pub devices_loading: bool = false
+    pub devices_error: str = ""
+    pub devices_auth_needed: bool = false
+    pub device_menu_open: bool = false
+    pub device_transferring: bool = false
+    pub device_target_id: str = ""
+    pub device_target_name: str = ""
     /// Open playlist tab to restore when leaving Settings (else History).
     pub settings_return_playlist: Option<u64> = .None
 }
@@ -408,6 +421,25 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .InstallUpdate => install_update(mut s, mut cmds)
         .CheckUpdates => {
             check_for_updates(mut s, true)
+            cmds.after(std.time.millis(150), Msg.SearchPoll)
+        }
+        .ToggleDevices => {
+            if s.device_menu_open {
+                s.device_menu_open = false
+            } else {
+                s.device_menu_open = true
+                s.sort_menu_open = false
+                refresh_devices(mut s)
+                cmds.after(std.time.millis(150), Msg.SearchPoll)
+            }
+        }
+        .CloseDevices => s.device_menu_open = false
+        .RefreshDevices => {
+            refresh_devices(mut s)
+            cmds.after(std.time.millis(150), Msg.SearchPoll)
+        }
+        .SelectDevice(i) => {
+            select_device(mut s, i)
             cmds.after(std.time.millis(150), Msg.SearchPoll)
         }
         .OpenUrl(url) => {
@@ -660,7 +692,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.sort_menu_open = false
             } else {
                 match s.active_tab {
-                    .Some(ti) => if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 { s.sort_menu_open = true },
+                    .Some(ti) => if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 { s.sort_menu_open = true; s.device_menu_open = false },
                     .None => {}
                 }
             }
@@ -691,7 +723,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             refresh_from_player(mut s)
             maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.update_checking { poll_search(mut s, mut cmds) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.update_checking || s.devices_loading || s.device_transferring { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
             if s.update_checking && s.update_last_check_ns > 0i64 && now_ns > s.update_last_check_ns && now_ns - s.update_last_check_ns > 15_000_000_000i64 {
@@ -1013,9 +1045,61 @@ priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.
 // Updates (GitHub releases)
 // ---------------------------------------------------------------------------------------------
 
+/// Refreshes Spotify Connect devices for the picker.
+priv fn refresh_devices(mut s: State) needs { SearchWorker } {
+    s.devices_error = ""
+    s.devices_auth_needed = false
+    if s.demo {
+        s.devices_loading = false
+        s.devices = []
+        s.devices_error = "Device selection is unavailable in demo mode."
+        return
+    }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.devices_loading = true
+            s.devices = []
+            SearchWorker.fetch_devices(tok.access_token)
+            return
+        }
+    }
+    s.devices_loading = false
+    s.devices = []
+    s.devices_error = "Connect Spotify to choose a playback device."
+    s.devices_auth_needed = true
+}
+
+/// Transfers Spotify playback to device `i` in the current list.
+priv fn select_device(mut s: State, i: u64) needs { SearchWorker } {
+    if i >= s.devices.len() { return }
+    let dev = s.devices[i]
+    if dev.is_restricted {
+        s.devices_error = "Spotify marks ${dev.name} as unavailable for remote control."
+        return
+    }
+    if dev.id.len() == 0u64 {
+        s.devices_error = "Spotify did not provide an id for ${dev.name}."
+        return
+    }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.device_target_id = dev.id.clone()
+            s.device_target_name = dev.name.clone()
+            s.device_transferring = true
+            s.devices_error = ""
+            s.devices_auth_needed = false
+            SearchWorker.transfer_playback(tok.access_token, dev.id, false)
+            return
+        }
+    }
+    s.devices_error = "Connect Spotify to choose a playback device."
+    s.devices_auth_needed = true
+}
+
 /// Opens Settings, remembering an active playlist tab so Back returns there.
 priv fn enter_settings(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.sort_menu_open = false
+    s.device_menu_open = false
     if s.tab is .Settings && s.active_tab is .None { return }
     let return_pl: Option<u64> = .None
     match s.active_tab {
@@ -1339,6 +1423,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
     if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
     if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
     if s.update_checking { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+    if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
 }
 
 /// Processes one worker outcome (if any) and reports whether one was consumed.
@@ -1355,6 +1440,44 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             if outcome.user_token is .Some(tok) {
                 adopt_user_token(mut s, tok)
+            }
+            if outcome.kind == 7u64 {
+                s.devices_loading = false
+                match outcome.error {
+                    .Some(err) => {
+                        s.devices_error = spotify.Error.message(err)
+                        s.devices_auth_needed = err is .Api { status: 403u16, .. }
+                        s.devices = []
+                    }
+                    .None => {
+                        s.devices_error = ""
+                        s.devices_auth_needed = false
+                        s.devices = outcome.devices
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 8u64 {
+                s.device_transferring = false
+                match outcome.error {
+                    .Some(err) => {
+                        s.devices_error = spotify.Error.message(err)
+                        s.devices_auth_needed = err is .Api { status: 403u16, .. }
+                    }
+                    .None => {
+                        s.devices_error = ""
+                        s.devices_auth_needed = false
+                        let target = s.device_target_id.clone()
+                        for j in 0..s.devices.len() {
+                            s.devices[j].is_active = s.devices[j].id == target
+                        }
+                        s.device_menu_open = false
+                        if s.device_target_name.len() > 0u64 {
+                            s.notice = "Switched playback to ${s.device_target_name}"
+                        }
+                    }
+                }
+                return true
             }
             if outcome.kind == 6u64 {
                 s.update_checking = false
@@ -1426,6 +1549,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         s.playlists = move list
                     }
                 }
+                if outcome.kind == 4u64 && s.device_menu_open { refresh_devices(mut s) }
                 return true
             }
             if outcome.kind == 3u64 {
@@ -2214,6 +2338,7 @@ priv struct PaletteAction {
 
 priv fn open_palette(mut s: State) {
     s.sort_menu_open = false
+    s.device_menu_open = false
     s.palette_open = true
     s.palette_query = ""
     s.palette_results = []
@@ -2656,6 +2781,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if !s.palette_open && s.tab is .Settings && s.active_tab is .None {
             v.key(.Escape, ui.Mods {}, Msg.TabSettings)
         }
+        if s.device_menu_open {
+            v.key(.Escape, ui.Mods {}, Msg.CloseDevices)
+        }
         draw_top(s, p, mut v)
         // OpenCode-style shell in a shell: the gray titlebar sits over an inset rounded black
         // content frame (the command palette overlays this frame when open).
@@ -2683,6 +2811,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 }
                 if !(s.phase is .Loading) { draw_now_playing(s, p, mut v) }
             }
+            if s.device_menu_open { draw_device_menu(s, p, mut v) }
             if s.sort_menu_open { draw_sort_menu(s, p, mut v) }
             if s.palette_open { draw_palette(s, p, mut v) }
         }
@@ -3008,7 +3137,70 @@ priv fn lucide_user(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     })
 }
 
-/// Lucide `volume-2` (or `volume-x` when muted) icon.
+/// Lucide `monitor` icon: desktop/computer device.
+priv fn lucide_monitor(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(3.0, 4.0, s), icon_pt(21.0, 4.0, s), st)
+        c.line(icon_pt(21.0, 4.0, s), icon_pt(21.0, 16.0, s), st)
+        c.line(icon_pt(21.0, 16.0, s), icon_pt(3.0, 16.0, s), st)
+        c.line(icon_pt(3.0, 16.0, s), icon_pt(3.0, 4.0, s), st)
+        c.line(icon_pt(8.0, 21.0, s), icon_pt(16.0, 21.0, s), st)
+        c.line(icon_pt(12.0, 16.0, s), icon_pt(12.0, 21.0, s), st)
+    })
+}
+
+/// Lucide `smartphone` icon: phone/tablet device.
+priv fn lucide_smartphone(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(8.0, 2.0, s), icon_pt(16.0, 2.0, s), st)
+        c.line(icon_pt(16.0, 2.0, s), icon_pt(18.0, 4.0, s), st)
+        c.line(icon_pt(18.0, 4.0, s), icon_pt(18.0, 20.0, s), st)
+        c.line(icon_pt(18.0, 20.0, s), icon_pt(16.0, 22.0, s), st)
+        c.line(icon_pt(16.0, 22.0, s), icon_pt(8.0, 22.0, s), st)
+        c.line(icon_pt(8.0, 22.0, s), icon_pt(6.0, 20.0, s), st)
+        c.line(icon_pt(6.0, 20.0, s), icon_pt(6.0, 4.0, s), st)
+        c.line(icon_pt(6.0, 4.0, s), icon_pt(8.0, 2.0, s), st)
+        c.line(icon_pt(11.0, 18.0, s), icon_pt(13.0, 18.0, s), st)
+    })
+}
+
+/// Lucide `speaker` icon: speaker/TV device.
+priv fn lucide_speaker(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(5.0, 3.0, s), icon_pt(19.0, 3.0, s), st)
+        c.line(icon_pt(19.0, 3.0, s), icon_pt(21.0, 5.0, s), st)
+        c.line(icon_pt(21.0, 5.0, s), icon_pt(21.0, 19.0, s), st)
+        c.line(icon_pt(21.0, 19.0, s), icon_pt(19.0, 21.0, s), st)
+        c.line(icon_pt(19.0, 21.0, s), icon_pt(5.0, 21.0, s), st)
+        c.line(icon_pt(5.0, 21.0, s), icon_pt(3.0, 19.0, s), st)
+        c.line(icon_pt(3.0, 19.0, s), icon_pt(3.0, 5.0, s), st)
+        c.line(icon_pt(3.0, 5.0, s), icon_pt(5.0, 3.0, s), st)
+        c.arc(icon_pt(12.0, 14.0, s), 3.6 * s, 0.0, 6.2831853, st)
+        c.arc(icon_pt(12.0, 14.0, s), 0.9 * s, 0.0, 6.2831853, st)
+        c.line(icon_pt(7.0, 7.0, s), icon_pt(8.0, 7.0, s), st)
+    })
+}
+
+priv fn lucide_device_kind(kind: str, tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    let k = std.text.lower(kind)
+    if k == "smartphone" || k == "tablet" {
+        lucide_smartphone(tint, size, key, mut v)
+    } else if k == "speaker" {
+        lucide_speaker(tint, size, key, mut v)
+    } else if k == "tv" || k == "castvideo" || k == "castaudio" {
+        lucide_monitor(tint, size, key, mut v)
+    } else {
+        lucide_monitor(tint, size, key, mut v)
+    }
+}
+
+/// Lucide `volume-2` icon./// Lucide `volume-2` (or `volume-x` when muted) icon.
 priv fn lucide_volume(tint: ui.Color, size: f32, muted: bool, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = icon_stroke(tint, size)
@@ -4086,6 +4278,7 @@ priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.text_box("title", title, .Fill, .Fixed(21.0), title_st)
                     v.text_box("sub", sub, .Fill, .Fixed(17.0), sub_st)
                 }
+                device_button(s, p, mut v)
                 volume_control(np, p, mut v)
                 v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                     transport_button(p, "prev", 0u8, "Previous track", move Msg.PrevTrack, false, mut v)
@@ -4096,6 +4289,98 @@ priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
             // Always mounted with the track row: hiding it on a transient duration of 0
             // collapsed the bar and made the whole player jump while switching songs.
             if has_track { draw_progress(np, p, mut v) }
+        }
+    }
+}
+
+/// Small device-picker button in the now-playing bar.
+priv fn device_button(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let open = s.device_menu_open
+    let st = v.style(ui.Style {
+        bg: .Some(if open { p.elevated } else { ui.Color.clear() })
+        hover_bg: .Some(if open { p.elevated } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    v.stack("devicebtn", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+        v.button_box("hit", "Choose playback device", .Fill, .Fill, st, Msg.ToggleDevices)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            lucide_monitor(if open { p.accent } else { p.muted }, 16.0, "i", mut v)
+        }
+    }
+}
+
+/// Spotify Connect device picker overlay anchored above the now-playing bar.
+priv fn draw_device_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 10.0, pad: ui.Insets.all(6.0), overlay: true, blocks_input: true })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 } })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero() })
+    let active_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.elevated), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero() })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let name_active_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.accent) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 6.0 } })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.danger), pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 6.0 } })
+    v.stack("devicemenu", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseDevices)
+        v.decorative()
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, right: 18.0, top: 0.0, bottom: 120.0 } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(300.0), h: .Hug, style: card_st, gap: 2.0 }) { mut v =>
+                v.text("title", "PLAYBACK DEVICE", head_st)
+                if s.device_transferring {
+                    v.row("switching", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                        v.text("name", truncate("Switching to ${s.device_target_name}…", 32), name_st)
+                    }
+                } else if s.devices_loading {
+                    v.row("loading", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                        v.text("name", "Looking for devices…", name_st)
+                    }
+                } else if s.devices_error.len() > 0u64 {
+                    v.text("error", truncate(s.devices_error, 120), err_st)
+                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+                        v.decorative()
+                        if s.devices_auth_needed {
+                            let label = if s.user_token is .None { "Connect Spotify" } else { "Reconnect Spotify" }
+                            flat_button(p, "devconnect", label, Msg.PlaylistConnect, true, mut v)
+                        } else {
+                            flat_button(p, "devretry", "Try again", Msg.RefreshDevices, false, mut v)
+                        }
+                    }
+                } else if s.devices.len() == 0u64 {
+                    v.text("empty", "No devices found. Open Spotify on your phone or computer, or start playing on Corti.", body_st)
+                } else {
+                    for i in 0..s.devices.len() {
+                        let d = s.devices[i]
+                        let active = d.is_active
+                        let rs = if active { active_st } else { row_st }
+                        let ns = if active { name_active_st } else { name_st }
+                        v.row_ix(1000u64 + i, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 }, style: rs }) { mut v =>
+                            v.on_click(move Msg.SelectDevice(i))
+                            v.row("ic", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                                v.decorative()
+                                lucide_device_kind(d.kind, if active { p.accent } else { p.muted }, 16.0, "i", mut v)
+                            }
+                            v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                                v.text_box("name", truncate(d.name, 34), .Fill, .Fixed(18.0), ns)
+                                let sub = if active { "Active device" } else if d.kind.len() > 0u64 { d.kind } else { "Spotify Connect" }
+                                v.text_box("kind", truncate(sub, 28), .Fill, .Fixed(14.0), sub_st)
+                            }
+                            if active { lucide_circle_check(p.accent, 15.0, "ok", mut v) }
+                        }
+                    }
+                }
+            }
         }
     }
 }
