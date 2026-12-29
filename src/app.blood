@@ -167,6 +167,8 @@ pub struct OpenTab {
     pub vlist: Option<ui.VList> = Option.None
     pub vlist_len: u64 = 0
     pub vlist_view: f32 = 0.0
+    /// Last measured real scrollbar/viewport height (cleared on resize/zoom).
+    pub list_view_h: f32 = 0.0
     pub sorted_cache: Vec<spotify.Track> = []
     pub sorted_sort: u64 = 0
     pub sorted_len: u64 = 0
@@ -215,7 +217,8 @@ pub enum Msg {
     PlayTabTrack(u64, u64)
     ScrollTrackList(f32)
     SetTrackScrollRatio(f32)
-    ScrollbarGrab(f32)
+    ScrollbarGrab(f32, f32, f32)
+    ScrollbarMove(f32, f32)
     ScrollbarRelease
     OpenTabPlaylist(u64, u64)
     QueryChanged(str)
@@ -353,6 +356,8 @@ pub struct State {
     pub session_saved_ns: i64 = 0
     /// True while the playlist scrollbar thumb is being dragged.
     pub scrollbar_dragging: bool = false
+    /// Pointer offset within the scrollbar thumb during a drag.
+    pub scrollbar_grab_offset: f32 = 0.0
     /// Per-playlist sort preferences, remembered even after a tab is closed.
     pub playlist_sorts: Vec<PlaylistSortPref> = []
     /// Query of the in-flight search (becomes the new search tab's title) and id of the
@@ -818,11 +823,20 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
         .ScrollTrackList(dy) => scroll_track_list(mut s, dy)
         .SetTrackScrollRatio(ratio) => set_track_list_scroll_ratio(mut s, ratio)
-        .ScrollbarGrab(ratio) => {
+        .ScrollbarGrab(ratio, bar_h, grab_off) => {
             s.scrollbar_dragging = true
+            s.scrollbar_grab_offset = grab_off
+            set_active_list_view_h(mut s, bar_h)
             set_track_list_scroll_ratio(mut s, ratio)
         }
-        .ScrollbarRelease => s.scrollbar_dragging = false
+        .ScrollbarMove(ratio, bar_h) => {
+            set_active_list_view_h(mut s, bar_h)
+            set_track_list_scroll_ratio(mut s, ratio)
+        }
+        .ScrollbarRelease => {
+            s.scrollbar_dragging = false
+            s.scrollbar_grab_offset = 0.0
+        }
         .OpenTabPlaylist(tab, idx) => {
             if tab < s.tabs.len() && idx < s.tabs[tab].playlists.len() {
                 let pl = s.tabs[tab].playlists[idx].clone()
@@ -834,15 +848,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .PlayHistory(i) => play_history_track(mut s, i, mut cmds)
         .ZoomIn => {
             s.ui_scale = clamp_scale(s.ui_scale + 100u64)
+            clear_list_view_overrides(mut s)
             session_save(s)
         }
         .ZoomOut => {
             let down = if s.ui_scale > 100u64 { s.ui_scale - 100u64 } else { 0u64 }
             s.ui_scale = clamp_scale(down)
+            clear_list_view_overrides(mut s)
             session_save(s)
         }
         .ZoomReset => {
             s.ui_scale = 1000u64
+            clear_list_view_overrides(mut s)
             session_save(s)
         }
         .WindowResized(w, h) => {
@@ -850,6 +867,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.window_sized = true
             s.window_w = w
             s.window_h = h
+            clear_list_view_overrides(mut s)
             if first_size && art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
         }
         .ToggleSortMenu => {
@@ -1195,11 +1213,42 @@ priv fn queue_tab_art(mut s: State, index: u64) {
     }
 }
 
-/// Estimated height of the track list inside the content shell (logical points).
+/// Height of the track list inside the content shell (logical points). Uses the real measured
+/// scrollbar viewport height when available, falling back to a layout estimate beforehand.
 priv fn track_list_view_h(s: State) -> f32 {
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && s.tabs[ti].list_view_h > 1.0 {
+                return s.tabs[ti].list_view_h
+            }
+        }
+        .None => {}
+    }
     let wh = if s.window_h > 0.0 { s.window_h } else { 640.0 }
     let h = wh - 330.0
     if h < 180.0 { 180.0 } else { h }
+}
+
+/// Records the real scrollbar viewport height from a pointer event and rebuilds the virtual
+/// list for that height when it changed (preserving the scroll offset).
+priv fn set_active_list_view_h(mut s: State, h: f32) {
+    if h <= 1.0 { return }
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && (s.tabs[ti].list_view_h - h).abs() > 0.5 {
+                s.tabs[ti].list_view_h = h
+                ensure_active_track_list(mut s)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Clears measured list heights after a window/zoom size change so they are re-measured.
+priv fn clear_list_view_overrides(mut s: State) {
+    for i in 0..s.tabs.len() {
+        s.tabs[i].list_view_h = 0.0
+    }
 }
 
 /// Rebuilds the active playlist's virtual list when its track count changes, and keeps a
@@ -4165,19 +4214,34 @@ priv fn draw_track_scrollbar(s: State, p: Palette, tab_idx: u64, mut v: ui.View<
             }
         }
         let dragging = s.scrollbar_dragging
+        let grab_off = s.scrollbar_grab_offset
         v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel), |move e| match e.kind {
             .Down { .. } => {
-                let travel_h = e.rect.h - thumb_h
-                let raw = if travel_h > 0.0 { (e.y - e.rect.y - thumb_h * 0.5) / travel_h } else { 0.0 }
+                let bar_h = e.rect.h
+                let actual_thumb = bar_h * bar_h / content_h
+                let actual_thumb_h = if actual_thumb < 28.0 { 28.0 } else { actual_thumb }
+                let travel_actual = bar_h - actual_thumb_h
+                let local_y = e.y
+                let on_thumb = local_y >= thumb_y && local_y <= thumb_y + thumb_h
+                let grab = if on_thumb && thumb_h > 0.0 {
+                    ((local_y - thumb_y) / thumb_h) * actual_thumb_h
+                } else {
+                    actual_thumb_h * 0.5
+                }
+                let raw = if travel_actual > 0.0 { (local_y - grab) / travel_actual } else { 0.0 }
                 let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
-                ui.Reply.Send(Msg.ScrollbarGrab(clamped))
+                ui.Reply.Send(Msg.ScrollbarGrab(clamped, bar_h, grab))
             }
             .Move { .. } => {
                 if dragging {
-                    let travel_h = e.rect.h - thumb_h
-                    let raw = if travel_h > 0.0 { (e.y - e.rect.y - thumb_h * 0.5) / travel_h } else { 0.0 }
+                    let bar_h = e.rect.h
+                    let actual_thumb = bar_h * bar_h / content_h
+                    let actual_thumb_h = if actual_thumb < 28.0 { 28.0 } else { actual_thumb }
+                    let travel_actual = bar_h - actual_thumb_h
+                    let local_y = e.y
+                    let raw = if travel_actual > 0.0 { (local_y - grab_off) / travel_actual } else { 0.0 }
                     let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
-                    ui.Reply.Send(Msg.SetTrackScrollRatio(clamped))
+                    ui.Reply.Send(Msg.ScrollbarMove(clamped, bar_h))
                 } else {
                     ui.Reply.Pass
                 }

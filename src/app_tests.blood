@@ -1417,6 +1417,23 @@ test "scrollbar drags only while pressed" {
         let br = w.slab.shown.presented[bix]
         let bx = br.x + br.w * 0.5
 
+        // Grabbing the thumb keeps the grab point (no jump to pointer center).
+        w.input_with(mut st, ui.Input.Down { x: bx, y: br.y + 10.0 }, draw, on_cmds)
+        assert st.scrollbar_dragging
+        let off_grab = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        assert off_grab == 0i64
+        w.input_with(mut st, ui.Input.Move { x: bx, y: br.y + 70.0 }, draw, on_cmds)
+        let off_thumb_drag = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        assert off_thumb_drag > 0i64
+        w.input_with(mut st, ui.Input.Up { x: bx, y: br.y + 70.0 }, draw, on_cmds)
+        assert !st.scrollbar_dragging
+
         w.input_with(mut st, ui.Input.Down { x: bx, y: br.y + br.h - 4.0 }, draw, on_cmds)
         assert st.scrollbar_dragging
         let off_down = match st.tabs[0].vlist {
