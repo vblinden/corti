@@ -292,13 +292,8 @@ test "a search for nothing shows a hint instead of calling Spotify" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
         let st = ready_state()
-        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-        let _ = w.step_with(st, mut sh, text, draw)
-        let go_id = ui.key("root").child("shellwrap").child("shell").child("search").child("go").child("hit")
-        w.input_with(mut st, ui.Input.Activate { id: go_id }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Search, mut cmds)
         assert st.notice == "Type an artist, song, or album to search."
         assert st.phase is Phase.Ready
         assert http.ClientStubCtrl.request_count() == 0u64
@@ -315,13 +310,8 @@ test "an API error shows the failed screen with Spotify's message" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
         let st = ready_state()
         st.query = "daft"
-        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-        let _ = w.step_with(st, mut sh, text, draw)
-        let go_id = ui.key("root").child("shellwrap").child("shell").child("search").child("go").child("hit")
-        w.input_with(mut st, ui.Input.Activate { id: go_id }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Search, mut cmds)
         assert st.searching
         assert st.phase is Phase.Ready
         let poll_cmds = ui.Cmds.new<Msg>()
@@ -330,6 +320,10 @@ test "an API error shows the failed screen with Spotify's message" {
         assert st.phase is Phase.Failed
         assert st.error == "Spotify answered 401: Invalid access token"
         // The failed card still draws.
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
@@ -960,6 +954,75 @@ test "palette overlay draws headlessly" {
     let text = ui.OutlineText {}
     let k = w.step_with(st, mut sh, text, draw)
     assert !(k is ui.engine.FrameKind.Idle)
+}
+
+test "pressing Enter on a palette search opens a results tab" {
+    let rec = new_recorder()
+    std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+        r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]
+        r.search_ready = true
+    })
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        // Enter before inline results land: switch to a loading search tab and run the search.
+        update(mut st, move Msg.PaletteRun, mut cmds)
+        assert !st.palette_open
+        assert st.tabs.len() == 1u64
+        assert st.tabs[0].kind == 0u8 && st.tabs[0].title == "daft"
+        assert st.tabs[0].loading
+        assert st.active_tab is .Some(0u64)
+        assert st.searching
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.tabs[0].loading
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].tracks[0].name == "One More Time"
+        assert st.phase is Phase.Results
+        // With inline results loaded, Enter opens the tab immediately from the preview.
+        let st2 = ready_state()
+        update(mut st2, move Msg.OpenPalette, mut cmds)
+        update(mut st2, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        let seq = st2.palette_search_seq
+        update(mut st2, move Msg.PaletteSearch(seq), mut cmds)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.search_ready = true })
+        update(mut st2, move Msg.SearchPoll, mut cmds)
+        assert st2.palette_results.len() == 1u64
+        assert st2.tabs.len() == 0u64
+        update(mut st2, move Msg.PaletteRun, mut cmds)
+        assert !st2.palette_open
+        assert st2.tabs.len() == 1u64
+        assert st2.tabs[0].tracks.len() == 1u64
+        assert st2.active_tab is .Some(0u64)
+        assert st2.notice == ""
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "clicking outside the command palette closes it" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.palette_open = true
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("palette").child("center").child("card")
+        let .Some(cix) = w.slab.shown.find(card) else { assert false; return }
+        let r = w.slab.shown.presented[cix]
+        // Inside the card does not dismiss.
+        w.input_with(mut st, ui.Input.Down { x: r.x + 20.0, y: r.y + 20.0 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x: r.x + 20.0, y: r.y + 20.0 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.palette_open
+        // Outside the card (dimmed backdrop) closes it.
+        w.input_with(mut st, ui.Input.Down { x: 20.0, y: 70.0 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x: 20.0, y: 70.0 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert !st.palette_open
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "hash_text is stable and distributes short ids" {

@@ -278,7 +278,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .SearchPoll => poll_search(mut s, mut cmds)
         .FocusSearch => {
             open_palette(mut s)
-            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("card").child("input").child("query"))
+            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
         }
         .Login => {
             player.Player.login() catch { err => { set_account_error(mut s, err.message); return } }
@@ -343,7 +343,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .OpenPalette => {
             open_palette(mut s)
-            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("card").child("input").child("query"))
+            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
         }
         .PaletteQueryChanged(text) => {
             s.palette_query = move text
@@ -374,7 +374,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .PaletteRun => {
             let entries = palette_entries(s)
-            if entries.len() > 0 {
+            let has_query = s.palette_query.trim().len() > 0
+            let can_search = s.config.is_complete() && s.account is .Ready
+            let open_results_tab = has_query && can_search && (entries.len() == 0 || (s.palette_selected == 0u64 && entries[0].kind == 0u8))
+            if open_results_tab {
+                submit_palette_search(mut s, mut cmds)
+            } else if entries.len() > 0 {
                 let sel = if s.palette_selected < entries.len() { s.palette_selected } else { entries.len() - 1 }
                 let e = entries[sel]
                 dispatch_palette_entry(mut s, e.kind, e.index, mut cmds)
@@ -875,8 +880,18 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
                         s.palette_results = []
                         return
                     }
+                    let msg = spotify.Error.message(err)
+                    let q = s.pending_query.clone()
+                    for j in 0..s.tabs.len() {
+                        if s.tabs[j].kind == 0u8 && s.tabs[j].key == q {
+                            s.tabs[j].loading = false
+                            s.tabs[j].error = msg.clone()
+                        }
+                    }
                     s.active_tab = .None
-                    set_failed(mut s, err)
+                    s.error = msg
+                    s.phase = Phase.Failed
+                    session_save(s)
                     return
                 }
                 .None => {}
@@ -1517,6 +1532,65 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
     }
 }
 
+/// Enter on a search query: close the palette and show the results in a search-results tab,
+/// starting a background search when the inline preview has not landed yet.
+priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let q = s.palette_query.trim()
+    if q.len() == 0 { return }
+    let preview = clone_tracks(s.palette_results)
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_search_seq += 1
+    s.palette_results = []
+    s.palette_searching = false
+    s.search_is_palette = false
+    s.pending_query = q.clone()
+    if preview.len() > 0 {
+        let table = clone_tracks(preview)
+        s.tracks = preview
+        let tab_idx = ensure_search_tab(mut s, q, move table)
+        s.tabs[tab_idx].loading = false
+        s.active_tab = .Some(tab_idx)
+        s.tab = .Search
+        s.phase = Phase.Results
+        s.notice = ""
+        for t in s.tracks {
+            if t.art_url.len() == 0 { continue }
+            if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
+            let queued = false
+            for job in s.art_outbox { if job.uri == t.uri { queued = true } }
+            if !queued { s.art_pending.push(t.uri.clone()) }
+        }
+        session_save(s)
+        if s.art_pending.len() > 0 { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+        return
+    }
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 0u8 && s.tabs[j].key == q { existing = .Some(j); break }
+    }
+    let tab_idx = match existing {
+        .Some(ti) => {
+            s.tabs[ti].loading = true
+            s.tabs[ti].error = ""
+            ti
+        }
+        .None => {
+            s.tabs.push(OpenTab { kind: 0, key: q.clone(), title: q.clone(), loading: true })
+            s.tabs.len() - 1
+        }
+    }
+    s.active_tab = .Some(tab_idx)
+    s.tab = .Search
+    s.phase = Phase.Results
+    s.tracks = []
+    s.notice = ""
+    s.search_generation = SearchWorker.start(q, s.config.to_credentials())
+    s.searching = true
+    session_save(s)
+    cmds.after(std.time.millis(30), Msg.SearchPoll)
+}
+
 /// All palette commands matching `palette_query` (case-insensitive substring of label or hint).
 pub fn palette_actions(s: State) -> Vec<PaletteAction> {
     let all: Vec<PaletteAction> = []
@@ -1570,7 +1644,7 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
         }
         6u64 => {
             open_palette(mut s)
-            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("card").child("input").child("query"))
+            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
         }
         9u64 => {
             if !s.demo && s.config.is_complete() && !s.engine_stopped {
@@ -1593,7 +1667,10 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
         bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
         corners: .Rounded
         radius: 10.0
+        overlay: true
+        blocks_input: true
     })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
     let card_st = v.style(ui.Style {
         bg: .Some(p.surface)
         border_w: 1.0
@@ -1601,6 +1678,8 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
         corners: .Rounded
         radius: 14.0
         pad: ui.Insets.all(12.0)
+        overlay: true
+        blocks_input: true
     })
     let field_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
@@ -1629,7 +1708,11 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
     let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let sec_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 8.0, top: 6.0, bottom: 2.0 } })
     let foot_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
-    v.col("palette", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim_st }) { mut v =>
+    v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.PaletteClose)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.col("card", ui.Box { w: .Fill, max_w: 640.0, h: .Hug, style: card_st, gap: 4.0 }) { mut v =>
             v.row("input", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
@@ -1677,11 +1760,12 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
             }
             v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 2.0 } }) { mut v =>
                 v.decorative()
-                v.text("keys", "↑↓ move · ↵ run · esc close", foot_st)
+                v.text("keys", "↑↓ move · ↵ open · esc close", foot_st)
                 if has_query && !s.palette_searching && s.palette_results.len() > 0 {
                     v.text("cnt", "${s.palette_results.len()} songs from Spotify", foot_st)
                 }
             }
+        }
         }
     }
 }
@@ -1742,7 +1826,6 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
     match s.tab {
         .Search => {
-            draw_search(s, p, mut v)
             if s.notice.len() > 0 { draw_notice(s, p, mut v) }
             draw_body(s, p, mut v)
         }
@@ -1760,9 +1843,10 @@ priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
 /// Content of one open titlebar tab: search results or playlist tracks.
 priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let t = s.tabs[tab_idx]
-    if t.kind == 1u8 && t.loading {
+    if t.loading {
+        let msg = if t.kind == 1u8 { "Loading tracks…" } else { "Searching Spotify…" }
         v.col("tabload", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.text("msg", "Loading tracks…", v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
+            v.text("msg", msg, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
         }
         return
     }
@@ -2195,62 +2279,6 @@ priv fn draw_breadcrumb(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// Search pill: magnifier, borderless text field and an embedded accent Search button.
-priv fn draw_search(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let box_st = v.style(ui.Style {
-        bg: .Some(p.surface)
-        border_w: 1.0
-        border: .Some(p.line)
-        corners: .Rounded
-        radius: 8.0
-        pad: ui.Insets { left: 14.0, right: 14.0, top: 0.0, bottom: 0.0 }
-    })
-    // Vertical style padding shrinks the field's text viewport: the caret is drawn over that
-    // viewport height, so 13 pt top/bottom keeps the caret text-sized (~20 pt) in the 46 pt box.
-    let field_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ui.Color.clear())
-        pressed_bg: .Some(ui.Color.clear())
-        color: .Some(p.text)
-        caret_ink: .Some(p.accent)
-        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
-        pad: ui.Insets { left: 0.0, right: 0.0, top: 13.0, bottom: 13.0 }
-    })
-    // Quiet flat button: Search is secondary (Enter works too), so it must not shout over the
-    // field. The label is an overlay so it is truly centered, not padding-hacked.
-    let go_st = v.style(ui.Style {
-        bg: .Some(p.elevated)
-        hover_bg: .Some(p.pressed)
-        pressed_bg: .Some(p.line)
-        border_w: 1.0
-        border: .Some(p.line)
-        corners: .Rounded
-        radius: 8.0
-        pad: ui.Insets.zero()
-        font: ui.Font.sized(0.0, 0u8)
-    })
-    let go_tx = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    v.row("search", ui.Box {
-        w: .Fill
-        pad: ui.Insets { left: 24.0, right: 24.0, top: 2.0, bottom: 12.0 }
-        gap: 10.0
-        align: .Center
-    }) { mut v =>
-        v.row("box", ui.Box { w: .Fill, h: .Fixed(48.0), align: .Center, gap: 9.0, style: box_st }) { mut v =>
-            lucide_search(p.muted, 16.0, "find", mut v)
-            v.field("query", "Search songs, artists, or albums", s.query, ui.FieldSpec { w: .Fill, h: .Fixed(46.0), style: field_st }, { move text => .QueryChanged(move text) })
-            v.on_key(.Enter, ui.Mods {}, .Search)
-        }
-        v.stack("go", ui.Box { w: .Fixed(96.0), h: .Fixed(48.0) }) { mut v =>
-            v.button_box("hit", "Search", .Fill, .Fill, go_st, .Search)
-            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.decorative()
-                v.text("label", "Search", go_tx)
-            }
-        }
-    }
-}
-
 priv fn draw_notice(s: State, p: Palette, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style {
         color: .Some(p.muted)
@@ -2501,10 +2529,10 @@ priv fn draw_ready(p: Palette, mut v: ui.View<Msg>) {
             }
         }
         v.text("hint", "You're in", h_st)
-        v.text("sub", "Search for a song, artist, or album — then click a track to play it.", b_st)
+        v.text("sub", "Open the command palette with ⌘K to search songs, artists, playlists and Liked Songs.", b_st)
         v.row("tips", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.row("tip1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
-                v.text("t", "⌘F  Search", chip_tx)
+                v.text("t", "⌘K  Search Spotify", chip_tx)
             }
             v.row("tip2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
                 v.text("t", "Click a track to play", chip_tx)
