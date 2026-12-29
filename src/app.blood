@@ -2511,10 +2511,6 @@ priv fn ai_configured(s: State) -> bool {
     s.config.to_ai_config().is_configured()
 }
 
-priv fn ai_provider_label(provider: str) -> str {
-    if provider == ai.PROVIDER_OPENCODE { "OpenCode API" } else if provider == ai.PROVIDER_CLOUDFLARE { "Cloudflare AI Gateway" } else { "AI" }
-}
-
 priv fn track_section(title: str, list: Vec<spotify.Track>) -> str {
     let out: str = "\n${title}:\n"
     let n = if list.len() > 20u64 { 20u64 } else { list.len() }
@@ -4668,7 +4664,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                     v.rect("sep_call_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                 }
                                 let c = s.ai_history[i]
-                                let meta = "${ai_provider_label(c.provider)} - ${c.model}"
+                                let meta = if c.model.len() > 0u64 { c.model.clone() } else { "Unknown model" }
                                 v.row("call_${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 11.0, bottom: 11.0 } }) { mut v =>
                                     v.row("ic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
                                         v.decorative()
