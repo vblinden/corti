@@ -1767,6 +1767,28 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "search results combine and rank songs and playlists by query closeness" {
+    let tracks: Vec<spotify.Track> = [
+        spotify.Track { id: "t0", name: "Honeybee", artists: "Olivia Rodrigo", album: "Honeybee", duration_ms: 1000, uri: "spotify:track:t0" }
+        spotify.Track { id: "t1", name: "Unrelated", artists: "Nobody", album: "Other", duration_ms: 1000, uri: "spotify:track:t1" }
+        spotify.Track { id: "t2", name: "Sweet Honeybee Remix", artists: "DJ", album: "Club", duration_ms: 1000, uri: "spotify:track:t2" }
+    ]
+    let playlists: Vec<spotify.Playlist> = [
+        spotify.Playlist { id: "p0", name: "Honeybee", uri: "spotify:playlist:p0", track_count: 10, owner: "heen" }
+        spotify.Playlist { id: "p1", name: "Songs like the instrumental in honeybee", uri: "spotify:playlist:p1", track_count: 20, owner: "grace" }
+        spotify.Playlist { id: "p2", name: "Other", uri: "spotify:playlist:p2", track_count: 30, owner: "honeybee fan" }
+    ]
+    let hits = rank_search_results("Honeybee", tracks, playlists)
+    assert hits.len() == 6u64
+    assert hits[0].kind == 0u8 && hits[0].index == 0u64
+    assert hits[1].kind == 1u8 && hits[1].index == 0u64
+    assert hits[2].kind == 1u8 && hits[2].index == 1u64
+    assert hits[3].kind == 0u8 && hits[3].index == 2u64
+    assert hits[4].kind == 1u8 && hits[4].index == 2u64
+    assert hits[5].kind == 0u8 && hits[5].index == 1u64
+    assert hits[0].score >= hits[1].score && hits[1].score > hits[2].score && hits[2].score > hits[4].score
+}
+
 test "search result playlist rows align with track rows" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {

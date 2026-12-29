@@ -150,6 +150,8 @@ pub struct OpenTab {
     pub title: str = ""
     pub tracks: Vec<spotify.Track> = []
     pub playlists: Vec<spotify.Playlist> = []
+    /// Combined relevance-ranked order for search tabs (0 = track, 1 = playlist).
+    pub search_hits: Vec<SearchHit> = []
     pub description: str = ""
     pub owner: str = ""
     pub followers: u64 = 0
@@ -192,6 +194,15 @@ pub struct ArtRequest {
     pub attempts: u64 = 0
     /// Earliest wall-clock time (ns) to send this request (retry backoff).
     pub not_before_ns: i64 = 0
+}
+
+/// One ranked search result entry (0 = song, 1 = playlist) pointing into the tab's arrays.
+@derive(Copy)
+pub struct SearchHit {
+    pub kind: u8 = 0
+    pub index: u64 = 0
+    pub score: u64 = 0
+    pub order: u64 = 0
 }
 
 pub enum Msg {
@@ -2389,6 +2400,10 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     tab_idx = .Some(s.tabs.len() - 1)
                 }
             }
+            match tab_idx {
+                .Some(ti) => refresh_tab_search_hits(mut s, ti),
+                .None => {}
+            }
             s.active_tab = tab_idx
             s.tab = .Search
             s.phase = Phase.Results
@@ -2759,6 +2774,8 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
             let sort_key = s.tabs[i].key.clone()
             let sort_mode = s.tabs[i].sort
             remember_playlist_sort(mut s, sort_key, sort_mode)
+        } else if s.tabs[i].kind == 0u8 {
+            refresh_tab_search_hits(mut s, i)
         }
     }
     if data.has_active_tab && data.active_tab < s.tabs.len() {
@@ -3477,6 +3494,75 @@ pub fn sorted_tracks(list: Vec<spotify.Track>, mode: u64) -> Vec<spotify.Track> 
     out
 }
 
+/// Closeness score of one candidate text field against the lowercase query.
+priv fn search_match_score(query_l: str, raw: str, max_score: u64) -> u64 {
+    if query_l.len() == 0u64 || raw.len() == 0u64 { return 0u64 }
+    let text = std.text.lower(raw).trim()
+    if text.len() == 0u64 { return 0u64 }
+    if text == query_l { return max_score }
+    if text.starts_with(query_l) { return max_score * 86u64 / 100u64 }
+    let spaced = " ${query_l}"
+    if text.contains(spaced) { return max_score * 78u64 / 100u64 }
+    if text.contains(query_l) { return max_score * 65u64 / 100u64 }
+    if text.len() >= 3u64 && query_l.contains(text) { return max_score * 45u64 / 100u64 }
+    let tokens = 0u64
+    let hits = 0u64
+    for tok in query_l.split(" ") {
+        let word = tok.trim()
+        if word.len() == 0u64 { continue }
+        tokens += 1u64
+        if text.contains(word) { hits += 1u64 }
+    }
+    if tokens > 0u64 && hits > 0u64 {
+        if hits == tokens { return max_score * 55u64 / 100u64 }
+        return (max_score * hits / tokens) * 40u64 / 100u64
+    }
+    0u64
+}
+
+/// Combines songs and playlists into one list ordered by closeness to `query`. Spotify's own
+/// result order is the tiebreaker, then songs before playlists.
+pub fn rank_search_results(query: str, tracks: Vec<spotify.Track>, playlists: Vec<spotify.Playlist>) -> Vec<SearchHit> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<SearchHit> = []
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let name_s = search_match_score(q, t.name, 1000u64)
+        let artist_s = search_match_score(q, t.artists, 560u64)
+        let album_s = search_match_score(q, t.album, 360u64)
+        let combined_s = search_match_score(q, "${t.name} ${t.artists} ${t.album}", 720u64)
+        let best = if name_s >= artist_s && name_s >= album_s && name_s >= combined_s { name_s } else if artist_s >= album_s && artist_s >= combined_s { artist_s } else if album_s >= combined_s { album_s } else { combined_s }
+        out.push(SearchHit { kind: 0u8, index: i, score: best, order: i })
+    }
+    for j in 0..playlists.len() {
+        let pl = playlists[j]
+        let name_s = search_match_score(q, pl.name, 1000u64)
+        let owner_s = search_match_score(q, pl.owner, 450u64)
+        let desc_s = search_match_score(q, pl.description, 260u64)
+        let combined_s = search_match_score(q, "${pl.name} ${pl.owner} ${pl.description}", 700u64)
+        let best = if name_s >= owner_s && name_s >= desc_s && name_s >= combined_s { name_s } else if owner_s >= desc_s && owner_s >= combined_s { owner_s } else if desc_s >= combined_s { desc_s } else { combined_s }
+        out.push(SearchHit { kind: 1u8, index: j, score: best, order: j })
+    }
+    out.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else if a.order != b.order { if a.order < b.order { .Less } else { .Greater } }
+        else if a.kind != b.kind { if a.kind < b.kind { .Less } else { .Greater } }
+        else if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    }
+    move out
+}
+
+/// Recomputes the combined ranked order for a search-results tab.
+priv fn refresh_tab_search_hits(mut s: State, tab_idx: u64) {
+    if tab_idx >= s.tabs.len() || s.tabs[tab_idx].kind != 0u8 { return }
+    let q = s.tabs[tab_idx].key.clone()
+    let hits = rank_search_results(q, clone_tracks(s.tabs[tab_idx].tracks), clone_playlists(s.tabs[tab_idx].playlists))
+    s.tabs[tab_idx].search_hits = move hits
+}
+
 priv fn clone_playlists(list: Vec<spotify.Playlist>) -> Vec<spotify.Playlist> {
     let out: Vec<spotify.Playlist> = []
     for p in list {
@@ -3752,7 +3838,7 @@ priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Tra
     for j in 0..s.tabs.len() {
         if s.tabs[j].kind == 0u8 && s.tabs[j].key == query { idx = .Some(j); break }
     }
-    match idx {
+    let result_idx = match idx {
         .Some(ti) => {
             s.tabs[ti].tracks = tracks
             s.tabs[ti].playlists = playlists
@@ -3765,6 +3851,8 @@ priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Tra
             s.tabs.len() - 1
         }
     }
+    refresh_tab_search_hits(mut s, result_idx)
+    result_idx
 }
 
 /// Plays palette song `i` as the start of its result set and opens the matching search tab.
@@ -4260,6 +4348,14 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     }
     let playing = s.now.state is .Playing
     let shown_tracks: Vec<spotify.Track> = if t.kind == 1u8 { [] } else { sorted_tracks(clone_tracks(t.tracks), t.sort) }
+    let search_order: Vec<SearchHit> = if t.kind == 0u8 {
+        let expected = t.tracks.len() + t.playlists.len()
+        if expected > 0u64 && t.search_hits.len() == expected {
+            t.search_hits.clone()
+        } else {
+            rank_search_results(t.key, clone_tracks(t.tracks), clone_playlists(t.playlists))
+        }
+    } else { [] }
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
@@ -4322,14 +4418,19 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         }
     } else {
         v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-            if t.playlists.len() > 0 {
-                let pl_lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 12.0, right: 0.0, top: 6.0, bottom: 2.0 } })
-                v.text("pllabel", "PLAYLISTS", pl_lab_st)
-                for i in 0..t.playlists.len() {
-                    let pl = t.playlists[i]
+            for hi in 0..search_order.len() {
+                let hit = search_order[hi]
+                if hit.kind == 0u8 {
+                    if hit.index < shown_tracks.len() {
+                        let tr = shown_tracks[hit.index]
+                        let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                        draw_track_row(p, hit.index, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, hit.index), mut v)
+                    }
+                } else if hit.index < t.playlists.len() {
+                    let pl = t.playlists[hit.index]
                     let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
-                    v.row_ix(1000u64 + i, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
-                        v.on_click(move Msg.OpenTabPlaylist(tab_idx, i))
+                    v.row_ix(1000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabPlaylist(tab_idx, hit.index))
                         v.row("ic", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0), align: .Center, justify: .Center, style: pl_badge_st }) { mut v =>
                             v.decorative()
                             lucide_playlist(p.muted, 20.0, "i", mut v)
@@ -4340,11 +4441,6 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-            }
-            for i in 0..shown_tracks.len() {
-                let tr = shown_tracks[i]
-                let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-                draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, i), mut v)
             }
         }
     }
