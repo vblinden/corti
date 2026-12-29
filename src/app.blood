@@ -3642,7 +3642,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
         pad: ui.Insets.all(18.0)
     })
     v.col("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 16.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 18.0, bottom: 18.0 } }) { mut v =>
+        v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 16.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 32.0, bottom: 24.0 } }) { mut v =>
             v.text("title", "Settings", h_st)
             v.col("versioncard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 5.0 }) { mut v =>
                 v.decorative()
@@ -3677,8 +3677,13 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                     }
                     v.text("desc", "Looking at the latest published GitHub release.", body_st)
                 } else if s.update_error.len() > 0u64 {
-                    v.text("status", "Could not check for updates", val_st)
-                    v.text("error", s.update_error, err_st)
+                    let no_release = s.update_error == "No GitHub release has been published yet."
+                    v.text("status", if no_release { "No releases published yet" } else { "Could not check for updates" }, val_st)
+                    if no_release {
+                        v.text("error", "Tag a version on GitHub to publish the first release.", body_st)
+                    } else {
+                        v.text("error", s.update_error, err_st)
+                    }
                     v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                         v.decorative()
                         flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)

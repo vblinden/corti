@@ -37,6 +37,16 @@ test "update bundle path recognizes packaged app executables" {
     assert update_bundle_path("/tmp/blood-build/corti") is .None
 }
 
+test "missing release reports a friendly state instead of raw 404" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/vblinden/corti/releases/latest", 404u16, r#"{"message":"Not Found"}"#)
+        match fetch_latest_release() {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg == "No GitHub release has been published yet.",
+        }
+    }
+}
+
 test "GitHub latest release fetches the tag and zip asset" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/repos/vblinden/corti/releases/latest", 200u16, r#"{"tag_name":"v0.3.0","html_url":"https://github.com/vblinden/corti/releases/tag/v0.3.0","assets":[{"name":"Corti.app.zip","browser_download_url":"https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"}]}"#)

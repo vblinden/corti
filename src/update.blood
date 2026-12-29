@@ -93,6 +93,9 @@ pub fn fetch_latest_release() -> Result<UpdateRelease, str> needs { http.Client 
     }
     let req3 = req2.with_timeout(http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, total_ms: 10_000, idle_ms: 6_000 }).with_max_response_bytes(512_000u64)
     let resp = http.Client.execute(req3) catch { err => { let _ = err; return Result<UpdateRelease, str>.Err("Could not reach GitHub.") } }
+    if resp.status == 404u16 {
+        return Result<UpdateRelease, str>.Err("No GitHub release has been published yet.")
+    }
     if resp.status != 200u16 {
         return Result<UpdateRelease, str>.Err("GitHub answered ${resp.status}.")
     }
