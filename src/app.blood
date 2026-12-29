@@ -1106,9 +1106,13 @@ priv fn take_art_inflight(mut s: State, uri: str) -> Option<ArtRequest> {
     found
 }
 
-/// Drops queued (not yet sent) artwork requests for rows that scrolled out of view.
+/// Caps the queued (not yet sent) artwork backlog. Requests for rows that scrolled away are
+/// kept while the queue has room so fast scrolling still finishes their art; only when the
+/// backlog exceeds 128 entries do we drop the oldest off-screen requests.
 priv fn trim_art_queue(mut s: State) {
-    if s.art_queue.len() == 0u64 { return }
+    if s.art_queue.len() <= 128u64 { return }
+    let drop_n = s.art_queue.len() - 128u64
+    let dropped = 0u64
     let keep: Vec<str> = []
     match s.active_tab {
         .Some(ti) => {
@@ -1139,10 +1143,12 @@ priv fn trim_art_queue(mut s: State) {
     if s.now.uri.len() > 0u64 { keep.push(s.now.uri.clone()) }
     let kept: Vec<ArtRequest> = []
     for req in s.art_queue {
-        if str_in(keep, req.uri) {
-            kept.push(req.clone())
-        } else {
+        let visible = str_in(keep, req.uri)
+        if !visible && dropped < drop_n {
             s.art_pending = without_str(s.art_pending, req.uri)
+            dropped += 1u64
+        } else {
+            kept.push(req.clone())
         }
     }
     s.art_queue = move kept
