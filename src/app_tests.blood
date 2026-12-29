@@ -1396,6 +1396,85 @@ test "playlist sort menu applies the chosen order and plays tracks in that order
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "scrollbar drags only while pressed" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let tracks: Vec<spotify.Track> = []
+        for i in 0..200u64 {
+            tracks.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
+        }
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "P1", tracks }]
+        st.active_tab = .Some(0u64)
+        ensure_active_track_list(mut st)
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let bar = ui.key("root").child("shellwrap").child("shell").child("results").child("scrollarea").child("bar")
+        let .Some(bix) = w.slab.shown.find(bar) else { assert false; return }
+        let br = w.slab.shown.presented[bix]
+        let bx = br.x + br.w * 0.5
+
+        w.input_with(mut st, ui.Input.Down { x: bx, y: br.y + br.h - 4.0 }, draw, on_cmds)
+        assert st.scrollbar_dragging
+        let off_down = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        assert off_down > 0i64
+        w.input_with(mut st, ui.Input.Move { x: bx, y: br.y + 12.0 }, draw, on_cmds)
+        let off_moved = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        assert off_moved < off_down
+        w.input_with(mut st, ui.Input.Up { x: bx, y: br.y + 12.0 }, draw, on_cmds)
+        assert !st.scrollbar_dragging
+        // Moving after release must not scroll anymore.
+        w.input_with(mut st, ui.Input.Move { x: bx, y: br.y + br.h - 4.0 }, draw, on_cmds)
+        let off_hover = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        assert off_hover == off_moved
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "playlist sort mode is remembered per playlist after closing and restarting" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 })
+        st.playlists = [
+            spotify.Playlist { id: "p1", name: "One", uri: "spotify:playlist:p1", track_count: 10, owner: "me" }
+            spotify.Playlist { id: "p2", name: "Two", uri: "spotify:playlist:p2", track_count: 20, owner: "me" }
+        ]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPlaylist(0u64), mut cmds)
+        update(mut st, move Msg.SetTabSort(5u64), mut cmds)
+        assert st.tabs[0].sort == 5u64
+        assert playlist_sort_for(st, "p1") == 5u64
+        assert playlist_sort_for(st, "p2") == 0u64
+        update(mut st, move Msg.CloseTab(0u64), mut cmds)
+        assert st.tabs.len() == 0u64
+        assert playlist_sort_for(st, "p1") == 5u64
+        update(mut st, move Msg.OpenPlaylist(0u64), mut cmds)
+        assert st.tabs[0].sort == 5u64
+        update(mut st, move Msg.OpenPlaylist(1u64), mut cmds)
+        assert st.tabs[1].sort == 0u64
+        session_save(st)
+        let restored = State {}
+        session_restore(mut restored)
+        assert playlist_sort_for(restored, "p1") == 5u64
+        assert playlist_sort_for(restored, "p2") == 0u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "date sorting refreshes restored tracks that lack added-at timestamps" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
@@ -1561,6 +1640,20 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         let bar = ui.key("root").child("shellwrap").child("shell").child("results").child("scrollarea").child("bar")
         assert w.slab.v.decl.find(bar.child("rail").child("track")) is .Some(_)
         assert w.slab.v.decl.find(bar.child("thumbpos").child("thumb")) is .Some(_)
+        // Merely hovering over the scrollbar must not jump the list.
+        let .Some(bix) = w.slab.shown.find(bar) else { assert false; return }
+        let br = w.slab.shown.presented[bix]
+        let hover_off0 = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        w.input_with(mut st, ui.Input.Move { x: br.x + br.w * 0.5, y: br.y + br.h * 0.8 }, draw, on_cmds)
+        let hover_off1 = match st.tabs[0].vlist {
+            .Some(vl) => vl.offset(),
+            .None => -1i64,
+        }
+        assert !st.scrollbar_dragging
+        assert hover_off1 == hover_off0
         // A wheel event over the list scrolls the virtual window.
         let .Some(rix) = w.slab.shown.find(results) else { assert false; return }
         let rr = w.slab.shown.presented[rix]

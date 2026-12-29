@@ -103,6 +103,13 @@ pub struct SessionTab {
     pub sort: u64 = 0
 }
 
+/// Remembered sort order for one playlist id.
+@derive(std.Json)
+pub struct PlaylistSortPref {
+    pub id: str = ""
+    pub sort: u64 = 0
+}
+
 /// Persisted user session: open tabs, selected view, queue, last playing track, volume.
 @derive(std.Json)
 pub struct SessionData {
@@ -131,6 +138,8 @@ pub struct SessionData {
     pub window_x: f32 = 0.0
     pub window_y: f32 = 0.0
     pub window_has_origin: bool = false
+    /// Per-playlist sort preferences (survive closing/reopening a playlist tab).
+    pub playlist_sorts: Vec<PlaylistSortPref> = []
 }
 
 /// One open titlebar tab: `kind` 0 = search results (key = query), 1 = playlist (key = id).
@@ -206,6 +215,8 @@ pub enum Msg {
     PlayTabTrack(u64, u64)
     ScrollTrackList(f32)
     SetTrackScrollRatio(f32)
+    ScrollbarGrab(f32)
+    ScrollbarRelease
     OpenTabPlaylist(u64, u64)
     QueryChanged(str)
     Search
@@ -340,6 +351,10 @@ pub struct State {
     pub restore_volume: u64 = 40
     /// Throttles periodic Tick session snapshots so big playlists don't stall every second.
     pub session_saved_ns: i64 = 0
+    /// True while the playlist scrollbar thumb is being dragged.
+    pub scrollbar_dragging: bool = false
+    /// Per-playlist sort preferences, remembered even after a tab is closed.
+    pub playlist_sorts: Vec<PlaylistSortPref> = []
     /// Query of the in-flight search (becomes the new search tab's title) and id of the
     /// in-flight playlist fetch (fills that playlist tab).
     pub pending_query: str = ""
@@ -803,6 +818,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .PlayTabTrack(tab, track) => play_tab_track(mut s, tab, track, mut cmds)
         .ScrollTrackList(dy) => scroll_track_list(mut s, dy)
         .SetTrackScrollRatio(ratio) => set_track_list_scroll_ratio(mut s, ratio)
+        .ScrollbarGrab(ratio) => {
+            s.scrollbar_dragging = true
+            set_track_list_scroll_ratio(mut s, ratio)
+        }
+        .ScrollbarRelease => s.scrollbar_dragging = false
         .OpenTabPlaylist(tab, idx) => {
             if tab < s.tabs.len() && idx < s.tabs[tab].playlists.len() {
                 let pl = s.tabs[tab].playlists[idx].clone()
@@ -849,6 +869,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 {
                         let chosen = if mode <= 10u64 { mode } else { 0u64 }
                         s.tabs[ti].sort = chosen
+                        let sort_key = s.tabs[ti].key.clone()
+                        remember_playlist_sort(mut s, sort_key, chosen)
                         if (chosen == 7u64 || chosen == 8u64) && tracks_need_added_dates(s.tabs[ti].tracks) {
                             request_tab_tracks_refresh(mut s, ti)
                         }
@@ -2417,6 +2439,34 @@ priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playli
     out
 }
 
+priv fn session_playlist_sorts(s: State) -> Vec<PlaylistSortPref> {
+    let out: Vec<PlaylistSortPref> = []
+    for p in s.playlist_sorts {
+        out.push(PlaylistSortPref { id: p.id.clone(), sort: p.sort })
+    }
+    out
+}
+
+/// Returns the remembered sort mode for a playlist id (0 = custom order).
+pub fn playlist_sort_for(s: State, id: str) -> u64 {
+    for p in s.playlist_sorts {
+        if p.id == id { return p.sort }
+    }
+    0u64
+}
+
+/// Stores (or updates) the sort mode for a playlist id.
+priv fn remember_playlist_sort(mut s: State, id: str, sort: u64) {
+    if id.len() == 0u64 || id.starts_with("for-you:") { return }
+    for i in 0..s.playlist_sorts.len() {
+        if s.playlist_sorts[i].id == id {
+            s.playlist_sorts[i].sort = sort
+            return
+        }
+    }
+    s.playlist_sorts.push(PlaylistSortPref { id: id.clone(), sort })
+}
+
 priv fn session_snapshot(s: State) -> SessionData {
     let tabs: Vec<SessionTab> = []
     for t in s.tabs {
@@ -2467,6 +2517,7 @@ priv fn session_snapshot(s: State) -> SessionData {
         window_x: s.window_x
         window_y: s.window_y
         window_has_origin: s.window_has_origin
+        playlist_sorts: session_playlist_sorts(s)
     }
 }
 
@@ -2502,12 +2553,24 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.window_x = data.window_x
     s.window_y = data.window_y
     s.window_has_origin = data.window_has_origin
+    let saved_sorts: Vec<PlaylistSortPref> = []
+    for p in data.playlist_sorts {
+        saved_sorts.push(PlaylistSortPref { id: p.id.clone(), sort: p.sort })
+    }
+    s.playlist_sorts = move saved_sorts
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
         tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
     }
     s.tabs = move tabs
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 {
+            let sort_key = s.tabs[i].key.clone()
+            let sort_mode = s.tabs[i].sort
+            remember_playlist_sort(mut s, sort_key, sort_mode)
+        }
+    }
     if data.has_active_tab && data.active_tab < s.tabs.len() {
         s.active_tab = .Some(data.active_tab)
     } else {
@@ -3268,7 +3331,8 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
             .None => {
                 let count = s.playlists[i].track_count
                 let flw = s.playlists[i].followers
-                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true })
+                let saved_sort = playlist_sort_for(s, id)
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true, sort: saved_sort })
                 target = s.tabs.len() - 1
                 s.active_tab = .Some(target)
             }
@@ -3407,7 +3471,8 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
             }
         }
         .None => {
-            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true })
+            let saved_sort = playlist_sort_for(s, id)
+            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true, sort: saved_sort })
             target = s.tabs.len() - 1
             s.active_tab = .Some(target)
         }
@@ -4099,12 +4164,26 @@ priv fn draw_track_scrollbar(s: State, p: Palette, tab_idx: u64, mut v: ui.View<
                 v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(thumb_h), style: thumb_st })
             }
         }
-        v.on_input_masked(ui.InputMask.of(.Down).with(.Move), |move e| match e.kind {
-            .Down { .. } | .Move { .. } => {
+        let dragging = s.scrollbar_dragging
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel), |move e| match e.kind {
+            .Down { .. } => {
                 let travel_h = e.rect.h - thumb_h
                 let raw = if travel_h > 0.0 { (e.y - e.rect.y - thumb_h * 0.5) / travel_h } else { 0.0 }
                 let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
-                ui.Reply.Send(Msg.SetTrackScrollRatio(clamped))
+                ui.Reply.Send(Msg.ScrollbarGrab(clamped))
+            }
+            .Move { .. } => {
+                if dragging {
+                    let travel_h = e.rect.h - thumb_h
+                    let raw = if travel_h > 0.0 { (e.y - e.rect.y - thumb_h * 0.5) / travel_h } else { 0.0 }
+                    let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                    ui.Reply.Send(Msg.SetTrackScrollRatio(clamped))
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            .Up { .. } | .Cancel => {
+                if dragging { ui.Reply.Send(Msg.ScrollbarRelease) } else { ui.Reply.Pass }
             }
             _ => ui.Reply.Pass,
         })
