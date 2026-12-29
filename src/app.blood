@@ -25,6 +25,26 @@ pub struct HistoryEntry {
     pub duration_ms: u64 = 0
 }
 
+/// Persisted AI-curated For You mix (~/.cache/corti/ai_mixes.json).
+@derive(std.Json)
+pub struct CachedAiMix {
+    pub key: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub ai: bool = true
+    pub tracks: Vec<SessionTrack> = []
+}
+
+/// On-disk cache of the last AI-curated mixes and the config they were made with.
+@derive(std.Json)
+pub struct AiMixCache {
+    pub saved_ns: i64 = 0
+    pub provider: str = ""
+    pub model: str = ""
+    pub base_url: str = ""
+    pub mixes: Vec<CachedAiMix> = []
+}
+
 /// One AI curation call shown in Settings call history (~/.cache/corti/ai_history.json).
 @derive(std.Json)
 pub struct AiCall {
@@ -352,6 +372,8 @@ pub struct State {
     pub for_you_auth_needed: bool = false
     pub for_you_ai_loading: bool = false
     pub for_you_ai_error: str = ""
+    pub for_you_ai_cached: bool = false
+    pub for_you_ai_force: bool = false
     pub for_you_candidates: Vec<spotify.Track> = []
     pub for_you_prompt: str = ""
     pub ai_save_msg: str = ""
@@ -382,6 +404,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
         s.phase = Phase.Welcome
         return s
     }
+    apply_ai_cache(mut s)
     refresh_from_player(mut s)
     queue_restored_tab_art(mut s)
     // A stored user token lets the Playlists tab load right away.
@@ -654,7 +677,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .PlaylistConnect => start_playlist_oauth(mut s)
         .PlaylistsRefresh => {
             refresh_playlists(mut s)
-            refresh_for_you(mut s)
+            refresh_for_you(mut s, true)
             cmds.after(std.time.millis(150), Msg.SearchPoll)
         }
         .OpenPlaylist(i) => {
@@ -1558,14 +1581,23 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         s.for_you_candidates = build_for_you_candidates(outcome.for_you_top_short, outcome.for_you_top_medium, outcome.for_you_top_long, outcome.for_you_recent, hist)
                         s.for_you_prompt = build_for_you_prompt(outcome.for_you_top_short, outcome.for_you_top_medium, outcome.for_you_top_long, outcome.for_you_recent, hist)
                         s.for_you_local = build_for_you_mixes(hist, outcome.for_you_top_short, outcome.for_you_top_medium, outcome.for_you_top_long, outcome.for_you_recent)
-                        s.for_you_ai = []
-                        s.for_you_ai_error = ""
-                        rebuild_for_you(mut s)
                         if ai_configured(s) && s.for_you_candidates.len() > 0u64 {
-                            start_ai_curation(mut s)
+                            let need_ai = s.for_you_ai_force || !s.for_you_ai_cached || s.for_you_ai.len() == 0u64
+                            if need_ai {
+                                s.for_you_ai_error = ""
+                                start_ai_curation(mut s)
+                            } else {
+                                s.for_you_ai_loading = false
+                            }
                         } else {
                             s.for_you_ai_loading = false
+                            s.for_you_ai_force = false
+                            if !ai_configured(s) {
+                                s.for_you_ai = []
+                                s.for_you_ai_cached = false
+                            }
                         }
+                        rebuild_for_you(mut s)
                     }
                 }
                 return true
@@ -1578,10 +1610,10 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 let ct = outcome.ai_completion_tokens
                 let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
                 let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_list_cost_available, outcome.ai_list_cost_usd, outcome.ai_allowance_available, outcome.ai_allowance_usd)
+                s.for_you_ai_force = false
                 if outcome.ai_error.len() > 0u64 {
                     let err = outcome.ai_error.clone()
                     s.for_you_ai_error = err.clone()
-                    s.for_you_ai = []
                     rebuild_for_you(mut s)
                     record_ai_call(mut s, AiCall {
                         provider
@@ -1596,6 +1628,8 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 } else {
                     s.for_you_ai_error = ""
                     s.for_you_ai = build_ai_mixes(outcome.ai_mixes, s.for_you_candidates)
+                    s.for_you_ai_cached = s.for_you_ai.len() > 0u64
+                    if s.for_you_ai_cached { ai_mix_cache_save(s) }
                     let mix_count = s.for_you_ai.len()
                     let track_count = 0u64
                     for m in s.for_you_ai { track_count += m.tracks.len() }
@@ -2240,6 +2274,68 @@ priv fn clone_ai_call(c: AiCall) -> AiCall {
     }
 }
 
+/// ~/.cache/corti/ai_mixes.json
+pub fn ai_mixes_cache_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".cache/corti"), "ai_mixes.json")
+}
+
+priv fn ai_mix_cache_load() -> Option<AiMixCache> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(ai_mixes_cache_path()) ?? ""
+    if text.len() == 0u64 { return Option.None }
+    let bytes = std.bytes.of_str(text)
+    let cache: AiMixCache = std.json.decode_bytes<AiMixCache>(bytes.view_of()) catch { err => { let _ = err; return Option.None } }
+    Option.Some(move cache)
+}
+
+priv fn ai_mix_cache_save(s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.for_you_ai.len() == 0u64 { return }
+    let cfg = ai.Config.normalized(s.config.to_ai_config())
+    let mixes: Vec<CachedAiMix> = []
+    for m in s.for_you_ai {
+        mixes.push(CachedAiMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), ai: m.ai, tracks: session_tracks(m.tracks) })
+    }
+    let cache = AiMixCache { saved_ns: std.time.wall_ns(), provider: ai.PROVIDER_OPENCODE.clone(), model: cfg.model, base_url: cfg.base_url, mixes: move mixes }
+    let path = ai_mixes_cache_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(cache)) catch { err => { let _ = err } }
+}
+
+priv fn ai_mix_cache_clear() needs { std.sys.Env, std.sys.Fs } {
+    let path = ai_mixes_cache_path()
+    if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.remove(path) catch { err => { let _ = err } }
+    }
+}
+
+priv fn ai_cache_matches_config(s: State, cache: AiMixCache) -> bool {
+    let cfg = ai.Config.normalized(s.config.to_ai_config())
+    cache.provider == ai.PROVIDER_OPENCODE && cache.model == cfg.model && cache.base_url == cfg.base_url
+}
+
+/// Loads cached AI mixes for the current OpenCode config without making a provider call.
+pub fn apply_ai_cache(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.demo || !ai_configured(s) { return }
+    let cache = match ai_mix_cache_load() {
+        .Some(c) => c,
+        .None => return,
+    }
+    if cache.mixes.len() == 0u64 { return }
+    if !ai_cache_matches_config(s, cache) { return }
+    let mixes: Vec<ForYouMix> = []
+    for m in cache.mixes {
+        if m.ai {
+            mixes.push(ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: from_session_tracks(m.tracks), ai: true })
+        }
+    }
+    if mixes.len() == 0u64 { return }
+    s.for_you_ai = move mixes
+    s.for_you_ai_cached = true
+    s.for_you_ai_force = false
+    rebuild_for_you(mut s)
+}
+
 priv fn pad2_int(v: u64) -> str {
     if v < 10u64 { "0${v}" } else { "${v}" }
 }
@@ -2583,17 +2679,21 @@ priv fn start_ai_curation(mut s: State) needs { SearchWorker } {
     }
     s.for_you_ai_loading = true
     s.for_you_ai_error = ""
+    s.for_you_ai_force = false
     SearchWorker.curate_for_you(cfg, s.for_you_prompt)
 }
 
-priv fn refresh_for_you(mut s: State) needs { SearchWorker } {
+priv fn refresh_for_you(mut s: State, force_ai: bool) needs { SearchWorker } {
     if s.demo { return }
     s.for_you_error = ""
     s.for_you_auth_needed = false
     s.for_you_loaded = false
     s.for_you_ai_loading = false
     s.for_you_ai_error = ""
-    s.for_you_ai = []
+    if force_ai {
+        s.for_you_ai_force = true
+        s.for_you_ai_cached = false
+    }
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0u64 {
             s.for_you_loading = true
@@ -2605,6 +2705,10 @@ priv fn refresh_for_you(mut s: State) needs { SearchWorker } {
     s.for_you_local = []
     s.for_you_candidates = []
     s.for_you_prompt = ""
+    s.for_you_ai_force = false
+    if !force_ai && !s.for_you_ai_cached {
+        s.for_you_ai = []
+    }
     rebuild_for_you(mut s)
     s.for_you_error = "Connect Spotify to load For You mixes."
     s.for_you_auth_needed = true
@@ -2613,7 +2717,7 @@ priv fn refresh_for_you(mut s: State) needs { SearchWorker } {
 priv fn maybe_refresh_for_you(mut s: State) needs { SearchWorker } {
     if s.demo || s.for_you_loading || s.for_you_loaded { return }
     if s.for_you_error.len() > 0u64 || s.for_you_auth_needed { return }
-    refresh_for_you(mut s)
+    refresh_for_you(mut s, false)
 }
 
 priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWorker } {
@@ -2627,6 +2731,9 @@ priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWo
         }
         s.for_you_ai_error = ""
         s.for_you_ai = []
+        s.for_you_ai_cached = false
+        s.for_you_ai_force = false
+        ai_mix_cache_clear()
         rebuild_for_you(mut s)
         if ai_configured(s) && s.for_you_prompt.len() > 0u64 && !s.for_you_ai_loading {
             start_ai_curation(mut s)

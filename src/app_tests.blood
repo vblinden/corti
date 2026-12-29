@@ -1558,6 +1558,76 @@ test "settings saves OpenCode AI curator settings" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "AI mixes are cached, reused without re-curating, and refreshed manually" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let cfg = Config { client_id: "id", client_secret: "secret", ai_opencode_api_key: "oc_sk_test", ai_opencode_base_url: "https://opencode.ai/inference/go/openai/v1" }
+        let tok = spotify.UserToken { access_token: "tok", refresh_token: "ref", expires_at_ns: 4_000_000_000_000u64 }
+        let st = ready_state()
+        st.config = cfg.clone()
+        st.user_token = .Some(tok.clone())
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TabPlaylists, mut cmds)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 9
+                for_you_top_short: [spotify.Track { id: "t1", name: "One", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t1" }]
+            })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert recorded(rec).ai_curations == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 10
+                ai_mixes: [ai.Mix { name: "Cached Mix", description: "Reusable", track_ids: ["t1"] }]
+                ai_provider: "opencode"
+                ai_model: "gpt-6-luna"
+            })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.for_you_ai.len() == 1u64
+        assert st.for_you_ai_cached
+        let cache_file = std.sys.Fs.read_text(ai_mixes_cache_path()) ?? ""
+        assert cache_file.contains("Cached Mix")
+        assert cache_file.contains("gpt-6-luna")
+
+        // Simulate a fresh app load: cache should restore without calling AI.
+        let st2 = ready_state()
+        st2.config = cfg
+        st2.user_token = .Some(tok)
+        apply_ai_cache(mut st2)
+        assert st2.for_you_ai.len() == 1u64
+        assert st2.for_you_ai_cached
+        assert st2.for_you[0].name == "Cached Mix"
+        let cmds2 = ui.Cmds.new<Msg>()
+        update(mut st2, move Msg.TabPlaylists, mut cmds2)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 9
+                for_you_top_short: [spotify.Track { id: "t1", name: "One", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t1" }]
+            })
+        })
+        update(mut st2, move Msg.SearchPoll, mut cmds2)
+        assert recorded(rec).ai_curations == 1u64
+        assert st2.for_you_ai.len() == 1u64
+        assert st2.for_you_local.len() >= 1u64
+        assert st2.for_you[0].ai
+
+        // Manual Refresh forces a fresh AI curation.
+        update(mut st2, move Msg.PlaylistsRefresh, mut cmds2)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 9
+                for_you_top_short: [spotify.Track { id: "t1", name: "One", artists: "A", album: "Alb", duration_ms: 1000, uri: "spotify:track:t1" }]
+            })
+        })
+        update(mut st2, move Msg.SearchPoll, mut cmds2)
+        assert recorded(rec).ai_curations == 2u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "For You mixes load from listening data and open as local playlist tabs" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
@@ -1677,14 +1747,15 @@ test "OpenCode AI curator uses config, Corti history and keeps local fallback" {
         assert st.ai_history[0].mix_count == 1u64 && st.ai_history[0].track_count == 2u64
         assert st.ai_history[0].prompt_tokens == 120u64 && st.ai_history[0].total_tokens == 150u64
         assert st.ai_history[0].cost_text == "$0.00012"
-        // A provider error keeps the local mixes visible and is recorded too.
+        // A provider error keeps the previous AI mix and local mixes visible, and is recorded too.
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.one_outcome = .Some(SearchOutcome { kind: 10, ai_error: "AI provider answered 401: bad token", ai_provider: "opencode", ai_model: "gpt-6-luna" })
         })
         update(mut st, move Msg.SearchPoll, mut cmds)
         assert st.for_you_ai_error.contains("401")
-        assert st.for_you.len() == 2u64
-        assert st.for_you[0].key == "for-you:on-repeat"
+        assert st.for_you.len() == 3u64
+        assert st.for_you[0].ai && st.for_you[0].key == "for-you:ai-0"
+        assert st.for_you[1].key == "for-you:on-repeat"
         assert st.ai_history.len() == 2u64
         assert !st.ai_history[0].ok
         assert st.ai_history[0].summary.contains("401")
