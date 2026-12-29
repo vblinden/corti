@@ -56,6 +56,11 @@ pub struct SearchOutcome {
     pub playlist_info: Option<spotify.Playlist> = .None
     /// Playlist whose metadata was fetched (kind 5 outcomes).
     pub playlist_id: str = ""
+    /// Latest GitHub release info for update checks (kind 6 outcomes).
+    pub update_version: str = ""
+    pub update_url: str = ""
+    pub update_page_url: str = ""
+    pub update_error: str = ""
 }
 
 /// Background search/art control for the app.
@@ -76,6 +81,8 @@ pub service SearchWorker {
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> ()
     /// Refreshes an expired/revoked user access token from its refresh token.
     fn refresh_token(client_id: str, refresh_token: str) -> ()
+    /// Checks GitHub for the latest published Corti release.
+    fn check_update() -> ()
     /// Takes the next finished outcome (FIFO), if one has landed.
     fn poll() -> Option<SearchOutcome>
     fn is_running() -> bool
@@ -207,6 +214,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 6, generation, creds: creds.clone(), playlist_id: playlist_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn check_update() -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 8, generation, creds: spotify.Credentials { client_id: "", client_secret: "" } })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -478,6 +498,17 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let outcome = match code_result {
                     .Ok(tok) => library_outcome(4u64, cmd.generation, tok),
                     .Err(err) => SearchOutcome { kind: 4, generation: cmd.generation, error: .Some(err) },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 8u64 {
+                let outcome = match fetch_latest_release() {
+                    .Ok(rel) => {
+                        let tag = rel.tag_name.clone()
+                        let page = rel.html_url.clone()
+                        let url = pick_update_asset(rel)
+                        SearchOutcome { kind: 6, update_version: tag, update_url: url, update_page_url: page }
+                    }
+                    .Err(msg) => SearchOutcome { kind: 6, update_error: msg },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 7u64 {

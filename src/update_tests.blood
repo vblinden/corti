@@ -1,0 +1,52 @@
+/// Offline tests for GitHub release update checking and version comparison.
+namespace corti
+
+test "version comparison handles tags and numeric components" {
+    assert normalize_version(" v0.2.0 ") == "0.2.0"
+    assert normalize_version("1.0.0") == "1.0.0"
+    assert is_newer_version("v0.2.0", "0.1.0")
+    assert !is_newer_version("v0.1.0", "0.1.0")
+    assert is_newer_version("0.1.10", "v0.1.9")
+    assert !is_newer_version("0.1.9", "0.1.10")
+    assert is_newer_version("1.0.0", "0.9.99")
+    assert !is_newer_version("0.1.0", "0.1.0-beta")
+    let nums = version_numbers("v1.2.3-beta")
+    assert nums[0] == 1u64 && nums[1] == 2u64 && nums[2] == 3u64
+}
+
+test "update picker prefers the packaged Corti.app.zip asset" {
+    let rel = UpdateRelease {
+        tag_name: "v0.2.0"
+        html_url: "https://github.com/vblinden/corti/releases/tag/v0.2.0"
+        assets: [
+            UpdateAsset { name: "notes.txt", browser_download_url: "https://example.test/notes.txt" }
+            UpdateAsset { name: "other.zip", browser_download_url: "https://example.test/other.zip" }
+            UpdateAsset { name: "Corti.app.zip", browser_download_url: "https://example.test/Corti.app.zip" }
+        ]
+    }
+    assert pick_update_asset(rel) == "https://example.test/Corti.app.zip"
+    let fallback = UpdateRelease {
+        assets: [UpdateAsset { name: "Corti-macos.zip", browser_download_url: "https://example.test/fallback.zip" }]
+    }
+    assert pick_update_asset(fallback) == "https://example.test/fallback.zip"
+}
+
+test "update bundle path recognizes packaged app executables" {
+    let p = update_bundle_path("/Applications/Corti.app/Contents/MacOS/corti")
+    assert p is .Some(b) && b == "/Applications/Corti.app"
+    assert update_bundle_path("/tmp/blood-build/corti") is .None
+}
+
+test "GitHub latest release fetches the tag and zip asset" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/vblinden/corti/releases/latest", 200u16, r#"{"tag_name":"v0.3.0","html_url":"https://github.com/vblinden/corti/releases/tag/v0.3.0","assets":[{"name":"Corti.app.zip","browser_download_url":"https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"}]}"#)
+        let res = fetch_latest_release()
+        match res {
+            .Ok(rel) => {
+                assert rel.tag_name == "v0.3.0"
+                assert pick_update_asset(rel) == "https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"
+            }
+            .Err(_) => assert false,
+        }
+    }
+}

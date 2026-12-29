@@ -37,6 +37,7 @@ priv struct Recorder {
     pub playlist_fetches: u64 = 0
     pub playlist_track_fetches: u64 = 0
     pub playlist_meta_fetches: u64 = 0
+    pub update_checks: u64 = 0
     pub playlists_ready: bool = false
     /// One-shot arbitrary worker outcome for library/OAuth tests (polled first).
     pub one_outcome: Option<SearchOutcome> = .None
@@ -203,6 +204,10 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_meta_fetches += 1 })
     }
 
+    fn check_update() -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.update_checks += 1 })
+    }
+
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str) -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.playlist_track_fetches += 1 })
     }
@@ -221,7 +226,7 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
 }
 
 /// `ui.Scene.input_with` wants the older command-returning update; adapt our `update`.
-priv fn on_cmds(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
+priv fn on_cmds(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
     update(mut s, move msg, mut cmds)
     move cmds
 }
@@ -1314,6 +1319,50 @@ test "loading spinner has a continuously drifting stroke" {
     let _ = w.step_with(st, mut sh, text, draw)
     assert w.slab.v.decl.drifting()
     assert w.wants_frame()
+}
+
+test "update check outcome surfaces a newer release and palette actions" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        check_for_updates(mut st, true)
+        assert st.update_checking
+        assert st.notice.contains("Checking")
+        assert recorded(rec).update_checks == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome {
+                kind: 6
+                update_version: "v9.9.9"
+                update_url: "https://github.com/vblinden/corti/releases/download/v9.9.9/Corti.app.zip"
+                update_page_url: "https://github.com/vblinden/corti/releases/tag/v9.9.9"
+            })
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.update_checking
+        assert st.update_version == "v9.9.9"
+        assert st.update_url.ends_with("Corti.app.zip")
+        assert st.notice.contains("Update available")
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(ui.key("root").child("top").child("updatebtn").child("hit")) is .Some(_)
+        let labels: Vec<str> = []
+        for a in palette_actions(st) { labels.push(a.label.clone()) }
+        assert str_in(labels, "Check for updates")
+        assert str_in(labels, "Install update v9.9.9")
+        // Current version is up to date for a non-newer release.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 6, update_version: "v0.1.0" })
+        })
+        check_for_updates(mut st, true)
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.update_version == ""
+        assert st.notice.contains("up to date")
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "every tab draws headlessly" {

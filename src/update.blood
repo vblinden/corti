@@ -1,0 +1,104 @@
+/// GitHub release update checking and version comparison for Corti.
+namespace corti
+
+/// Latest-release payload fields we need from GitHub's `/releases/latest` response.
+@derive(std.Json)
+pub struct UpdateAsset {
+    pub name: str = ""
+    pub browser_download_url: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateRelease {
+    pub tag_name: str = ""
+    pub html_url: str = ""
+    pub assets: Vec<UpdateAsset> = []
+}
+
+pub const UPDATE_REPO: str = "vblinden/corti"
+pub const UPDATE_API_URL: str = "https://api.github.com/repos/vblinden/corti/releases/latest"
+
+/// Strips whitespace and an optional leading `v`/`V` from a tag like `v0.2.0`.
+pub fn normalize_version(v: str) -> str {
+    let t = v.trim()
+    if t.len() > 0u64 && (t.byte(0u64) == 118u8 || t.byte(0u64) == 86u8) {
+        t[1u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+/// Parses the first three dot-separated numeric components (`0.2.1` -> [0, 2, 1]).
+/// Missing components and trailing pre-release/build suffixes become zero.
+pub fn version_numbers(v: str) -> Vec<u64> {
+    let norm = normalize_version(v)
+    let parts: Vec<str> = []
+    for part in norm.split(".") {
+        parts.push(part.clone())
+    }
+    let out: Vec<u64> = []
+    for i in 0..3u64 {
+        let raw = if i < parts.len() { parts[i] } else { "" }
+        let digits: str = ""
+        for j in 0..raw.len() {
+            let b = raw.byte(j)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push(raw[j..j + 1u64])
+            } else {
+                break
+            }
+        }
+        let n: u64 = if digits.len() > 0u64 {
+            try { std.text.parse_u64(digits)? } catch { err => { let _ = err; 0u64 } }
+        } else { 0u64 }
+        out.push(n)
+    }
+    out
+}
+
+/// True when semantic version `latest` is strictly newer than `current`.
+pub fn is_newer_version(latest: str, current: str) -> bool {
+    let a = version_numbers(latest)
+    let b = version_numbers(current)
+    for i in 0..3u64 {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+    }
+    false
+}
+
+/// Picks the packaged macOS app zip from a GitHub release's assets.
+pub fn pick_update_asset(rel: UpdateRelease) -> str {
+    for a in rel.assets {
+        if a.name == "Corti.app.zip" && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
+    }
+    for a in rel.assets {
+        if a.name.ends_with(".zip") && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
+    }
+    ""
+}
+
+/// Fetches the latest published GitHub release. Returns a short human-readable error on failure.
+pub fn fetch_latest_release() -> Result<UpdateRelease, str> needs { http.Client } {
+    let request = http.ClientRequest.get(UPDATE_API_URL)
+    let with_accept = try { Result<http.ClientRequest, http.InvalidHeader>.Ok(request.with_header("Accept", "application/vnd.github+json")?) } catch { err => Result<http.ClientRequest, http.InvalidHeader>.Err(err) }
+    let req = match with_accept {
+        .Ok(r) => r,
+        .Err(_) => return Result<UpdateRelease, str>.Err("Could not build the update request."),
+    }
+    let with_ua = try { Result<http.ClientRequest, http.InvalidHeader>.Ok(req.with_header("User-Agent", "Corti/${APP_VERSION}")?) } catch { err => Result<http.ClientRequest, http.InvalidHeader>.Err(err) }
+    let req2 = match with_ua {
+        .Ok(r) => r,
+        .Err(_) => return Result<UpdateRelease, str>.Err("Could not build the update request."),
+    }
+    let req3 = req2.with_timeout(http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, total_ms: 10_000, idle_ms: 6_000 }).with_max_response_bytes(512_000u64)
+    let resp = http.Client.execute(req3) catch { err => { let _ = err; return Result<UpdateRelease, str>.Err("Could not reach GitHub.") } }
+    if resp.status != 200u16 {
+        return Result<UpdateRelease, str>.Err("GitHub answered ${resp.status}.")
+    }
+    let rel: UpdateRelease = std.json.decode_bytes<UpdateRelease>(resp.body.view_of()) catch { err => { let _ = err; return Result<UpdateRelease, str>.Err("Could not read GitHub's response.") } }
+    if rel.tag_name.len() == 0u64 {
+        return Result<UpdateRelease, str>.Err("GitHub returned no release tag.")
+    }
+    Result<UpdateRelease, str>.Ok(move rel)
+}

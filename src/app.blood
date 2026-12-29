@@ -155,6 +155,7 @@ pub enum Msg {
     SoloistKeyChanged(str)
     SaveCredentials
     DownloadSoloist
+    InstallUpdate
     OpenUrl(str)
     OpenSpotifyApp
     ZoomIn
@@ -283,12 +284,21 @@ pub struct State {
     pub sort_menu_open: bool = false
     /// Last Now Playing snapshot published to macOS (skip identical updates).
     pub media_published: str = ""
+    /// GitHub release update state (checked in the background worker).
+    pub update_checking: bool = false
+    pub update_manual: bool = false
+    pub update_version: str = ""
+    pub update_url: str = ""
+    pub update_page_url: str = ""
+    pub update_error: str = ""
+    pub update_last_check_ns: i64 = 0
+    pub update_installing: bool = false
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
 /// demand), and pick the first screen. `CORTI_DEMO` skips credentials and the engine, showing
 /// sample data so the UI can be previewed offline.
-pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, player.Player, SearchWorker } {
+pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player, SearchWorker } {
     let demo = std.sys.Env.var("CORTI_DEMO") ?? ""
     if demo.len() > 0 { return sample_state(demo) }
     let cfg = config_load()
@@ -312,6 +322,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, player.Player, SearchWor
             refresh_restored_playlist_meta(mut s)
         }
     }
+    check_for_updates(mut s, false)
     s
 }
 
@@ -365,7 +376,7 @@ pub fn draw_window(_w: Win, s: State, mut v: ui.View<Msg>) {
 // Update
 // ---------------------------------------------------------------------------------------------
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
     match move msg {
         .QueryChanged(text) => s.query = move text
         .Search => search(mut s, mut cmds)
@@ -387,6 +398,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             cmds.after(std.time.seconds(1), Msg.Tick)
         }
         .DownloadSoloist => download_soloist(mut s)
+        .InstallUpdate => install_update(mut s, mut cmds)
         .OpenUrl(url) => {
             if !s.demo { open_detached("/usr/bin/open", [move url]) }
         }
@@ -667,8 +679,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             refresh_from_player(mut s)
             maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 { poll_search(mut s, mut cmds) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.update_checking { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+            if !s.demo && !s.update_checking && !s.update_installing && s.update_version.len() == 0 && s.update_last_check_ns > 0i64 {
+                let now_ns = std.time.wall_ns()
+                if now_ns > s.update_last_check_ns && now_ns - s.update_last_check_ns > 21_600_000_000_000i64 {
+                    check_for_updates(mut s, false)
+                }
+            }
             session_save(s)
         }
         .Quit => {
@@ -974,6 +992,124 @@ priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.
     refresh_from_player(mut s)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Updates (GitHub releases)
+// ---------------------------------------------------------------------------------------------
+
+/// Checks GitHub for a newer release (background worker). Manual checks surface "up to date"
+/// and failure notices; automatic launch/periodic checks stay quiet unless an update exists.
+pub fn check_for_updates(mut s: State, manual: bool) needs { SearchWorker, std.sys.Clock } {
+    if s.demo || s.update_checking || s.update_installing { return }
+    s.update_checking = true
+    s.update_manual = manual
+    s.update_error = ""
+    s.update_last_check_ns = std.time.wall_ns()
+    if manual { s.notice = "Checking for updates…" }
+    SearchWorker.check_update()
+}
+
+/// Matches the packaged app executable path to its `.app` bundle root.
+pub fn update_bundle_path(exe: str) -> Option<str> {
+    let suffix = "/Contents/MacOS/corti"
+    if exe.ends_with(suffix) {
+        let cut = exe.len() - suffix.len()
+        return .Some(exe[0..cut].clone())
+    }
+    .None
+}
+
+priv fn update_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(std.path.join(home, ".cache/corti"), "update")
+}
+
+priv fn run_tool(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args { cmd.args.push(a) }
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch { err => { let _ = err; return false } }
+    exit_ok(out)
+}
+
+priv fn spawn_detached_checked(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args { cmd.args.push(a) }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { err => { let _ = err; return false } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_pid) => true
+        .Err(detach) => {
+            let std.sys.IoDetachError { child, error } = detach
+            let _ = error
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+/// Downloads the release app zip, unpacks it and launches a detached helper that waits for
+/// this process to exit, swaps the bundle, and reopens the new version.
+pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if url.len() == 0u64 { return Result<str, str>.Err("No update download URL.") }
+    let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
+    let bundle = match update_bundle_path(exe) {
+        .Some(b) => b,
+        .None => return Result<str, str>.Err("Updates can only be installed from the packaged Corti.app."),
+    }
+    let root = update_dir()
+    let zip = std.path.join(root, "Corti.app.zip")
+    let extract = std.path.join(root, "extract")
+    let fresh = std.path.join(extract, "Corti.app")
+    let script = std.path.join(root, "apply.sh")
+    std.sys.Fs.make_dir_all(root) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    let _ = run_tool("/bin/rm", ["-rf", root.clone()], 30_000_000_000u64)
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("/usr/bin/curl", ["-fsSL", "--max-time", "180", "-o", zip.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), extract.clone()], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    let fresh_bin = std.path.join(std.path.join(std.path.join(fresh, "Contents"), "MacOS"), "corti")
+    if !(std.sys.Fs.exists(fresh_bin) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain Corti.app.")
+    }
+    let _ = run_tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", fresh.clone()], 30_000_000_000u64)
+    let script_text = "#!/bin/sh\nset -eu\npid=$$1\nbundle=$$2\nnewapp=$$3\nwhile kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done\nrm -rf \"$$bundle.old\" \"$$bundle.new\"\nif [ -d \"$$bundle\" ]; then mv \"$$bundle\" \"$$bundle.old\"; fi\nif /usr/bin/ditto \"$$newapp\" \"$$bundle.new\" && mv \"$$bundle.new\" \"$$bundle\"; then\n  rm -rf \"$$bundle.old\"\n  /usr/bin/xattr -dr com.apple.quarantine \"$$bundle\" 2>/dev/null || true\n  /usr/bin/open \"$$bundle\"\nelse\n  rm -rf \"$$bundle.new\"\n  if [ -d \"$$bundle.old\" ]; then mv \"$$bundle.old\" \"$$bundle\"; fi\n  exit 1\nfi\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let pid = std.sys.Process.pid()
+    let args: Vec<str> = [script.clone(), "${pid}", bundle.clone(), fresh.clone()]
+    if !spawn_detached_checked("/bin/sh", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
+priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.demo || s.update_installing { return }
+    if s.update_url.len() == 0u64 { s.notice = "No update download is available yet."; return }
+    s.update_installing = true
+    s.notice = "Downloading update…"
+    match run_update_install(s.update_url) {
+        .Ok(_) => {
+            s.notice = "Installing update and restarting…"
+            session_save(s)
+            cmds.quit()
+        }
+        .Err(msg) => {
+            s.update_installing = false
+            s.notice = msg
+        }
+    }
+}
+
 /// Which onboarding steps are done, from config + last engine snapshot.
 @derive(Copy)
 priv struct WizardSteps {
@@ -1134,6 +1270,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
     }
     if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
     if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+    if s.update_checking { cmds.after(std.time.millis(150), Msg.SearchPoll) }
 }
 
 /// Processes one worker outcome (if any) and reports whether one was consumed.
@@ -1146,6 +1283,35 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     s.art_outbox.push(ArtJob { uri: uri.clone(), px: outcome.art })
                 }
                 s.art_pending = without_str(s.art_pending, uri)
+                return true
+            }
+            if outcome.kind == 6u64 {
+                s.update_checking = false
+                let manual = s.update_manual
+                s.update_manual = false
+                if outcome.update_error.len() > 0u64 {
+                    s.update_error = outcome.update_error.clone()
+                    if manual { s.notice = "Update check failed: ${outcome.update_error}" }
+                    return true
+                }
+                if is_newer_version(outcome.update_version, APP_VERSION) {
+                    if outcome.update_url.len() > 0u64 {
+                        s.update_error = ""
+                        s.update_version = outcome.update_version.clone()
+                        s.update_url = outcome.update_url.clone()
+                        s.update_page_url = outcome.update_page_url.clone()
+                        s.notice = "Update available: ${outcome.update_version}. Use the Update button in the titlebar."
+                    } else {
+                        s.update_error = "Release ${outcome.update_version} has no app download."
+                        if manual { s.notice = s.update_error.clone() }
+                    }
+                } else {
+                    s.update_error = ""
+                    s.update_version = ""
+                    s.update_url = ""
+                    s.update_page_url = ""
+                    if manual { s.notice = "Corti ${APP_VERSION} is up to date." }
+                }
                 return true
             }
             if outcome.kind == 5u64 {
@@ -2074,7 +2240,7 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
         }
     }
     let acts = palette_actions(s)
-    let act_n = if has_q { if acts.len() > 4u64 { 4u64 } else { acts.len() } } else { if acts.len() > 8u64 { 8u64 } else { acts.len() } }
+    let act_n = if has_q { if acts.len() > 6u64 { 6u64 } else { acts.len() } } else { if acts.len() > 12u64 { 12u64 } else { acts.len() } }
     for k in 0..act_n {
         let a = acts[k]
         out.push(PaletteEntry { kind: 2, index: a.code, label: a.label.clone(), hint: a.hint.clone(), section: "COMMANDS" })
@@ -2082,7 +2248,7 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
     out
 }
 
-priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
     if kind == 0u8 {
         palette_play_track(mut s, index, mut cmds)
     } else if kind == 1u8 {
@@ -2184,6 +2350,10 @@ pub fn palette_actions(s: State) -> Vec<PaletteAction> {
         all.push(PaletteAction { code: 5, label: "Open Liked Songs", hint: "Your saved tracks" })
     }
     all.push(PaletteAction { code: 6, label: "Focus search", hint: "Jump to the search box" })
+    if s.update_version.len() > 0 {
+        all.push(PaletteAction { code: 11, label: "Install update ${s.update_version}", hint: "Download the new version and restart" })
+    }
+    all.push(PaletteAction { code: 10, label: "Check for updates", hint: "Look for a newer GitHub release" })
     all.push(PaletteAction { code: 9, label: "Quit Corti", hint: "Close the app and stop playback" })
     let q = std.text.lower(s.palette_query.trim())
     if q.len() == 0 { return all }
@@ -2196,7 +2366,7 @@ pub fn palette_actions(s: State) -> Vec<PaletteAction> {
     out
 }
 
-priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
     s.palette_open = false
     s.palette_query = ""
     match code {
@@ -2225,6 +2395,11 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
             open_palette(mut s)
             cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
         }
+        10u64 => {
+            check_for_updates(mut s, true)
+            cmds.after(std.time.millis(150), Msg.SearchPoll)
+        }
+        11u64 => install_update(mut s, mut cmds)
         9u64 => {
             if !s.demo && s.config.is_complete() && !s.engine_stopped {
                 player.Player.shutdown() catch { err => { let _ = err } }
@@ -2642,6 +2817,20 @@ priv fn lucide_arrow_up_down(tint: ui.Color, size: f32, key: str, mut v: ui.View
         c.line(icon_pt(16.0, 20.0, s), icon_pt(16.0, 4.0, s), st)
         c.line(icon_pt(12.0, 16.0, s), icon_pt(16.0, 20.0, s), st)
         c.line(icon_pt(20.0, 16.0, s), icon_pt(16.0, 20.0, s), st)
+    })
+}
+
+/// Lucide `download` icon: arrow into a tray.
+priv fn lucide_download(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(12.0, 3.0, s), icon_pt(12.0, 15.0, s), st)
+        c.line(icon_pt(7.0, 10.0, s), icon_pt(12.0, 15.0, s), st)
+        c.line(icon_pt(17.0, 10.0, s), icon_pt(12.0, 15.0, s), st)
+        c.line(icon_pt(21.0, 15.0, s), icon_pt(21.0, 21.0, s), st)
+        c.line(icon_pt(21.0, 21.0, s), icon_pt(3.0, 21.0, s), st)
+        c.line(icon_pt(3.0, 21.0, s), icon_pt(3.0, 15.0, s), st)
     })
 }
 
@@ -3107,6 +3296,32 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>)
     }
 }
 
+/// Titlebar update pill shown when a newer GitHub release is available.
+priv fn update_chip(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        hover_bg: .Some(p.pressed)
+        pressed_bg: .Some(p.line)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let tag = if s.update_version.starts_with("v") { s.update_version.clone() } else { "v${s.update_version}" }
+    let label = if s.update_installing { "Installing…" } else { "Update to ${tag}" }
+    v.stack("updatebtn", ui.Box { w: .Hug, h: .Fixed(28.0) }) { mut v =>
+        v.button_box("hit", "Install update", .Fill, .Fill, st, Msg.InstallUpdate)
+        v.row("vis", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            lucide_download(p.accent, 14.0, "i", mut v)
+            v.text("label", label, tx)
+        }
+    }
+}
+
 priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
     // Compensate for UI zoom so the custom titlebar keeps its physical 52 pt height and 94 pt
     // leading inset; this keeps our icons centered on the native macOS traffic lights.
@@ -3117,7 +3332,7 @@ priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
         w: .Fill
         h: .Fixed(top_h)
         align: .Center
-        justify: .Start
+        justify: .SpaceBetween
         pad: ui.Insets { left: left_pad, right: 14.0, top: 0.0, bottom: 0.0 }
     }) { mut v =>
         v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
@@ -3132,6 +3347,9 @@ priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
             }
             title_plus_button(p, mut v)
+        }
+        if s.update_version.len() > 0u64 {
+            update_chip(s, p, mut v)
         }
     }
 }

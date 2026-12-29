@@ -7,6 +7,8 @@
 
 A minimalist native macOS Spotify client rewritten in [Blood](https://blood-lang.org), with a fast Metal UI, Spotify search and playlists, queued playback through Soloist, playlist sorting, disk-cached album art, and macOS Now Playing / media-key support.
 
+Corti checks GitHub Releases on launch (and periodically while open): when a newer tagged version is published, an **Update** button appears in the titlebar and installs it with a restart. You can also run **Check for updates** from the command palette (`⌘K`).
+
 Corti is intentionally lightweight: on Apple Silicon it idles around **80–100 MB of RAM** (plus roughly **30 MB** for Soloist) and uses about **1–2% CPU** while playing. By comparison, the official Spotify desktop app measured live on the same machine used about **1.1 GB of RAM** across 7 processes and **3–4% CPU** at idle (spiking to around 15% while the UI was busy).
 
 <p align="center">

@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: blood test
+
+      - name: Build Corti.app
+        env:
+          TAG: ${{ github.ref_name }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          printf '/// Current Corti release version (written from the git tag during release builds).\nnamespace corti\n\npub const APP_VERSION: str = "%s"\n' "$VERSION" > src/version.blood
+          mkdir -p dist/Corti.app/Contents/MacOS dist/Corti.app/Contents/Resources
+          blood build -o dist/corti-bin
+          cp dist/corti-bin dist/Corti.app/Contents/MacOS/corti
+          cp assets/AppIcon.icns dist/Corti.app/Contents/Resources/AppIcon.icns
+          cat > dist/Corti.app/Contents/Info.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>corti</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.vblinden.corti</string>
+            <key>CFBundleName</key>
+            <string>Corti</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${BUILD_NUMBER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>15.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint dist/Corti.app/Contents/Info.plist
+          codesign --force --deep --sign - dist/Corti.app
+          ditto -c -k --sequesterRsrc --keepParent dist/Corti.app dist/Corti.app.zip
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/Corti.app.zip --clobber
+          else
+            gh release create "$TAG" dist/Corti.app.zip --title "Corti $TAG" --generate-notes
+          fi
