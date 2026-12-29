@@ -674,7 +674,7 @@ test "artwork outcomes queue pixels for upload and clear pending" {
         assert st.art_pending.len() == 0u64
         // No host handle yet (headless): the drain keeps the job queued for a later turn.
         provide { ui.WindowHost } {
-            drain_art_uploads(mut st, 0u64)
+            assert !drain_art_uploads(mut st, 0u64)
         }
         assert st.art_outbox.len() == 1u64
         assert st.art.len() == 0u64

@@ -28,7 +28,7 @@ pub fn main() -> u8 {
                 while runner.next(mut state, shell, draw_window, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
                     let host = runner.window_handle(.Main)
                     if host != 0u64 { main_host = host }
-                    drain_art_uploads(mut state, host)
+                    if drain_art_uploads(mut state, host) { runner.invalidate_all() }
                     sync_window_origin(mut state, host)
                     if state.ui_scale != applied_scale && host != 0u64 {
                         if ui.WindowHost.set_ui_scale(host, state.ui_scale) == 1u64 {

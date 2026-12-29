@@ -2101,20 +2101,24 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
 }
 
 /// Uploads decoded artwork queued by `poll_search` into textures for `host` (called by
-/// `main` between runner turns, where the window handle is reachable). Items stay queued
-/// when the host is not up yet or an upload fails, and are retried next turn.
-pub fn drain_art_uploads(mut s: State, host: u64) needs { ui.WindowHost } {
-    if host == 0u64 { return }
+/// `main` between runner turns, where the window handle is reachable). Returns true when at
+/// least one texture was uploaded so `main` can invalidate the window and redraw immediately.
+/// Items stay queued when the host is not up yet or an upload fails, and are retried next turn.
+pub fn drain_art_uploads(mut s: State, host: u64) -> bool needs { ui.WindowHost } {
+    if host == 0u64 { return false }
+    let uploaded = false
     while s.art_outbox.len() > 0 {
-        let job = try { s.art_outbox.pop()? } catch { std.NotFound { .. } => return }
+        let job = try { s.art_outbox.pop()? } catch { std.NotFound { .. } => return uploaded }
         let raw = ui.WindowHost.image(host, 0u64, job.px.rgba.view_of(), job.px.w, job.px.h)
         let id = ui.ImageId { raw: raw.to_u32() }
         if id.is_none() {
             s.art_outbox.push(move job)
-            return
+            return uploaded
         }
         s.art.insert(job.uri.clone(), id)
+        uploaded = true
     }
+    uploaded
 }
 
 /// Sends `list` as the play queue with `i` selected, then refreshes the snapshot.
