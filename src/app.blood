@@ -4186,7 +4186,7 @@ priv fn open_artist(mut s: State, artist: spotify.Artist) needs { SearchWorker }
         s.tabs[target].loading = true
         s.tabs[target].error = ""
         let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
-        SearchWorker.fetch_artist_tracks(s.config.to_credentials(), token, artist.id, tab_key)
+        SearchWorker.fetch_artist_tracks(s.config.to_credentials(), token, artist.id, tab_key, artist.name)
     }
 }
 

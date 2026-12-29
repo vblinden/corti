@@ -240,7 +240,7 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.album_track_fetches += 1 })
     }
 
-    fn fetch_artist_tracks(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str) -> () {
+    fn fetch_artist_tracks(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str, name: str) -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.artist_track_fetches += 1 })
     }
 
