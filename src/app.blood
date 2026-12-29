@@ -12,6 +12,7 @@ namespace corti
     Search
     Playlists
     History
+    Settings
 }
 
 /// One played track remembered by the History tab (persisted to ~/.cache/corti/history.json).
@@ -117,6 +118,7 @@ pub enum Msg {
     TabSearch
     TabPlaylists
     TabHistory
+    TabSettings
     PlaylistConnect
     PlaylistsRefresh
     OpenPlaylist(u64)
@@ -156,6 +158,7 @@ pub enum Msg {
     SaveCredentials
     DownloadSoloist
     InstallUpdate
+    CheckUpdates
     OpenUrl(str)
     OpenSpotifyApp
     ZoomIn
@@ -399,6 +402,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .DownloadSoloist => download_soloist(mut s)
         .InstallUpdate => install_update(mut s, mut cmds)
+        .CheckUpdates => {
+            check_for_updates(mut s, true)
+            cmds.after(std.time.millis(150), Msg.SearchPoll)
+        }
         .OpenUrl(url) => {
             if !s.demo { open_detached("/usr/bin/open", [move url]) }
         }
@@ -539,6 +546,16 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.tab = .Playlists
                 s.active_tab = .None
                 maybe_refresh_playlists(mut s)
+            }
+            session_save(s)
+        }
+        .TabSettings => {
+            s.sort_menu_open = false
+            if s.tab is .Settings && s.active_tab is .None {
+                s.tab = .Search
+            } else {
+                s.tab = .Settings
+                s.active_tab = .None
             }
             session_save(s)
         }
@@ -1659,6 +1676,7 @@ priv fn session_snapshot(s: State) -> SessionData {
         .Search => 0u8
         .Playlists => 1u8
         .History => 2u8
+        .Settings => 3u8
     }
     let has_active = false
     let active: u64 = 0u64
@@ -1734,7 +1752,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.window_x = data.window_x
     s.window_y = data.window_y
     s.window_has_origin = data.window_has_origin
-    s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else { .Search }
+    s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
         tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
@@ -2355,6 +2373,7 @@ pub fn palette_actions(s: State) -> Vec<PaletteAction> {
         all.push(PaletteAction { code: 5, label: "Open Liked Songs", hint: "Your saved tracks" })
     }
     all.push(PaletteAction { code: 6, label: "Focus search", hint: "Jump to the search box" })
+    all.push(PaletteAction { code: 12, label: "Settings", hint: "Version and update controls" })
     if s.update_version.len() > 0 {
         all.push(PaletteAction { code: 11, label: "Install update ${s.update_version}", hint: "Download the new version and restart" })
     }
@@ -2399,6 +2418,10 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
         6u64 => {
             open_palette(mut s)
             cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
+        }
+        12u64 => {
+            s.tab = .Settings
+            s.active_tab = .None
         }
         10u64 => {
             check_for_updates(mut s, true)
@@ -2625,6 +2648,10 @@ priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
             if s.notice.len() > 0 { draw_notice(s, p, mut v) }
             draw_history_tab(s, p, mut v)
         }
+        .Settings => {
+            if s.notice.len() > 0 { draw_notice(s, p, mut v) }
+            draw_settings(s, p, mut v)
+        }
     }
 }
 
@@ -2836,6 +2863,23 @@ priv fn lucide_download(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>
         c.line(icon_pt(21.0, 15.0, s), icon_pt(21.0, 21.0, s), st)
         c.line(icon_pt(21.0, 21.0, s), icon_pt(3.0, 21.0, s), st)
         c.line(icon_pt(3.0, 21.0, s), icon_pt(3.0, 15.0, s), st)
+    })
+}
+
+/// Lucide `sliders-horizontal` settings icon.
+priv fn lucide_sliders(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(3.0, 4.0, s), icon_pt(10.0, 4.0, s), st)
+        c.line(icon_pt(14.0, 4.0, s), icon_pt(21.0, 4.0, s), st)
+        c.line(icon_pt(14.0, 2.0, s), icon_pt(14.0, 6.0, s), st)
+        c.line(icon_pt(3.0, 12.0, s), icon_pt(8.0, 12.0, s), st)
+        c.line(icon_pt(12.0, 12.0, s), icon_pt(21.0, 12.0, s), st)
+        c.line(icon_pt(8.0, 10.0, s), icon_pt(8.0, 14.0, s), st)
+        c.line(icon_pt(3.0, 20.0, s), icon_pt(16.0, 20.0, s), st)
+        c.line(icon_pt(20.0, 20.0, s), icon_pt(21.0, 20.0, s), st)
+        c.line(icon_pt(16.0, 18.0, s), icon_pt(16.0, 22.0, s), st)
     })
 }
 
@@ -3118,8 +3162,10 @@ priv fn title_icon_button(p: Palette, key: str, label: str, active: bool, icon_k
                 lucide_search(ink, 16.0, "i", mut v)
             } else if icon_kind == 1u8 {
                 lucide_playlist(ink, 16.0, "i", mut v)
-            } else {
+            } else if icon_kind == 2u8 {
                 lucide_history(ink, 16.0, "i", mut v)
+            } else {
+                lucide_sliders(ink, 16.0, "i", mut v)
             }
         }
     }
@@ -3344,6 +3390,7 @@ priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
             title_icon_button(p, "playlistsbtn", "Playlists", s.tab is .Playlists && s.active_tab is .None, 1u8, Msg.TabPlaylists, mut v)
             title_icon_button(p, "historybtn", "History", s.tab is .History && s.active_tab is .None, 2u8, Msg.TabHistory, mut v)
+            title_icon_button(p, "settingsbtn", "Settings", s.tab is .Settings && s.active_tab is .None, 3u8, Msg.TabSettings, mut v)
             v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: TAB_GAP_W, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
                 let widths = tab_widths(s)
@@ -3579,6 +3626,76 @@ priv fn draw_loading(p: Palette, mut v: ui.View<Msg>) {
         lucide_loader(p.accent, 28.0, "spin", mut v)
         v.text("title", "Loading Spotify connection…", title_st)
         v.text("sub", "Starting Soloist", sub_st)
+    }
+}
+
+/// Settings page: current app version plus manual/automatic GitHub update status and actions.
+priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let h_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 10.0
+        pad: ui.Insets.all(18.0)
+    })
+    v.col("settings", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 16.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 18.0, bottom: 18.0 } }) { mut v =>
+            v.text("title", "Settings", h_st)
+            v.col("versioncard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 5.0 }) { mut v =>
+                v.decorative()
+                v.text("label", "VERSION", lab_st)
+                v.text("version", "Corti ${APP_VERSION}", val_st)
+                v.text("detail", "Native macOS Spotify client written in Blood, playing through Soloist.", body_st)
+            }
+            v.col("updatecard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 8.0 }) { mut v =>
+                v.decorative()
+                v.text("label", "UPDATES", lab_st)
+                if s.update_version.len() > 0u64 {
+                    let tag = if s.update_version.starts_with("v") { s.update_version.clone() } else { "v${s.update_version}" }
+                    v.text("status", "Update available: ${tag}", val_st)
+                    if s.update_checking {
+                        v.text("desc", "Checking GitHub for a newer release…", body_st)
+                    } else {
+                        v.text("desc", "A newer version is published on GitHub Releases.", body_st)
+                    }
+                    if s.update_error.len() > 0u64 { v.text("error", s.update_error, err_st) }
+                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        flat_button(p, "installupdate", if s.update_installing { "Installing…" } else { "Install update" }, Msg.InstallUpdate, true, mut v)
+                        if s.update_page_url.len() > 0u64 {
+                            flat_button(p, "viewrelease", "View release", Msg.OpenUrl(s.update_page_url.clone()), false, mut v)
+                        }
+                        flat_button(p, "checkagain", "Check again", Msg.CheckUpdates, false, mut v)
+                    }
+                } else if s.update_checking {
+                    v.row("checkingrow", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                        v.text("status", "Checking for updates…", val_st)
+                    }
+                    v.text("desc", "Looking at the latest published GitHub release.", body_st)
+                } else if s.update_error.len() > 0u64 {
+                    v.text("status", "Could not check for updates", val_st)
+                    v.text("error", s.update_error, err_st)
+                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.decorative()
+                        flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)
+                    }
+                } else {
+                    v.text("status", "Corti is up to date", val_st)
+                    v.text("desc", "You are running the latest published version.", body_st)
+                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.decorative()
+                        flat_button(p, "checkupdate", "Check for updates", Msg.CheckUpdates, false, mut v)
+                    }
+                }
+            }
+        }
     }
 }
 

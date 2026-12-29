@@ -702,6 +702,8 @@ test "tabs switch with the header messages" {
         assert st.tab is Tab.Playlists
         update(mut st, move Msg.TabHistory, mut cmds)
         assert st.tab is Tab.History
+        update(mut st, move Msg.TabSettings, mut cmds)
+        assert st.tab is Tab.Settings
         update(mut st, move Msg.TabSearch, mut cmds)
         assert st.tab is Tab.Search
     }
@@ -1365,8 +1367,35 @@ test "update check outcome surfaces a newer release and palette actions" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "settings shows version, update status and manual check controls" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tab = Tab.Settings
+        st.update_version = "v9.9.9"
+        st.update_url = "https://github.com/vblinden/corti/releases/download/v9.9.9/Corti.app.zip"
+        st.update_page_url = "https://github.com/vblinden/corti/releases/tag/v9.9.9"
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsbody")
+        assert w.slab.v.decl.find(base.child("versioncard").child("version")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("updatecard").child("status")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("updatecard").child("actions").child("installupdate").child("hit")) is .Some(_)
+        // Manual check via the explicit message increments the worker request count.
+        st.update_version = ""
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.CheckUpdates, mut cmds)
+        assert st.update_checking
+        assert recorded(rec).update_checks == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "every tab draws headlessly" {
-    for tab in [Tab.Search, Tab.Playlists, Tab.History] {
+    for tab in [Tab.Search, Tab.Playlists, Tab.History, Tab.Settings] {
         let st = sample_state("results")
         st.tab = tab
         let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
