@@ -4,8 +4,10 @@ namespace corti
 test "Cloudflare AI Gateway curate posts compat request and parses mixes" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/acct/gw/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Late Night\",\"description\":\"Low-key tracks\",\"track_ids\":[\"t1\",\"t2\",\"t1\"]}]}"}}]}"#)
-        let mixes = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct", gateway_id: "gw" }, "Top tracks:\n- t1 | One | Daft Punk")?
+        let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct", gateway_id: "gw" }, "Top tracks:\n- t1 | One | Daft Punk")?
+        let mixes = cur.mixes
         assert mixes.len() == 1u64
+        assert cur.prompt_tokens == 0u64
         assert mixes[0].name == "Late Night"
         assert mixes[0].description == "Low-key tracks"
         assert mixes[0].track_ids.len() == 2u64
@@ -28,7 +30,8 @@ test "Cloudflare AI Gateway curate posts compat request and parses mixes" {
 test "AI curate extracts JSON from a fenced model answer" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"```json\n{\"mixes\":[{\"name\":\"Focus\",\"description\":\"Deep work\",\"track_ids\":[\"t2\"]}]}\n```"}}]}"#)
-        let mixes = ai.curate(ai.Config { provider: "openai", api_key: "sk-test", model: "cheap-model", base_url: "https://api.example/v1/" }, "prompt")?
+        let cur = ai.curate(ai.Config { provider: "openai", api_key: "sk-test", model: "cheap-model", base_url: "https://api.example/v1/" }, "prompt")?
+        let mixes = cur.mixes
         assert mixes.len() == 1u64
         assert mixes[0].name == "Focus"
         let sent = http.ClientStubCtrl.requests()
@@ -77,7 +80,8 @@ test "OpenCode API is the second AI provider with its own endpoint and auth" {
         let cfg = ai.Config { provider: "opencode", api_key: "oc_sk_test" }
         assert cfg.is_configured()
         assert cfg.endpoint() == "https://opencode.ai/inference/openai/v1/chat/completions"
-        let mixes = ai.curate(cfg, "prompt")?
+        let cur = ai.curate(cfg, "prompt")?
+        let mixes = cur.mixes
         assert mixes.len() == 1u64
         assert mixes[0].name == "Open Mix"
         let sent = http.ClientStubCtrl.requests()
@@ -89,5 +93,15 @@ test "OpenCode API is the second AI provider with its own endpoint and auth" {
             .Json { data } => assert data.contains("\"model\":\"gpt-6-luna\""),
             _ => assert false,
         }
+    }
+}
+
+test "AI curate reads token usage when the provider returns it" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/acct/default/compat/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}"#)
+        let cur = ai.curate(ai.Config { api_key: "cf-token", account_id: "acct" }, "prompt")?
+        assert cur.prompt_tokens == 120u64
+        assert cur.completion_tokens == 30u64
+        assert cur.total_tokens == 150u64
     }
 }
