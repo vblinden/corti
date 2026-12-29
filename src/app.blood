@@ -681,8 +681,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             if s.oauth_pending { poll_oauth(mut s) }
             if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.update_checking { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+            let now_ns = std.time.wall_ns()
+            if s.update_checking && s.update_last_check_ns > 0i64 && now_ns > s.update_last_check_ns && now_ns - s.update_last_check_ns > 15_000_000_000i64 {
+                s.update_checking = false
+                if s.update_manual { s.notice = "Update check timed out." }
+                s.update_manual = false
+            }
             if !s.demo && !s.update_checking && !s.update_installing && s.update_version.len() == 0 && s.update_last_check_ns > 0i64 {
-                let now_ns = std.time.wall_ns()
                 if now_ns > s.update_last_check_ns && now_ns - s.update_last_check_ns > 21_600_000_000_000i64 {
                     check_for_updates(mut s, false)
                 }
