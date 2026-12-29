@@ -296,6 +296,8 @@ pub struct State {
     pub update_error: str = ""
     pub update_last_check_ns: i64 = 0
     pub update_installing: bool = false
+    /// Open playlist tab to restore when leaving Settings (else History).
+    pub settings_return_playlist: Option<u64> = .None
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
@@ -549,13 +551,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
             session_save(s)
         }
-        .TabSettings => {
-            s.sort_menu_open = false
-            s.tab = .Settings
-            s.active_tab = .None
-            s.notice = ""
-            session_save(s)
-        }
+        .TabSettings => toggle_settings(mut s)
         .TabHistory => {
             s.sort_menu_open = false
             if s.tab is .History && s.active_tab is .None {
@@ -1014,6 +1010,56 @@ priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.
 // ---------------------------------------------------------------------------------------------
 // Updates (GitHub releases)
 // ---------------------------------------------------------------------------------------------
+
+/// Opens Settings, remembering an active playlist tab so Back returns there.
+priv fn enter_settings(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.sort_menu_open = false
+    if s.tab is .Settings && s.active_tab is .None { return }
+    let return_pl: Option<u64> = .None
+    match s.active_tab {
+        .Some(i) => {
+            if i < s.tabs.len() && s.tabs[i].kind == 1u8 { return_pl = .Some(i) }
+        }
+        .None => {}
+    }
+    s.settings_return_playlist = return_pl
+    s.tab = .Settings
+    s.active_tab = .None
+    s.notice = ""
+    session_save(s)
+}
+
+/// Leaves Settings, returning to the remembered playlist tab or falling back to History.
+priv fn leave_settings(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.sort_menu_open = false
+    s.settings_return_playlist = match s.settings_return_playlist {
+        .Some(i) => {
+            if i < s.tabs.len() && s.tabs[i].kind == 1u8 {
+                s.active_tab = .Some(i)
+                s.tab = .Playlists
+                .None
+            } else {
+                s.active_tab = .None
+                s.tab = .History
+                .None
+            }
+        }
+        .None => {
+            s.active_tab = .None
+            s.tab = .History
+            .None
+        }
+    }
+    session_save(s)
+}
+
+priv fn toggle_settings(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.tab is .Settings && s.active_tab is .None {
+        leave_settings(mut s)
+    } else {
+        enter_settings(mut s)
+    }
+}
 
 /// Checks GitHub for a newer release (background worker). Manual checks surface "up to date"
 /// and failure notices; automatic launch/periodic checks stay quiet unless an update exists.
@@ -2417,10 +2463,7 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
             open_palette(mut s)
             cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
         }
-        12u64 => {
-            s.tab = .Settings
-            s.active_tab = .None
-        }
+        12u64 => enter_settings(mut s)
         10u64 => {
             check_for_updates(mut s, true)
             cmds.after(std.time.millis(150), Msg.SearchPoll)
@@ -2598,6 +2641,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.sort_menu_open {
             v.key(.Escape, ui.Mods {}, Msg.CloseSortMenu)
+        }
+        if !s.palette_open && s.tab is .Settings && s.active_tab is .None {
+            v.key(.Escape, ui.Mods {}, Msg.TabSettings)
         }
         draw_top(s, p, mut v)
         // OpenCode-style shell in a shell: the gray titlebar sits over an inset rounded black

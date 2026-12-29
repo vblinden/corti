@@ -704,10 +704,42 @@ test "Cmd+comma opens Settings" {
         let _ = w.step_with(st, mut sh, text, draw)
         w.input_with(mut st, ui.Input.Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.tab is Tab.Settings
-        // Pressing it again keeps Settings open.
+        // Pressing it again goes back (History when no playlist was active).
         let _ = w.step_with(st, mut sh, text, draw)
         w.input_with(mut st, ui.Input.Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.tab is Tab.History
+        assert st.active_tab is .None
+        // Escape also leaves Settings.
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: ',' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.tab is Tab.Settings
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.tab is Tab.History
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "leaving Settings returns to the active playlist tab or History" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "Playlist", loading: true }]
+        st.active_tab = .Some(0u64)
+        st.tab = Tab.Playlists
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TabSettings, mut cmds)
+        assert st.tab is Tab.Settings && st.active_tab is .None
+        update(mut st, move Msg.TabSettings, mut cmds)
+        assert st.tab is Tab.Playlists
+        assert st.active_tab is .Some(0u64)
+        // A non-playlist active tab falls back to History.
+        st.tabs = [OpenTab { kind: 0, key: "q", title: "q" }]
+        st.active_tab = .Some(0u64)
+        st.tab = Tab.Search
+        update(mut st, move Msg.TabSettings, mut cmds)
+        assert st.tab is Tab.Settings
+        update(mut st, move Msg.TabSettings, mut cmds)
+        assert st.tab is Tab.History && st.active_tab is .None
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
