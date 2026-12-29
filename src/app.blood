@@ -176,6 +176,10 @@ pub struct ForYouMix {
 pub struct ArtRequest {
     pub uri: str = ""
     pub url: str = ""
+    /// Number of failed attempts already made for this request.
+    pub attempts: u64 = 0
+    /// Earliest wall-clock time (ns) to send this request (retry backoff).
+    pub not_before_ns: i64 = 0
 }
 
 pub enum Msg {
@@ -285,8 +289,8 @@ pub struct State {
     pub art_pending: Vec<str> = []
     /// Queued artwork requests not yet sent to the worker.
     pub art_queue: Vec<ArtRequest> = []
-    /// URIs currently sent to the worker and awaiting a response.
-    pub art_inflight: Vec<str> = []
+    /// Requests currently sent to the worker and awaiting a response.
+    pub art_inflight: Vec<ArtRequest> = []
     /// URIs whose artwork fetch failed this session (avoid tight retry loops).
     pub art_failed: Vec<str> = []
     /// True while an ArtPoll timer is outstanding.
@@ -1005,7 +1009,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
     }
 }
 
-priv fn refresh_from_player(mut s: State) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn refresh_from_player(mut s: State) needs { player.Player, std.sys.Env, std.sys.Fs } {
     // Demo mode never touches the real engine. Without credentials there is nothing to sign in
     // to: stay on the setup card and never start the engine either.
     if s.demo { return }
@@ -1052,16 +1056,54 @@ priv fn queue_art_job(mut s: State, uri: str, url: str) {
     s.art_queue.push(ArtRequest { uri: uri.clone(), url: url.clone() })
 }
 
-/// Sends queued artwork requests to the worker up to the concurrency cap.
-priv fn pump_art_queue(mut s: State) needs { SearchWorker } {
+/// Backoff before retrying a failed artwork fetch (attempt 1, 2, 3).
+priv fn art_retry_delay_ns(attempt: u64) -> i64 {
+    if attempt <= 1u64 { 1_500_000_000i64 }
+    else if attempt == 2u64 { 3_000_000_000i64 }
+    else { 6_000_000_000i64 }
+}
+
+/// Sends due queued artwork requests to the worker up to the concurrency cap. Requests in a
+/// retry backoff stay queued until their `not_before_ns`.
+priv fn pump_art_queue(mut s: State) needs { SearchWorker, std.sys.Clock } {
+    let now = std.time.wall_ns()
     while s.art_inflight.len() < 4u64 && s.art_queue.len() > 0u64 {
-        let req = match s.art_queue.try_remove(0u64) {
+        let pick: Option<u64> = .None
+        for i in 0..s.art_queue.len() {
+            if s.art_queue[i].not_before_ns <= now {
+                pick = .Some(i)
+                break
+            }
+        }
+        let idx = match pick {
+            .Some(i) => i,
+            .None => break,
+        }
+        let req = match s.art_queue.try_remove(idx) {
             .Some(r) => r,
             .None => break,
         }
-        s.art_inflight.push(req.uri.clone())
-        SearchWorker.fetch_art(req.uri, req.url)
+        let uri = req.uri.clone()
+        let url = req.url.clone()
+        s.art_inflight.push(req)
+        SearchWorker.fetch_art(uri, url)
     }
+}
+
+/// Removes and returns the in-flight request for `uri`, if this outcome belonged to one of
+/// the app's queued artwork fetches (search preloads have no entry here).
+priv fn take_art_inflight(mut s: State, uri: str) -> Option<ArtRequest> {
+    let found: Option<ArtRequest> = .None
+    let kept: Vec<ArtRequest> = []
+    for req in s.art_inflight {
+        if req.uri == uri && found is .None {
+            found = .Some(req.clone())
+        } else {
+            kept.push(req.clone())
+        }
+    }
+    s.art_inflight = move kept
+    found
 }
 
 /// Drops queued (not yet sent) artwork requests for rows that scrolled out of view.
@@ -1098,7 +1140,7 @@ priv fn trim_art_queue(mut s: State) {
     let kept: Vec<ArtRequest> = []
     for req in s.art_queue {
         if str_in(keep, req.uri) {
-            kept.push(ArtRequest { uri: req.uri.clone(), url: req.url.clone() })
+            kept.push(req.clone())
         } else {
             s.art_pending = without_str(s.art_pending, req.uri)
         }
@@ -1234,7 +1276,7 @@ priv fn queue_visible_active_art(mut s: State) {
 }
 
 /// Restores album art lazily for the active tab's visible tracks and now-playing only.
-priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
+priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker, std.sys.Clock } {
     if s.demo { return }
     queue_visible_active_art(mut s)
     queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
@@ -1243,9 +1285,8 @@ priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
 
 /// Kicks off a background artwork fetch for the now-playing track when its art is not
 /// already cached, queued for upload, or in flight.
-priv fn maybe_fetch_now_art(mut s: State) needs { SearchWorker } {
+priv fn maybe_fetch_now_art(mut s: State) {
     queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
-    pump_art_queue(mut s)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1254,7 +1295,7 @@ priv fn maybe_fetch_now_art(mut s: State) needs { SearchWorker } {
 
 /// Wizard Save button: persist the edited keys to the config file, then have the player
 /// layer re-read its settings (restarting a live engine if they changed).
-priv fn save_credentials(mut s: State) needs { std.sys.Env, std.sys.Fs, player.Player, SearchWorker } {
+priv fn save_credentials(mut s: State) needs { std.sys.Env, std.sys.Fs, player.Player } {
     if s.demo { return }
     if config_save(s.config) {
         s.file_config = s.config.clone()
@@ -1350,7 +1391,7 @@ priv fn run_soloist_download(dest: str) -> bool needs { std.sys.Fs, std.sys.Proc
 }
 
 /// Wizard Download button: install Soloist if missing, point the config at it, respawn engine.
-priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, player.Player, SearchWorker } {
+priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, player.Player } {
     if s.demo { return }
     let dest = soloist_install_dir()
     let bin = std.path.join(dest, "soloist")
@@ -1639,7 +1680,7 @@ priv fn set_failed(mut s: State, err: spotify.Error) {
 
 /// Applies one packed native media command: low byte = code (1 play, 2 pause, 3 toggle,
 /// 4 next, 5 previous, 6 seek), upper bits = seek position in ms. Returns true if handled.
-pub fn apply_media_command(mut s: State, packed: u64, mut cmds: ui.Cmds<Msg>) -> bool needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+pub fn apply_media_command(mut s: State, packed: u64, mut cmds: ui.Cmds<Msg>) -> bool needs { player.Player, std.sys.Env, std.sys.Fs } {
     if packed == 0u64 || s.demo { return false }
     let code = packed & 0xFFu64
     let value = packed >> 8u64
@@ -1690,7 +1731,7 @@ pub fn apply_media_command(mut s: State, packed: u64, mut cmds: ui.Cmds<Msg>) ->
     }
 }
 
-priv fn media_toggle(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn media_toggle(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if s.restore_paused_ready && s.queue.len() > 0 {
         resume_paused_session(mut s, mut cmds)
         return
@@ -1702,7 +1743,7 @@ priv fn media_toggle(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player
     cmds.after(std.time.millis(350), Msg.Tick)
 }
 
-priv fn handle_media_keys(mut s: State, mut cmds: ui.Cmds<Msg>) needs { MediaControl, player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn handle_media_keys(mut s: State, mut cmds: ui.Cmds<Msg>) needs { MediaControl, player.Player, std.sys.Env, std.sys.Fs } {
     let packed = MediaControl.poll()
     let _ = apply_media_command(mut s, packed, mut cmds)
 }
@@ -1782,13 +1823,31 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
         .Some(outcome) => {
             if outcome.art_uri.len() > 0 {
                 let uri = outcome.art_uri.clone()
+                let failed_req = take_art_inflight(mut s, uri)
                 if outcome.art.rgba.len() > 0 {
                     s.art_outbox.push(ArtJob { uri: uri.clone(), px: outcome.art })
+                    s.art_pending = without_str(s.art_pending, uri)
                 } else {
-                    s.art_failed.push(uri.clone())
+                    // Image CDNs can throttle bursts while scrolling fast. Retry visible rows
+                    // with backoff while keeping their spinner alive, instead of giving up on
+                    // the first failure.
+                    let retrying = false
+                    match failed_req {
+                        .Some(req) => {
+                            if req.attempts < 3u64 {
+                                let next_attempt = req.attempts + 1u64
+                                let delay = art_retry_delay_ns(next_attempt)
+                                s.art_queue.push(ArtRequest { uri: req.uri, url: req.url, attempts: next_attempt, not_before_ns: std.time.wall_ns() + delay })
+                                retrying = true
+                            }
+                        }
+                        .None => {}
+                    }
+                    if !retrying {
+                        s.art_failed.push(uri.clone())
+                        s.art_pending = without_str(s.art_pending, uri)
+                    }
                 }
-                s.art_pending = without_str(s.art_pending, uri)
-                s.art_inflight = without_str(s.art_inflight, uri)
                 return true
             }
             if outcome.user_token is .Some(tok) {
@@ -2146,7 +2205,7 @@ pub fn drain_art_uploads(mut s: State, host: u64) -> bool needs { ui.WindowHost 
 }
 
 /// Sends `list` as the play queue with `i` selected, then refreshes the snapshot.
-priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if i >= list.len() { return }
     let uris: Vec<str> = []
     for t in list { uris.push(t.uri.clone()) }
@@ -2173,18 +2232,18 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
 }
 
 /// Sends the whole result list as the play queue with `i` selected, then refreshes the snapshot.
-priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     let list = s.tracks.clone()
     play_track_list(mut s, list, i, mut cmds)
 }
 
-priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if tab >= s.tabs.len() { return }
     let list = sorted_tracks(clone_tracks(s.tabs[tab].tracks), s.tabs[tab].sort)
     play_track_list(mut s, list, i, mut cmds)
 }
 
-priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if i >= s.history.len() { return }
     let list: Vec<spotify.Track> = []
     for h in s.history {
@@ -2437,7 +2496,7 @@ priv fn maybe_restore_session(mut s: State) needs { player.Player } {
 }
 
 /// Starts the restored paused track on the first Play click after a relaunch.
-priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if s.queue.len() == 0 || s.queue_index >= s.queue.len() {
         s.restore_paused_ready = false
         return
@@ -3371,7 +3430,7 @@ priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Tra
 }
 
 /// Plays palette song `i` as the start of its result set and opens the matching search tab.
-priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, SearchWorker, std.sys.Env, std.sys.Fs } {
+priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if i >= s.palette_results.len() { return }
     let query = s.palette_query.trim()
     let list = clone_tracks(s.palette_results)

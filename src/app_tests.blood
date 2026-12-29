@@ -690,12 +690,66 @@ test "artwork outcomes queue pixels for upload and clear pending" {
         st.now.art_url = "https://img.example/now.jpg"
         maybe_fetch_now_art(mut st)
         maybe_fetch_now_art(mut st)
+        pump_art_queue(mut st)
         assert st.art_pending.len() == 1u64
         assert st.art_pending[0] == "spotify:track:now1"
     }
     let r = recorded(rec)
     assert r.art_fetches == 1u64
     assert r.art_fetch_uri == "spotify:track:now1"
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "failed artwork fetch retries with backoff while keeping its loader" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.now.uri = "spotify:track:r1"
+        st.now.art_url = "https://img.example/r1.jpg"
+        maybe_fetch_now_art(mut st)
+        pump_art_queue(mut st)
+        assert st.art_pending.len() == 1u64
+        assert st.art_inflight.len() == 1u64
+        assert recorded(rec).art_fetches == 1u64
+
+        // First fetch fails (e.g. image CDN throttling): keep the loader and queue a retry.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.art_ready = true
+            r.art_outcome_uri = "spotify:track:r1"
+            r.art_outcome_px = ArtPixels {}
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.art_pending.len() == 1u64
+        assert st.art_failed.len() == 0u64
+        assert st.art_queue.len() == 1u64
+        assert st.art_queue[0].attempts == 1u64
+        assert st.art_queue[0].not_before_ns > 0i64
+        pump_art_queue(mut st)
+        assert st.art_inflight.len() == 0u64
+        assert recorded(rec).art_fetches == 1u64
+
+        // Once the backoff elapses the request is sent again.
+        st.art_queue[0].not_before_ns = 0i64
+        pump_art_queue(mut st)
+        assert st.art_inflight.len() == 1u64
+        assert recorded(rec).art_fetches == 2u64
+
+        // Three failed retries exhaust the backoff and fall back to the placeholder tile.
+        for _ in 0..3u64 {
+            std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.art_ready = true })
+            let c2 = ui.Cmds.new<Msg>()
+            update(mut st, move Msg.SearchPoll, mut c2)
+            if st.art_queue.len() > 0u64 {
+                st.art_queue[0].not_before_ns = 0i64
+                pump_art_queue(mut st)
+            }
+        }
+        assert st.art_failed.len() == 1u64
+        assert st.art_failed[0] == "spotify:track:r1"
+        assert st.art_pending.len() == 0u64
+        assert st.art_inflight.len() == 0u64
+    }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
