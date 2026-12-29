@@ -167,6 +167,12 @@ pub struct ForYouMix {
     pub ai: bool = false
 }
 
+/// One queued album-art fetch waiting for an in-flight slot.
+pub struct ArtRequest {
+    pub uri: str = ""
+    pub url: str = ""
+}
+
 pub enum Msg {
     TabSearch
     TabPlaylists
@@ -195,6 +201,7 @@ pub enum Msg {
     QueryChanged(str)
     Search
     SearchPoll
+    ArtPoll
     FocusSearch
     Login
     PlayTrack(u64)
@@ -269,8 +276,16 @@ pub struct State {
     pub art: Map<str, ui.ImageId> = Map.new()
     /// Decoded artwork waiting for texture upload (drained by `main` via `drain_art_uploads`).
     pub art_outbox: Vec<ArtJob> = []
-    /// Track URIs with an artwork fetch in flight (results preload or now-playing).
+    /// Track URIs with an artwork fetch queued or in flight.
     pub art_pending: Vec<str> = []
+    /// Queued artwork requests not yet sent to the worker.
+    pub art_queue: Vec<ArtRequest> = []
+    /// URIs currently sent to the worker and awaiting a response.
+    pub art_inflight: Vec<str> = []
+    /// URIs whose artwork fetch failed this session (avoid tight retry loops).
+    pub art_failed: Vec<str> = []
+    /// True while an ArtPoll timer is outstanding.
+    pub art_poll_armed: bool = false
     /// Toast notification text (empty when there is nothing to say).
     pub notice: str = ""
     /// Toast auto-dismiss bookkeeping.
@@ -489,6 +504,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .QueryChanged(text) => s.query = move text
         .Search => search(mut s, mut cmds)
         .SearchPoll => poll_search(mut s, mut cmds)
+        .ArtPoll => {
+            s.art_poll_armed = false
+            poll_search(mut s, mut cmds)
+        }
         .FocusSearch => {
             open_palette(mut s)
             cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
@@ -877,7 +896,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
     }
     ensure_active_track_list(mut s)
+    trim_art_queue(mut s)
     queue_visible_active_art(mut s)
+    pump_art_queue(mut s)
+    if s.art_pending.len() > 0u64 && !s.art_poll_armed {
+        s.art_poll_armed = true
+        cmds.after(std.time.millis(30), Msg.ArtPoll)
+    }
 }
 
 priv fn set_account_error(mut s: State, move message: str) {
@@ -1004,17 +1029,71 @@ priv fn without_str(list: Vec<str>, needle: str) -> Vec<str> {
 
 /// Requests artwork for one track if it is not already loaded, queued or in flight. Cached
 /// images are served from disk by the worker, so restoring a session does not refetch them.
-priv fn queue_art_job(mut s: State, uri: str, url: str) needs { SearchWorker } {
-    if s.demo || uri.len() == 0 || url.len() == 0 { return }
-    if s.art.contains(uri) || str_in(s.art_pending, uri) { return }
+priv fn queue_art_job(mut s: State, uri: str, url: str) {
+    if s.demo || uri.len() == 0u64 || url.len() == 0u64 { return }
+    if s.art.contains(uri) || str_in(s.art_pending, uri) || str_in(s.art_failed, uri) { return }
     for job in s.art_outbox {
         if job.uri == uri { return }
     }
-    SearchWorker.fetch_art(uri, url)
     s.art_pending.push(uri.clone())
+    s.art_queue.push(ArtRequest { uri: uri.clone(), url: url.clone() })
 }
 
-priv fn queue_tab_art(mut s: State, index: u64) needs { SearchWorker } {
+/// Sends queued artwork requests to the worker up to the concurrency cap.
+priv fn pump_art_queue(mut s: State) needs { SearchWorker } {
+    while s.art_inflight.len() < 4u64 && s.art_queue.len() > 0u64 {
+        let req = match s.art_queue.try_remove(0u64) {
+            .Some(r) => r,
+            .None => break,
+        }
+        s.art_inflight.push(req.uri.clone())
+        SearchWorker.fetch_art(req.uri, req.url)
+    }
+}
+
+/// Drops queued (not yet sent) artwork requests for rows that scrolled out of view.
+priv fn trim_art_queue(mut s: State) {
+    if s.art_queue.len() == 0u64 { return }
+    let keep: Vec<str> = []
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() {
+                if s.tabs[ti].kind == 1u8 {
+                    match s.tabs[ti].vlist {
+                        .Some(vl) => {
+                            let at = vl.shown()
+                            let n = s.tabs[ti].tracks.len()
+                            let end = if at.end < n { at.end } else { n }
+                            let use_sorted = s.tabs[ti].sort != 0u64 && s.tabs[ti].sorted_cache.len() == n
+                            let i = at.first
+                            while i < end {
+                                let tr = if use_sorted { s.tabs[ti].sorted_cache[i] } else { s.tabs[ti].tracks[i] }
+                                keep.push(tr.uri.clone())
+                                i += 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                } else {
+                    for tr in s.tabs[ti].tracks { keep.push(tr.uri.clone()) }
+                }
+            }
+        }
+        .None => {}
+    }
+    if s.now.uri.len() > 0u64 { keep.push(s.now.uri.clone()) }
+    let kept: Vec<ArtRequest> = []
+    for req in s.art_queue {
+        if str_in(keep, req.uri) {
+            kept.push(ArtRequest { uri: req.uri.clone(), url: req.url.clone() })
+        } else {
+            s.art_pending = without_str(s.art_pending, req.uri)
+        }
+    }
+    s.art_queue = move kept
+}
+
+priv fn queue_tab_art(mut s: State, index: u64) {
     if index >= s.tabs.len() { return }
     let n = s.tabs[index].tracks.len()
     for k in 0..n {
@@ -1113,7 +1192,7 @@ priv fn set_track_list_scroll_ratio(mut s: State, ratio_in: f32) {
 }
 
 /// Queues artwork only for the rows currently realized in a playlist's virtual window.
-priv fn queue_visible_tab_art(mut s: State, index: u64) needs { SearchWorker } {
+priv fn queue_visible_tab_art(mut s: State, index: u64) {
     if index >= s.tabs.len() { return }
     if s.tabs[index].kind != 1u8 {
         queue_tab_art(mut s, index)
@@ -1134,7 +1213,7 @@ priv fn queue_visible_tab_art(mut s: State, index: u64) needs { SearchWorker } {
     }
 }
 
-priv fn queue_visible_active_art(mut s: State) needs { SearchWorker } {
+priv fn queue_visible_active_art(mut s: State) {
     match s.active_tab {
         .Some(ti) => queue_visible_tab_art(mut s, ti),
         .None => {}
@@ -1146,12 +1225,14 @@ priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker } {
     if s.demo { return }
     queue_visible_active_art(mut s)
     queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
+    pump_art_queue(mut s)
 }
 
 /// Kicks off a background artwork fetch for the now-playing track when its art is not
 /// already cached, queued for upload, or in flight.
 priv fn maybe_fetch_now_art(mut s: State) needs { SearchWorker } {
     queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
+    pump_art_queue(mut s)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1676,7 +1757,6 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
             more = false
         }
     }
-    if art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
     if s.pending_meta > 0 || s.pending_tracks > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
     if s.update_checking { cmds.after(std.time.millis(150), Msg.SearchPoll) }
     if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
@@ -1691,8 +1771,11 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 let uri = outcome.art_uri.clone()
                 if outcome.art.rgba.len() > 0 {
                     s.art_outbox.push(ArtJob { uri: uri.clone(), px: outcome.art })
+                } else {
+                    s.art_failed.push(uri.clone())
                 }
                 s.art_pending = without_str(s.art_pending, uri)
+                s.art_inflight = without_str(s.art_inflight, uri)
                 return true
             }
             if outcome.user_token is .Some(tok) {
@@ -3537,7 +3620,7 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                             }
                             if e.kind == 0u8 {
                                 let tr = s.palette_results[e.index]
-                                cover_art("art", tr.uri, tr.id, 28.0, s.art, mut v)
+                                cover_art("art", tr.uri, tr.id, 28.0, s.art, str_in(s.art_pending, tr.uri), mut v)
                             } else if e.kind == 1u8 || e.kind == 3u8 {
                                 let pl_st = v.style(ui.Style { bg: .Some(if is_sel { p.pressed } else { p.surface }), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 6.0 })
                                 v.row("plart", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: pl_st }) { mut v =>
@@ -3747,7 +3830,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     if i >= total { break }
                     let tr = if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
                     let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-                    draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+                    draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, i), mut v)
                 }
             }
             v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
@@ -3780,7 +3863,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             for i in 0..shown_tracks.len() {
                 let tr = shown_tracks[i]
                 let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-                draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTabTrack(tab_idx, i), mut v)
+                draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTabTrack(tab_idx, i), mut v)
             }
         }
     }
@@ -3875,20 +3958,20 @@ priv fn draw_sort_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
 /// Generated cover art: one flat solid tile with a music note. `seed_text` picks the color, so
 /// the same track always gets the same tile.
 /// Album art when its texture has been uploaded, otherwise the generated color tile.
-priv fn cover_art(key: str, uri: str, seed_text: str, side: f32, art: Map<str, ui.ImageId>, mut v: ui.View<Msg>) {
+priv fn cover_art(key: str, uri: str, seed_text: str, side: f32, art: Map<str, ui.ImageId>, loading: bool, mut v: ui.View<Msg>) {
     match art.get_cloned(uri) {
         .Some(id) => {
             if !id.is_none() {
                 ui.kit.avatar_image(mut v, key, id, side, .Rounded)
                 return
             }
-            cover_tile(key, seed_text, side, mut v)
+            cover_tile(key, seed_text, side, loading, mut v)
         }
-        .None => cover_tile(key, seed_text, side, mut v),
+        .None => cover_tile(key, seed_text, side, loading, mut v),
     }
 }
 
-priv fn cover_tile(key: str, seed_text: str, side: f32, mut v: ui.View<Msg>) {
+priv fn cover_tile(key: str, seed_text: str, side: f32, loading: bool, mut v: ui.View<Msg>) {
     let art_st = v.style(ui.Style {
         bg: .Some(cover_color(hash_text(seed_text)))
         corners: .Rounded
@@ -3898,7 +3981,11 @@ priv fn cover_tile(key: str, seed_text: str, side: f32, mut v: ui.View<Msg>) {
         v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: art_st })
         v.row("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            lucide_music(ui.Color.from_rgb(0xffffffu32, 0.92), side * 0.44, "note", mut v)
+            if loading {
+                lucide_loader(ui.Color.from_rgb(0xffffffu32, 0.72), side * 0.46, "spin", mut v)
+            } else {
+                lucide_music(ui.Color.from_rgb(0xffffffu32, 0.92), side * 0.44, "note", mut v)
+            }
         }
     }
 }
@@ -4506,7 +4593,7 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>)
                     playlist_badge(p, 18.0, active, "pland", mut v)
                 } else if tb.tracks.len() > 0 {
                     let tr = tb.tracks[0]
-                    cover_art("art", tr.uri, tr.id, 18.0, s.art, mut v)
+                    cover_art("art", tr.uri, tr.id, 18.0, s.art, str_in(s.art_pending, tr.uri), mut v)
                 } else if active {
                     brand_badge(p, 17.0, "brand", mut v)
                 } else {
@@ -5144,12 +5231,12 @@ priv fn draw_results(s: State, p: Palette, mut v: ui.View<Msg>) {
         for i in 0..s.tracks.len() {
             let tr = s.tracks[i]
             let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-            draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayTrack(i), mut v)
+            draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayTrack(i), mut v)
         }
     }
 }
 
-priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool, playing: bool, art: Map<str, ui.ImageId>, move msg: Msg, mut v: ui.View<Msg>) {
+priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool, playing: bool, art: Map<str, ui.ImageId>, art_loading: bool, move msg: Msg, mut v: ui.View<Msg>) {
     let row_st = if current {
         v.style(ui.Style {
             bg: .Some(p.elevated)
@@ -5175,7 +5262,7 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
     let meta = "${tr.artists} - ${tr.album}"
     v.row_ix(index, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
         v.on_click(move msg)
-        cover_art("art", tr.uri, tr.id, 42.0, art, mut v)
+        cover_art("art", tr.uri, tr.id, 42.0, art, art_loading, mut v)
         v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text_box("title", truncate(tr.name, 120), .Fill, .Fixed(21.0), title_st)
             v.text_box("meta", truncate(meta, 160), .Fill, .Fixed(17.0), meta_st)
@@ -5462,7 +5549,7 @@ priv fn draw_history_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
             let h = s.history[i]
             let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone() }
             let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
-            draw_track_row(p, i, tr, current, playing, s.art, move Msg.PlayHistory(i), mut v)
+            draw_track_row(p, i, tr, current, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.PlayHistory(i), mut v)
         }
     }
 }
@@ -5496,7 +5583,7 @@ priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.col("nowwrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 12.0 } }) { mut v =>
         v.col("nowbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
             v.row("nowrow", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                cover_art("art", np.uri, if has_track { np.uri } else { "quiet" }, 46.0, s.art, mut v)
+                cover_art("art", np.uri, if has_track { np.uri } else { "quiet" }, 46.0, s.art, has_track && str_in(s.art_pending, np.uri), mut v)
                 v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                     v.text_box("title", title, .Fill, .Fixed(21.0), title_st)
                     v.text_box("sub", sub, .Fill, .Fixed(17.0), sub_st)

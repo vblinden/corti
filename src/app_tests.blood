@@ -1396,9 +1396,14 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         st.active_tab = .Some(0u64)
         ensure_active_track_list(mut st)
         queue_visible_active_art(mut st)
+        pump_art_queue(mut st)
         assert str_in(st.art_pending, "spotify:track:t0")
         assert st.art_pending.len() > 0u64
         assert st.art_pending.len() < 60u64
+        // Only four artwork fetches run at once; the rest wait in the queue.
+        assert st.art_inflight.len() == 4u64
+        assert st.art_queue.len() > 0u64
+        assert recorded(rec).art_fetches == 4u64
         let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -1424,6 +1429,10 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         assert wheel_first > 400u64
         assert str_in(st.art_pending, "spotify:track:t${wheel_first}")
         assert st.art_pending.len() < 120u64
+        // Scrolling queues the new window behind the in-flight batch, and the many stale
+        // queued rows that are no longer visible are dropped instead of fetched.
+        assert st.art_queue.len() < 60u64
+        assert recorded(rec).art_fetches == 4u64
         let w2 = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
         w2.prefer(.Instant)
         let sh2 = ui.FakeShell {}

@@ -142,7 +142,7 @@ pub struct SearchInner {
 
 /// Creates the command channel's two ends (sender for the layer, receiver for the loop).
 pub fn make_search_channels() -> (std.sync.Sink<SearchCmd>, std.sync.Channel<SearchCmd>) {
-    let ch = std.sync.Channel.new<SearchCmd>(0u64)
+    let ch = std.sync.Channel.new<SearchCmd>(256u64)
     let tx = ch.sink()
     (tx, ch)
 }
