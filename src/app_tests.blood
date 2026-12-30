@@ -2784,7 +2784,7 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         assert w.slab.shown.presented[pix].h <= 26.5
         assert w.slab.v.decl.find(shell.child("libhead").child("libtop").child("refresh")) is .None
         let list = shell.child("plists")
-        assert w.slab.v.decl.find(list.child("plsection")) is .Some(_)
+        assert w.slab.v.decl.find(list.child("plsection")) is .None
         assert w.slab.v.decl.find(list.child("foryouhead")) is .None
         update(mut st, move Msg.LibraryTab(1u64), mut cmds)
         assert st.library_tab == 1u64
