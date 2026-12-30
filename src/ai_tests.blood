@@ -87,6 +87,54 @@ test "OpenCode Go allowance is read from usage" {
     }
 }
 
+test "AI curate asks for longer mixes and caps each at fifty tracks" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        let content = "{\"mixes\":[{\"name\":\"Big\",\"description\":\"Long\",\"track_ids\":["
+        for i in 0..60u64 {
+            if i > 0u64 { content.push(",") }
+            content.push("\"t${i}\"")
+        }
+        content.push("]}]}")
+        let envelope = "{\"choices\":[{\"message\":{\"content\":${std.json.encode(content)}}}]}"
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, envelope)
+        let cur = ai.curate(ai.Config { api_key: "oc_sk_test" }, "prompt")?
+        assert cur.mixes.len() == 1u64
+        assert cur.mixes[0].track_ids.len() == 50u64
+        assert cur.mixes[0].track_ids[0] == "t0"
+        assert cur.mixes[0].track_ids[49] == "t49"
+        let sent = http.ClientStubCtrl.requests()
+        match sent[0].body {
+            .Json { data } => {
+                assert data.contains("20-50 tracks")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "AI radio plan suggests artists and queries with caps and dedupe" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"artists\":[\"A\",\"a\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\",\"H\",\"I\"],\"queries\":[\"late night\",\"Late Night\",\"q2\",\"q3\",\"q4\",\"q5\",\"q6\",\"q7\"]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#)
+        let plan = ai.radio_plan(ai.Config { api_key: "oc_sk_test" }, "Plan a song radio around Daft Punk")?
+        assert plan.artists.len() == 8u64
+        assert plan.artists[0] == "A" && plan.artists[1] == "B" && plan.artists[7] == "H"
+        assert plan.queries.len() == 6u64
+        assert plan.queries[0] == "late night" && plan.queries[1] == "q2" && plan.queries[5] == "q6"
+        assert plan.prompt_tokens == 100u64
+        assert plan.completion_tokens == 20u64
+        assert plan.total_tokens == 120u64
+        assert plan.cost_available && plan.cost_estimated && plan.cost_usd > 0.0
+        let sent = http.ClientStubCtrl.requests()
+        match sent[0].body {
+            .Json { data } => {
+                assert data.contains("radio DJ")
+                assert data.contains("Daft Punk")
+            }
+            _ => assert false,
+        }
+    }
+}
+
 test "AI curate estimates cost for known models when provider omits it" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
         http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Mix\",\"description\":\"Desc\",\"track_ids\":[\"t1\"]}]}"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}"#)

@@ -9,7 +9,8 @@ Corti is a lightweight, fast native Spotify client for macOS, designed to stay o
 
 - Search songs, albums, artists, and playlists
 - Browse your playlists and Liked Songs
-- For You mixes built from your listening history, with optional AI-curated mixes via the OpenCode API
+- For You mixes built from your listening history (up to 50 tracks each), with optional AI-curated mixes via the OpenCode API
+- Song radio, artist radio, and radio autoplay that keeps playing similar songs when a queue ends
 - Queue-based playback through Spotify's Soloist player, downloaded and kept up to date automatically
 - Sort and filter playlists
 - Command palette (`⌘K`), tabs, and keyboard shortcuts

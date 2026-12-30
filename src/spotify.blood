@@ -190,6 +190,12 @@ pub fn search_tracks(token: str, query: str) -> Vec<Track> needs { http.Client }
     out
 }
 
+/// Searches only the first page (10 tracks) of the Spotify catalogue; cheaper for radio
+/// discovery where many different queries are tried.
+pub fn search_tracks_first(token: str, query: str) -> Result<Vec<Track>, Error> needs { http.Client } {
+    try search_page(token, query, 0)
+}
+
 /// One `/v1/search` page at `offset`.
 priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { http.Client } fails { Error } {
     let url: str = "${SEARCH_URL}${offset}&q="

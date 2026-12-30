@@ -19,6 +19,8 @@ pub struct Config {
     pub ai_opencode_api_key: str = ""
     pub ai_opencode_model: str = ""
     pub ai_opencode_base_url: str = ""
+    /// Keep the music going with similar songs when the play queue ends.
+    pub radio_autoplay: bool = true
 }
 
 pub fn Config.is_complete(c: Config) -> bool {
@@ -115,6 +117,9 @@ pub fn config_parse(text: str) -> Config {
             cfg.ai_opencode_model = val
         } else if key == "ai_opencode_base_url" || key == "OPENCODE_BASE_URL" {
             cfg.ai_opencode_base_url = val
+        } else if key == "radio_autoplay" {
+            let lower = std.text.lower(val)
+            cfg.radio_autoplay = !(lower == "0" || lower == "false" || lower == "off" || lower == "no")
         }
     }
     cfg
@@ -166,13 +171,14 @@ pub fn config_save(c: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
     if c.ai_opencode_api_key.len() > 0 { text.push("ai_opencode_api_key=${c.ai_opencode_api_key}\n") }
     if c.ai_opencode_model.len() > 0 { text.push("ai_opencode_model=${c.ai_opencode_model}\n") }
     if c.ai_opencode_base_url.len() > 0 { text.push("ai_opencode_base_url=${c.ai_opencode_base_url}\n") }
+    text.push(if c.radio_autoplay { "radio_autoplay=true\n" } else { "radio_autoplay=false\n" })
     std.sys.write_text(path, text) catch { err => { let _ = err; return false } }
     true
 }
 
 /// Field-wise equality (Config has no derived Eq; used to notice external config edits).
 pub fn Config.same_as(c: Config, other: Config) -> bool {
-    c.client_id == other.client_id && c.client_secret == other.client_secret && c.soloist_path == other.soloist_path && c.soloist_api_key == other.soloist_api_key && c.soloist_device == other.soloist_device && c.redirect_uri == other.redirect_uri && c.ai_opencode_api_key == other.ai_opencode_api_key && c.ai_opencode_model == other.ai_opencode_model && c.ai_opencode_base_url == other.ai_opencode_base_url
+    c.client_id == other.client_id && c.client_secret == other.client_secret && c.soloist_path == other.soloist_path && c.soloist_api_key == other.soloist_api_key && c.soloist_device == other.soloist_device && c.redirect_uri == other.redirect_uri && c.ai_opencode_api_key == other.ai_opencode_api_key && c.ai_opencode_model == other.ai_opencode_model && c.ai_opencode_base_url == other.ai_opencode_base_url && c.radio_autoplay == other.radio_autoplay
 }
 
 /// Optional AI curator connection built from the config.

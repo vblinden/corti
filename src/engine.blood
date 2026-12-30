@@ -49,7 +49,8 @@ pub struct OAuthStatus {
 pub struct EngineError { pub message: str }
 
 /// One command queued for the engine worker task. `kind`: 0 play, 1 toggle, 2 next, 3 previous,
-/// 4 pause, 5 resume, 6 stop, 7 seek, 8 volume, 9 login, 10 shutdown, 11 restart, 12 start.
+/// 4 pause, 5 resume, 6 stop, 7 seek, 8 volume, 9 login, 10 shutdown, 11 restart, 12 start,
+/// 13 append URIs to the current play queue.
 pub struct EngineCmd {
     pub kind: u8 = 0
     pub payload: str = ""
@@ -287,6 +288,13 @@ pub fn play(inner: std.sync.Shared<EngineRuntime>, uris: Vec<str>, start: u64) -
     })
     std.sync.Shared.release_mutex(move state)
     Result<(), EngineError>.Ok(())
+}
+
+/// Appends URIs to the active Corti queue without disturbing what is playing.
+pub fn append(inner: std.sync.Shared<EngineRuntime>, uris: Vec<str>) -> Result<(), EngineError> {
+    if uris.len() == 0 { return Result<(), EngineError>.Ok(()) }
+    let payload = std.text.join(uris, "\n")
+    send_cmd(inner, EngineCmd { kind: 13, payload })
 }
 
 pub fn control(inner: std.sync.Shared<EngineRuntime>, command: str) -> Result<(), EngineError> {
@@ -865,6 +873,14 @@ pub fn soloist_track_event(mut s: EngineShared, uri: str, now: u64) -> bool {
     false
 }
 
+/// Appends URIs to Corti's queue when a queue is active (no-op otherwise).
+pub fn queue_append(mut s: EngineShared, uris: Vec<str>) {
+    if !s.queue_active { return }
+    for u in uris {
+        if u.len() > 0u64 { s.queue_uris.push(u.clone()) }
+    }
+}
+
 /// Stops playback when Soloist moves into autoplay after the queue ends.
 priv fn block_autoplay(mut s: EngineShared) {
     s.ignore_playback = true
@@ -1157,6 +1173,9 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
         return Option.Some(SessionEnd.Shutdown)
     } else if cmd.kind == 11u8 {
         return Option.Some(SessionEnd.Restart)
+    } else if cmd.kind == 13u8 {
+        let uris = split_uris(cmd.payload)
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { queue_append(mut s, uris) })
     }
     Option.None
 }

@@ -70,6 +70,21 @@ test "config parses OpenCode AI settings" {
     assert defaults.endpoint() == "https://opencode.ai/inference/openai/v1/chat/completions"
 }
 
+test "config parses and saves radio autoplay preference" {
+    assert config_parse("").radio_autoplay
+    assert config_parse("radio_autoplay=false\n").radio_autoplay == false
+    assert config_parse("radio_autoplay=off\n").radio_autoplay == false
+    assert config_parse("radio_autoplay=true\n").radio_autoplay
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let off = config_parse("client_id=id\nclient_secret=sec\nradio_autoplay=false\n")
+        assert config_save(off)
+        let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
+        assert saved.contains("radio_autoplay=false")
+        assert !config_load().radio_autoplay
+    }
+}
+
 test "incomplete config is not complete" {
     let cfg = config_parse("client_id=only-id\n")
     assert !cfg.is_complete()

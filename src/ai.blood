@@ -60,7 +60,7 @@ pub fn Error.message(e: Error) -> str {
             "AI provider answered with error $status."
         }
         .Decode => "The AI provider returned a response Corti could not read."
-        .Empty => "The AI provider returned no mixes."
+        .Empty => "The AI provider returned an empty answer."
     }
 }
 
@@ -133,7 +133,32 @@ priv struct RawMixList {
     mixes: Vec<RawMix> = []
 }
 
-const SYSTEM_PROMPT: str = "You are Corti's music curator. Create personalized playlist mixes from the listener's Spotify top tracks, recently played tracks and recent Corti play history. Return ONLY valid JSON with this exact shape: {\"mixes\":[{\"name\":\"...\",\"description\":\"...\",\"colors\":[\"#rrggbb\",\"#rrggbb\",\"#rrggbb\"],\"icon\":\"sparkles\",\"track_ids\":[\"...\"]}]}. Use only track ids from the candidate list. Create up to 4 distinct mixes of 10-25 tracks each. Names should be 1-4 words; descriptions at most 70 characters. Prefer themed mixes (mood, energy, era, focus, rediscovery) and avoid duplicate tracks within a mix. For each mix choose three harmonious hex colors (top color, bottom color, accent) that fit its mood, and one icon name from this exact list: heart, sparkles, music, playlist, history, play, user, speaker, sliders, search, star, sun, zap, waves."
+const SYSTEM_PROMPT: str = "You are Corti's music curator. Create personalized playlist mixes from the listener's Spotify top tracks, recently played tracks and recent Corti play history. Return ONLY valid JSON with this exact shape: {\"mixes\":[{\"name\":\"...\",\"description\":\"...\",\"colors\":[\"#rrggbb\",\"#rrggbb\",\"#rrggbb\"],\"icon\":\"sparkles\",\"track_ids\":[\"...\"]}]}. Use only track ids from the candidate list. Create up to 4 distinct mixes of 20-50 tracks each. Names should be 1-4 words; descriptions at most 70 characters. Prefer themed mixes (mood, energy, era, focus, rediscovery) and avoid duplicate tracks within a mix. For each mix choose three harmonious hex colors (top color, bottom color, accent) that fit its mood, and one icon name from this exact list: heart, sparkles, music, playlist, history, play, user, speaker, sliders, search, star, sun, zap, waves."
+
+const RADIO_SYSTEM_PROMPT: str = "You are Corti's radio DJ. Given a seed track, artist or recent listening context, plan an endless radio station. Return ONLY valid JSON with this exact shape: {\"artists\":[\"...\"],\"queries\":[\"...\"]}. Put 5-8 names of artists whose sound fits the seed (similar genre, era, energy or mood) in \"artists\", including the seed artist when it fits and never repeating one. Put up to 4 short Spotify search queries in \"queries\" for moods, genres, eras or themes that fit. Use plain artist names and search phrases only, with no explanations."
+
+/// A radio station plan: similar artists and search queries proposed by the model.
+pub struct RadioPlan {
+    pub artists: Vec<str> = []
+    pub queries: Vec<str> = []
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub cost_available: bool = false
+    pub cost_usd: f64 = 0.0
+    pub cost_estimated: bool = false
+    pub billing_source: str = ""
+    pub list_cost_available: bool = false
+    pub list_cost_usd: f64 = 0.0
+    pub allowance_available: bool = false
+    pub allowance_usd: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct RawRadioPlan {
+    artists: Vec<str> = []
+    queries: Vec<str> = []
+}
 
 pub fn Config.normalized(c: Config) -> Config {
     let key = c.api_key.trim().clone()
@@ -210,12 +235,11 @@ pub fn estimate_cost(model: str, prompt_tokens: u64, completion_tokens: u64) -> 
     Option.Some(cost)
 }
 
-/// Asks the model to curate mixes from `prompt`; returns validated non-empty mixes.
-pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.sys.Clock } fails { Error } {
-    let cfg = Config.normalized(cfg_in)
+/// Posts one chat completion and returns the decoded provider response.
+priv fn post_chat(cfg: Config, system: str, prompt: str) -> ChatResponse needs { http.Client, std.sys.Clock } fails { Error } {
     if cfg.api_key.len() == 0u64 { fail .MissingKey }
     let messages: Vec<ChatMessage> = [
-        ChatMessage { role: "system", content: SYSTEM_PROMPT }
+        ChatMessage { role: "system", content: system.clone() }
         ChatMessage { role: "user", content: prompt.clone() }
     ]
     let payload = std.json.encode(ChatRequest { model: cfg.model.clone(), messages })
@@ -235,6 +259,84 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.
     }
     let decoded: ChatResponse = std.json.decode_bytes<ChatResponse>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     if decoded.choices.len() == 0u64 { fail .Empty }
+    move decoded
+}
+
+/// Asks the model to plan a radio station from `prompt`; returns validated artist names and queries.
+pub fn radio_plan(cfg_in: Config, prompt: str) -> RadioPlan needs { http.Client, std.sys.Clock } fails { Error } {
+    let cfg = Config.normalized(cfg_in)
+    let decoded = post_chat(cfg, RADIO_SYSTEM_PROMPT, prompt)?
+    let prompt_tokens = decoded.usage.prompt_tokens
+    let completion_tokens = decoded.usage.completion_tokens
+    let total_tokens = if decoded.usage.total_tokens > 0u64 { decoded.usage.total_tokens } else { prompt_tokens + completion_tokens }
+    let cost_available = false
+    let cost_usd = 0.0
+    let cost_estimated = false
+    let billing_source = ""
+    let list_cost_available = false
+    let list_cost_usd = 0.0
+    let allowance_available = false
+    let allowance_usd = 0.0
+    match decoded.usage.cost {
+        .Some(v) => { cost_available = true; cost_usd = v }
+        .None => {}
+    }
+    match decoded.usage.opencode {
+        .Some(oc) => {
+            billing_source = oc.billing_source.clone()
+            if oc.estimated { cost_estimated = true }
+            match oc.list_cost {
+                .Some(v) => { list_cost_available = true; list_cost_usd = v }
+                .None => {}
+            }
+            match oc.allowance {
+                .Some(v) => { allowance_available = true; allowance_usd = v }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if !cost_available {
+        match estimate_cost(cfg.model, prompt_tokens, completion_tokens) {
+            .Some(v) => {
+                cost_available = true
+                cost_usd = v
+                cost_estimated = true
+            }
+            .None => {}
+        }
+    }
+    let content = decoded.choices[0].message.content
+    let json = extract_json(content)
+    if json.len() == 0u64 { fail .Decode }
+    let raw: RawRadioPlan = std.json.decode<RawRadioPlan>(json) catch { err => { let _ = err; fail .Decode } }
+    let artists: Vec<str> = []
+    for a in raw.artists {
+        let name = a.trim()
+        if name.len() == 0u64 || name.len() > 80u64 { continue }
+        let lower = std.text.lower(name)
+        let dup: bool = for seen in artists { if std.text.lower(seen) == lower { break true } } else { false }
+        if !dup { artists.push(name.clone()) }
+        if artists.len() >= 8u64 { break }
+    }
+    let queries: Vec<str> = []
+    for q in raw.queries {
+        let query = q.trim()
+        if query.len() == 0u64 || query.len() > 120u64 { continue }
+        let lower = std.text.lower(query)
+        let dup: bool = for seen in queries { if std.text.lower(seen) == lower { break true } } else { false }
+        if !dup { queries.push(query.clone()) }
+        if queries.len() >= 6u64 { break }
+    }
+    if artists.len() == 0u64 && queries.len() == 0u64 { fail .Empty }
+    RadioPlan { artists, queries, prompt_tokens, completion_tokens, total_tokens, cost_available, cost_usd, cost_estimated, billing_source, list_cost_available, list_cost_usd, allowance_available, allowance_usd }
+}
+
+/// Asks the model to curate mixes from `prompt`; returns validated non-empty mixes.
+pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.sys.Clock } fails { Error } {
+    let cfg = Config.normalized(cfg_in)
+    if cfg.api_key.len() == 0u64 { fail .MissingKey }
+    let decoded = post_chat(cfg, SYSTEM_PROMPT, prompt)?
     let prompt_tokens = decoded.usage.prompt_tokens
     let completion_tokens = decoded.usage.completion_tokens
     let total_tokens = if decoded.usage.total_tokens > 0u64 { decoded.usage.total_tokens } else { prompt_tokens + completion_tokens }
@@ -290,7 +392,7 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.
             if tid.len() == 0u64 { continue }
             let dup: bool = for seen in ids { if seen == tid { break true } } else { false }
             if !dup { ids.push(tid.clone()) }
-            if ids.len() >= 30u64 { break }
+            if ids.len() >= 50u64 { break }
         }
         if ids.len() == 0u64 { continue }
         let desc_raw = m.description.trim()

@@ -95,6 +95,21 @@ test "queue advances to the next Corti track when Soloist autoplays and stops at
     assert !engine.soloist_track_event(mut s, "spotify:track:b", 5)
 }
 
+test "appending to the engine queue keeps the current position and extends playback" {
+    let s = engine.EngineShared {}
+    s.queue_uris = ["spotify:track:a"]
+    s.queue_pos = 0
+    s.queue_active = true
+    engine.queue_append(mut s, ["spotify:track:b", "spotify:track:c"])
+    assert s.queue_uris.len() == 3u64
+    assert s.queue_pos == 0u64
+    assert s.queue_uris[2] == "spotify:track:c"
+    // Inactive queues ignore appends.
+    let idle = engine.EngineShared {}
+    engine.queue_append(mut idle, ["spotify:track:x"])
+    assert idle.queue_uris.len() == 0u64
+}
+
 test "oauth redirect query values are percent-decoded" {
     assert engine.percent_decode("abc%2Fdef+ghi") == "abc/def ghi"
     assert engine.percent_decode("plain") == "plain"

@@ -44,6 +44,14 @@ pub struct SearchCmd {
     /// Release asset URL and cache/update directory for background update installation (kind 16).
     pub update_url: str = ""
     pub update_root: str = ""
+    /// Radio request (kind 23): 0 = track radio, 1 = artist radio, 2 = queue continuation.
+    pub radio_kind: u64 = 0
+    pub radio_key: str = ""
+    pub seed_id: str = ""
+    pub seed_name: str = ""
+    pub seed_artist: str = ""
+    /// Recent tracks context for radio ("Track | Artist" lines).
+    pub radio_context: str = ""
 }
 
 /// One worker outcome: search results / playlist tracks (`tracks`), playlists (`playlists`),
@@ -92,9 +100,16 @@ pub struct SearchOutcome {
     pub for_you_top_short: Vec<spotify.Track> = []
     pub for_you_top_medium: Vec<spotify.Track> = []
     pub for_you_top_long: Vec<spotify.Track> = []
+    /// Radio station tracks (kind 23 outcomes), keyed like the request.
+    pub radio_key: str = ""
+    pub radio_kind: u64 = 0
     /// AI-curated mixes (kind 10 outcomes) or their user-facing error.
     pub ai_mixes: Vec<ai.Mix> = []
     pub ai_error: str = ""
+    /// Label for the AI call history ("For You", "Radio", "Continue playing") and whether
+    /// a radio request actually called the model (vs. using the no-key search fallback).
+    pub ai_purpose: str = ""
+    pub ai_attempted: bool = false
     /// AI call metadata recorded in the Settings call history.
     pub ai_provider: str = ""
     pub ai_model: str = ""
@@ -147,6 +162,8 @@ pub service SearchWorker {
     fn fetch_for_you(token: str) -> ()
     /// Asks the configured AI curator to turn a prompt into For You mixes.
     fn curate_for_you(cfg: ai.Config, prompt: str) -> ()
+    /// Builds a radio station around a seed (kind 0 track, 1 artist, 2 queue continuation).
+    fn radio(cfg: ai.Config, creds: spotify.Credentials, token: str, kind: u64, key: str, seed_id: str, seed_name: str, seed_artist: str, context: str) -> ()
     /// Lists available Spotify Connect playback devices.
     fn fetch_devices(token: str) -> ()
     /// Transfers playback to a Spotify Connect device.
@@ -517,6 +534,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = bg_tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 13, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, query: prompt.clone(), ai_api_key: cfg.api_key.clone(), ai_base_url: cfg.base_url.clone(), ai_model: cfg.model.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn radio(cfg: ai.Config, creds: spotify.Credentials, token: str, kind: u64, key: str, seed_id: str, seed_name: str, seed_artist: str, context: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = bg_tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 23, generation, creds: creds.clone(), token: token.clone(), ai_api_key: cfg.api_key.clone(), ai_base_url: cfg.base_url.clone(), ai_model: cfg.model.clone(), radio_kind: kind, radio_key: key.clone(), seed_id: seed_id.clone(), seed_name: seed_name.clone(), seed_artist: seed_artist.clone(), radio_context: context.clone() })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -989,6 +1019,269 @@ priv fn worker_find_album(creds: spotify.Credentials, query: str, cached: Option
     }
 }
 
+/// First artist in a comma-joined credit string.
+priv fn radio_first_artist(artists: str) -> str {
+    for part in artists.split(",") {
+        let name = part.trim()
+        if name.len() > 0u64 { return name.clone() }
+    }
+    artists.trim().clone()
+}
+
+priv fn radio_clone_track(t: spotify.Track) -> spotify.Track {
+    spotify.Track {
+        id: t.id.clone()
+        name: t.name.clone()
+        artists: t.artists.clone()
+        album: t.album.clone()
+        duration_ms: t.duration_ms
+        uri: t.uri.clone()
+        art_url: t.art_url.clone()
+        added_at: t.added_at.clone()
+        artist_id: t.artist_id.clone()
+        album_id: t.album_id.clone()
+    }
+}
+
+priv fn radio_cap_tracks(list: Vec<spotify.Track>, max: u64) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in list {
+        if out.len() >= max { break }
+        out.push(radio_clone_track(t))
+    }
+    out
+}
+
+/// Interleaves tracks from each bucket round-robin (one per source per pass), skipping
+/// duplicates, so a radio stays varied instead of playing one artist's results in a row.
+pub fn interleave_radio_tracks(buckets: Vec<Vec<spotify.Track>>, max: u64) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    let index: u64 = 0u64
+    let more = true
+    while more && out.len() < max {
+        more = false
+        for b in 0..buckets.len() {
+            if index < buckets[b].len() {
+                more = true
+                let t = buckets[b][index]
+                let key = if t.uri.len() > 0u64 { t.uri.clone() } else { t.id.clone() }
+                if key.len() == 0u64 { continue }
+                let dup: bool = for o in out { if o.uri == t.uri || (o.uri.len() == 0u64 && o.id == t.id) { break true } } else { false }
+                if !dup {
+                    out.push(radio_clone_track(t))
+                    if out.len() >= max { break }
+                }
+            }
+        }
+        index += 1u64
+    }
+    out
+}
+
+priv fn fallback_radio_plan(cmd: SearchCmd) -> ai.RadioPlan {
+    let artists: Vec<str> = []
+    if cmd.radio_kind == 2u64 {
+        for line in cmd.radio_context.lines() {
+            let parts = line.split(" | ")
+            let n = parts.len()
+            if n >= 2u64 {
+                let name = parts[n - 1u64].trim()
+                if name.len() > 0u64 {
+                    let lower = std.text.lower(name)
+                    let dup: bool = for seen in artists { if std.text.lower(seen) == lower { break true } } else { false }
+                    if !dup { artists.push(name.clone()) }
+                }
+            }
+            if artists.len() >= 5u64 { break }
+        }
+    }
+    let seed = radio_first_artist(cmd.seed_artist)
+    if seed.len() > 0u64 {
+        let lower = std.text.lower(seed)
+        let dup: bool = for seen in artists { if std.text.lower(seen) == lower { break true } } else { false }
+        if !dup { artists.push(seed.clone()) }
+    }
+    let queries: Vec<str> = []
+    if artists.len() == 0u64 {
+        let name = cmd.seed_name.trim()
+        if name.len() > 0u64 { queries.push(name.clone()) }
+    }
+    ai.RadioPlan { artists, queries }
+}
+
+priv fn radio_prompt_for(kind: u64, seed_name: str, seed_artist: str, context: str) -> str {
+    let out: str = ""
+    if kind == 0u64 {
+        out.push("Plan a song radio that keeps the sound of this seed track:\n- Seed track: ${seed_name} | ${seed_artist}\n")
+    } else if kind == 1u64 {
+        out.push("Plan an artist radio around this artist:\n- Seed artist: ${seed_name}\n")
+    } else {
+        out.push("Plan the next chapters of a radio station continuing this listening queue:\n")
+    }
+    if context.len() > 0u64 {
+        out.push("\nRecent tracks:\n")
+        out.push(context)
+    }
+    out.push("\nPick similar artists and a few mood, genre or era search queries.\n")
+    out
+}
+
+/// Artist top tracks with a search fallback for apps where top-tracks is restricted.
+priv fn fetch_radio_artist_top(token: str, artist_id: str, name: str) -> Result<Vec<spotify.Track>, spotify.Error> needs { http.Client } {
+    if artist_id.len() > 0u64 {
+        let res: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_artist_top_tracks(token, artist_id)
+        match res {
+            .Ok(list) => if list.len() > 0u64 { return .Ok(list) },
+            .Err(_) => {}
+        }
+    }
+    if name.len() == 0u64 { return .Ok([]) }
+    let query = "artist:\"${name}\""
+    let res2: Result<Vec<spotify.Track>, spotify.Error> = spotify.search_tracks_first(token, query)
+    match res2 {
+        .Ok(list) => .Ok(list),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Resolves an AI radio plan (or deterministic fallback) into interleaved Spotify tracks.
+priv fn build_radio_tracks(token: str, cmd: SearchCmd, plan: ai.RadioPlan) -> Result<Vec<spotify.Track>, spotify.Error> needs { http.Client } {
+    let buckets: Vec<Vec<spotify.Track>> = []
+    let seed_artist = radio_first_artist(cmd.seed_artist)
+    if (cmd.radio_kind == 0u64 || cmd.radio_kind == 1u64) && seed_artist.len() > 0u64 {
+        let top_res: Result<Vec<spotify.Track>, spotify.Error> = fetch_radio_artist_top(token, cmd.seed_id, seed_artist)
+        match top_res {
+            .Ok(list) => {
+                let b = radio_cap_tracks(list, 12u64)
+                if b.len() > 0u64 { buckets.push(move b) }
+            }
+            .Err(err) => return .Err(err),
+        }
+    }
+    let used_artists: Vec<str> = []
+    if seed_artist.len() > 0u64 { used_artists.push(std.text.lower(seed_artist)) }
+    let artist_count = 0u64
+    for a in plan.artists {
+        if artist_count >= 8u64 { break }
+        let name = a.trim()
+        if name.len() == 0u64 { continue }
+        let lower = std.text.lower(name)
+        let dup: bool = for seen in used_artists { if seen == lower { break true } } else { false }
+        if dup { continue }
+        used_artists.push(lower)
+        let query = "artist:\"${name}\""
+        let res: Result<Vec<spotify.Track>, spotify.Error> = spotify.search_tracks_first(token, query)
+        match res {
+            .Ok(list) => {
+                let b = radio_cap_tracks(list, 10u64)
+                if b.len() > 0u64 { buckets.push(move b) }
+            }
+            .Err(err) => return .Err(err),
+        }
+        artist_count += 1u64
+    }
+    let query_count = 0u64
+    for q in plan.queries {
+        if query_count >= 6u64 { break }
+        let query = q.trim()
+        if query.len() == 0u64 { continue }
+        let res: Result<Vec<spotify.Track>, spotify.Error> = spotify.search_tracks_first(token, query)
+        match res {
+            .Ok(list) => {
+                let b = radio_cap_tracks(list, 10u64)
+                if b.len() > 0u64 { buckets.push(move b) }
+            }
+            .Err(err) => return .Err(err),
+        }
+        query_count += 1u64
+    }
+    .Ok(interleave_radio_tracks(buckets, 50u64))
+}
+
+/// Runs one radio request: asks the model for a station plan (or falls back locally), then
+/// resolves its artists and queries through Spotify search.
+priv fn run_radio_job(cmd: SearchCmd, inner: std.sync.Shared<SearchInner>) -> SearchOutcome needs { http.Client, std.sys.Clock } {
+    let cfg = ai.Config { api_key: cmd.ai_api_key.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
+    let prompt = radio_prompt_for(cmd.radio_kind, cmd.seed_name, cmd.seed_artist, cmd.radio_context)
+    let provider = ai.PROVIDER_OPENCODE.clone()
+    let model = ai.Config.normalized(cfg).model.clone()
+    let purpose: str = if cmd.radio_kind == 2u64 { "Continue playing" } else { "Radio" }
+    let ai_attempted = cfg.is_configured()
+    let ai_error = ""
+    let plan: ai.RadioPlan = if ai_attempted {
+        let res: Result<ai.RadioPlan, ai.Error> = try ai.radio_plan(cfg, prompt)
+        match res {
+            .Ok(p) => p,
+            .Err(err) => {
+                ai_error = ai.Error.message(err)
+                fallback_radio_plan(cmd)
+            }
+        }
+    } else {
+        fallback_radio_plan(cmd)
+    }
+    let pt = plan.prompt_tokens
+    let ct = plan.completion_tokens
+    let tt = plan.total_tokens
+    let cost_ok = plan.cost_available
+    let cost = plan.cost_usd
+    let cost_est = plan.cost_estimated
+    let billing = plan.billing_source.clone()
+    let list_ok = plan.list_cost_available
+    let list = plan.list_cost_usd
+    let allow_ok = plan.allowance_available
+    let allow = plan.allowance_usd
+    let using_user = cmd.token.len() > 0u64
+    let access = cmd.token.clone()
+    if access.len() == 0u64 {
+        let fresh_res: Result<spotify.Token, spotify.Error> = try spotify.fetch_token(cmd.creds)
+        match fresh_res {
+            .Ok(t) => { access = t.access_token.clone() }
+            .Err(err) => return SearchOutcome { kind: 23u64, generation: cmd.generation, radio_key: cmd.radio_key.clone(), radio_kind: cmd.radio_kind, error: .Some(err), ai_provider: provider, ai_model: model, ai_purpose: purpose.clone(), ai_attempted, ai_error: ai_error.clone(), ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_list_cost_available: list_ok, ai_list_cost_usd: list, ai_allowance_available: allow_ok, ai_allowance_usd: allow },
+        }
+    }
+    let refreshed: Option<spotify.UserToken> = .None
+    let result: Result<Vec<spotify.Track>, spotify.Error> = build_radio_tracks(access, cmd, plan)
+    let unauthorized = match result {
+        .Err(err) => is_unauthorized(err),
+        .Ok(_) => false,
+    }
+    if unauthorized {
+        if using_user {
+            let auth = slot_auth(inner)
+            let (cid, rt) = auth
+            match refresh_worker_user(cid, rt) {
+                .Some(tok) => {
+                    access = tok.access_token.clone()
+                    if tok.refresh_token.len() > 0u64 {
+                        let auth2 = slot_auth(inner)
+                        let (cid2, _rt2) = auth2
+                        let slot = slot_of(inner)
+                        slot_set_auth(slot, cid2, tok.refresh_token)
+                        std.sync.Shared.release_mutex(move slot)
+                    }
+                    refreshed = .Some(tok)
+                    result = build_radio_tracks(access, cmd, plan)
+                }
+                .None => {}
+            }
+        } else {
+            let fresh_res: Result<spotify.Token, spotify.Error> = try spotify.fetch_token(cmd.creds)
+            match fresh_res {
+                .Ok(t) => {
+                    access = t.access_token.clone()
+                    result = build_radio_tracks(access, cmd, plan)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    match result {
+        .Ok(tracks) => SearchOutcome { kind: 23u64, generation: cmd.generation, radio_key: cmd.radio_key.clone(), radio_kind: cmd.radio_kind, tracks, user_token: refreshed, ai_provider: provider, ai_model: model, ai_purpose: purpose, ai_attempted, ai_error, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_list_cost_available: list_ok, ai_list_cost_usd: list, ai_allowance_available: allow_ok, ai_allowance_usd: allow },
+        .Err(err) => SearchOutcome { kind: 23u64, generation: cmd.generation, radio_key: cmd.radio_key.clone(), radio_kind: cmd.radio_kind, error: .Some(err), user_token: refreshed, ai_provider: provider, ai_model: model, ai_purpose: purpose, ai_attempted, ai_error, ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_list_cost_available: list_ok, ai_list_cost_usd: list, ai_allowance_available: allow_ok, ai_allowance_usd: allow },
+    }
+}
+
 /// Background worker loop for slow, non-interactive jobs (For You data, AI curation and
 /// update checks). Keeping these off the interactive worker means opening a playlist or
 /// loading artwork never waits behind a multi-request For You refresh or an AI call.
@@ -1052,6 +1345,9 @@ pub fn background_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.s
                     }
                     .Err(err) => SearchOutcome { kind: 10, generation: cmd.generation, ai_error: ai.Error.message(err), ai_provider: provider, ai_model: model },
                 }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 23u64 {
+                let outcome = run_radio_job(cmd, inner)
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 8u64 {
                 let outcome = match fetch_latest_release() {

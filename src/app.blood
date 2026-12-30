@@ -61,6 +61,8 @@ pub struct AiCall {
     pub time_text: str = ""
     pub provider: str = ""
     pub model: str = ""
+    /// What the call was for: "For You", "Radio" or "Continue playing".
+    pub purpose: str = ""
     pub ok: bool = false
     pub summary: str = ""
     pub cost_text: str = ""
@@ -232,6 +234,16 @@ pub struct OpenTab {
     pub filtered_len: u64 = 0
 }
 
+/// One in-flight radio request: a track/artist radio tab or a queue continuation.
+pub struct RadioPending {
+    pub key: str = ""
+    /// 0 = track radio, 1 = artist radio, 2 = queue continuation.
+    pub kind: u64 = 0
+    /// Seed track prepended to a track radio tab when it lands.
+    pub seed_track: Option<spotify.Track> = Option.None
+    pub play: bool = false
+}
+
 /// One locally built or AI-curated For You mix shown on the Playlists view.
 pub struct ForYouMix {
     pub key: str = ""
@@ -281,6 +293,8 @@ pub enum Msg {
     PlaylistsRefresh
     OpenPlaylist(u64)
     OpenForYou(u64)
+    ArtistRadio(u64)
+    ToggleRadioAutoplay
     AiOpencodeKeyChanged(str)
     AiOpencodeModelChanged(str)
     AiOpencodeBaseChanged(str)
@@ -580,6 +594,13 @@ pub struct State {
     pub for_you_ai_force: bool = false
     pub for_you_candidates: Vec<spotify.Track> = []
     pub for_you_prompt: str = ""
+    /// In-flight radio requests (track/artist tabs and queue continuation).
+    pub radio_pending: Vec<RadioPending> = []
+    pub radio_continue_pending: bool = false
+    /// Stops retrying queue continuation for the current queue after a failed/empty result.
+    pub radio_continue_done: bool = false
+    /// Monotonic id for radio tab keys and continuation requests.
+    pub radio_seq: u64 = 0
     pub ai_save_msg: str = ""
     /// Secret fields stay masked by default; the eye button toggles visibility.
     pub show_client_secret: bool = false
@@ -978,6 +999,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
+        .ArtistRadio(tab_idx) => {
+            start_artist_radio(mut s, tab_idx, mut cmds)
+            session_save(s)
+        }
+        .ToggleRadioAutoplay => {
+            s.config.radio_autoplay = !s.config.radio_autoplay
+            if config_save(s.config) { s.file_config = s.config.clone() }
+        }
         .AiOpencodeKeyChanged(text) => { s.config.ai_opencode_api_key = move text; s.ai_save_msg = ""; s.show_ai_key = true }
         .AiOpencodeModelChanged(text) => { s.config.ai_opencode_model = move text; s.ai_save_msg = "" }
         .AiOpencodeBaseChanged(text) => { s.config.ai_opencode_base_url = move text; s.ai_save_msg = "" }
@@ -1240,6 +1269,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.track_menu_show_playlists = false
             } else if code == 6u64 {
                 track_menu_add_playlist(mut s, arg, mut cmds)
+            } else if code == 7u64 {
+                track_menu_track_radio(mut s, mut cmds)
+            } else if code == 8u64 {
+                track_menu_artist_radio(mut s, mut cmds)
             }
         }
         .NoticeConnect => {
@@ -1263,8 +1296,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 if start_soloist_download(mut s) { cmds.after(std.time.millis(150), Msg.SearchPoll) }
             }
             maybe_restore_session(mut s)
+            maybe_continue_queue(mut s, mut cmds)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.update_installing || s.soloist_downloading || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.update_installing || s.soloist_downloading || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
             if s.notice.len() == 0u64 {
@@ -1407,6 +1441,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
     if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
         s.queue = []
         s.queue_index = 0
+        cancel_queue_radios(mut s)
     }
     record_history(mut s)
     s.soloist_version = snap.soloist_version
@@ -1888,6 +1923,11 @@ priv fn queue_visible_tab_art(mut s: State, index: u64) {
     if s.tabs[index].kind != 1u8 {
         queue_tab_art(mut s, index)
         return
+    }
+    let tab_key = s.tabs[index].key.clone()
+    let tab_img = s.tabs[index].image_url.clone()
+    if tab_img.len() > 0u64 && !is_local_tab_key(tab_key) && !tab_key.starts_with("album:") && !tab_key.starts_with("artist:") {
+        queue_art_job(mut s, "spotify:playlist:${tab_key}", tab_img)
     }
     let at = match s.tabs[index].vlist {
         .Some(vl) => vl.shown(),
@@ -2551,7 +2591,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
     if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
     if s.update_checking || s.update_installing || s.soloist_downloading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
     if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
-    if s.for_you_loading || s.for_you_ai_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+    if s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { cmds.after(std.time.millis(150), Msg.SearchPoll) }
 }
 
 /// Processes one worker outcome (if any) and reports whether one was consumed.
@@ -2645,6 +2685,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     record_ai_call(mut s, AiCall {
                         provider
                         model
+                        purpose: "For You"
                         ok: false
                         summary: truncate(err, 140)
                         cost_text
@@ -2665,6 +2706,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     record_ai_call(mut s, AiCall {
                         provider
                         model
+                        purpose: "For You"
                         ok: true
                         summary
                         cost_text
@@ -2675,6 +2717,43 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         total_tokens: tt
                     })
                 }
+                return true
+            }
+            if outcome.kind == 23u64 {
+                if outcome.ai_attempted {
+                    let provider = outcome.ai_provider.clone()
+                    let model = outcome.ai_model.clone()
+                    let purpose: str = if outcome.ai_purpose.len() > 0u64 { outcome.ai_purpose.clone() } else if outcome.radio_kind == 2u64 { "Continue playing" } else { "Radio" }
+                    let pt = outcome.ai_prompt_tokens
+                    let ct = outcome.ai_completion_tokens
+                    let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
+                    let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_list_cost_available, outcome.ai_list_cost_usd, outcome.ai_allowance_available, outcome.ai_allowance_usd)
+                    let spotify_failed = outcome.error is .Some(_)
+                    let ok = outcome.ai_error.len() == 0u64
+                    let summary: str = if !ok {
+                        "AI failed; used search fallback"
+                    } else if spotify_failed {
+                        "Radio plan ready; Spotify request failed"
+                    } else if purpose == "Continue playing" {
+                        "Continue playing - ${outcome.tracks.len()} tracks"
+                    } else {
+                        "Radio - ${outcome.tracks.len()} tracks"
+                    }
+                    let track_count = if ok && !spotify_failed { outcome.tracks.len() } else { 0u64 }
+                    record_ai_call(mut s, AiCall {
+                        provider
+                        model
+                        purpose
+                        ok
+                        summary
+                        cost_text
+                        track_count
+                        prompt_tokens: pt
+                        completion_tokens: ct
+                        total_tokens: tt
+                    })
+                }
+                apply_radio_outcome(mut s, move outcome, mut cmds)
                 return true
             }
             if outcome.kind == 7u64 {
@@ -3283,6 +3362,7 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
         art_url: picked.art_url.clone()
     }
     player.Player.play_tracks(uris, i) catch { err => { s.notice = err.message; return } }
+    cancel_queue_radios(mut s)
     s.queue = clone_tracks(list)
     s.queue_index = i
     s.restore_paused_ready = false
@@ -3535,7 +3615,7 @@ pub fn playlist_sort_for(s: State, id: str) -> u64 {
 
 /// Stores (or updates) the sort mode for a playlist id.
 priv fn remember_playlist_sort(mut s: State, id: str, sort: u64) {
-    if id.len() == 0u64 || id.starts_with("for-you:") { return }
+    if id.len() == 0u64 || is_local_tab_key(id) { return }
     for i in 0..s.playlist_sorts.len() {
         if s.playlist_sorts[i].id == id {
             s.playlist_sorts[i].sort = sort
@@ -3771,6 +3851,7 @@ priv fn clone_ai_call(c: AiCall) -> AiCall {
         time_text: c.time_text.clone()
         provider: c.provider.clone()
         model: c.model.clone()
+        purpose: c.purpose.clone()
         ok: c.ok
         summary: c.summary.clone()
         cost_text: c.cost_text.clone()
@@ -3913,6 +3994,7 @@ priv fn record_ai_call(mut s: State, call: AiCall) needs { std.sys.Env, std.sys.
         time_text: format_ai_time(now)
         provider: call.provider.clone()
         model: call.model.clone()
+        purpose: call.purpose.clone()
         ok: call.ok
         summary: call.summary.clone()
         cost_text: call.cost_text.clone()
@@ -4226,7 +4308,7 @@ priv fn build_for_you_candidates(short: Vec<spotify.Track>, medium: Vec<spotify.
 /// Builds the deterministic local For You mixes (always available, no AI key needed).
 pub fn build_for_you_mixes(history: Vec<spotify.Track>, short: Vec<spotify.Track>, medium: Vec<spotify.Track>, long: Vec<spotify.Track>, recent: Vec<spotify.Track>) -> Vec<ForYouMix> {
     let out: Vec<ForYouMix> = []
-    let short_u = unique_tracks(short, 30u64)
+    let short_u = unique_tracks(short, 50u64)
     if short_u.len() > 0u64 {
         out.push(ForYouMix { key: "for-you:on-repeat", name: "On Repeat", description: "Your top tracks from the last 4 weeks.", tracks: short_u, ai: false, colors: normalize_mix_colors([], 0u64), icon: "history" })
     }
@@ -4336,7 +4418,7 @@ pub fn build_ai_mixes(raw: Vec<ai.Mix>, candidates: Vec<spotify.Track>) -> Vec<F
         if out.len() >= 4u64 { break }
         let picked: Vec<spotify.Track> = []
         for id in m.track_ids {
-            if picked.len() >= 30u64 { break }
+            if picked.len() >= 50u64 { break }
             let tid = id.trim()
             if tid.len() == 0u64 { continue }
             for c in candidates {
@@ -4373,7 +4455,7 @@ priv fn ai_configured(s: State) -> bool {
 
 priv fn track_section(title: str, list: Vec<spotify.Track>) -> str {
     let out: str = "\n${title}:\n"
-    let n = if list.len() > 20u64 { 20u64 } else { list.len() }
+    let n = if list.len() > 50u64 { 50u64 } else { list.len() }
     if n == 0u64 { out.push("- (none)\n"); return out }
     for i in 0..n {
         let t = list[i]
@@ -4521,6 +4603,236 @@ priv fn open_for_you_mix(mut s: State, i: u64) {
         }
     }
     let _ = ti
+}
+
+/// True for tab keys backed by local Corti data (For You mixes, radio), not Spotify ids.
+pub fn is_local_tab_key(key: str) -> bool {
+    key.starts_with("for-you:") || key.starts_with("radio:")
+}
+
+priv fn radio_user_token(s: State) -> str {
+    match s.user_token {
+        .Some(tok) => if tok.access_token.len() > 0u64 { tok.access_token.clone() } else { "" },
+        .None => "",
+    }
+}
+
+/// Drops pending queue continuations when a new queue starts or the queue is cleared.
+priv fn cancel_queue_radios(mut s: State) {
+    let i = 0u64
+    while i < s.radio_pending.len() {
+        if s.radio_pending[i].kind == 2u64 {
+            let _ = s.radio_pending.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    s.radio_continue_pending = false
+    s.radio_continue_done = false
+}
+
+/// Starts a song radio tab around `tr` and immediately plays it.
+priv fn start_track_radio(mut s: State, tr: spotify.Track, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo { return }
+    if !s.config.is_complete() {
+        s.notice = "Add Spotify API credentials in Settings to start radio."
+        return
+    }
+    if tr.name.len() == 0u64 && tr.uri.len() == 0u64 { return }
+    s.radio_seq += 1u64
+    let key = "radio:track:${s.radio_seq}"
+    let title = "${truncate(tr.name.trim(), 28)} Radio"
+    let desc = "Song radio based on ${tr.artists}."
+    s.tabs.push(OpenTab {
+        kind: 1
+        key: key.clone()
+        title
+        description: desc
+        owner: "Corti Radio"
+        followers: 0
+        track_count: 0
+        meta_loaded: true
+        loading: true
+        sort: 0
+    })
+    s.active_tab = .Some(s.tabs.len() - 1u64)
+    s.tab = .Playlists
+    s.radio_pending.push(RadioPending { key: key.clone(), kind: 0, seed_track: .Some(clone_track(tr)), play: true })
+    let token = radio_user_token(s)
+    SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 0u64, key, tr.artist_id, tr.name, tr.artists, "")
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}
+
+/// Starts an artist radio tab from an artist page tab and immediately plays it.
+priv fn start_artist_radio(mut s: State, tab_idx: u64, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo || tab_idx >= s.tabs.len() || s.tabs[tab_idx].kind != 2u8 { return }
+    if !s.config.is_complete() {
+        s.notice = "Add Spotify API credentials in Settings to start radio."
+        return
+    }
+    let raw_key = s.tabs[tab_idx].key.clone()
+    let name = s.tabs[tab_idx].title.clone()
+    if name.len() == 0u64 { return }
+    let artist_id = if raw_key.starts_with("artist:") { raw_key[7..].clone() } else { "" }
+    start_artist_radio_for(mut s, artist_id, name, mut cmds)
+}
+
+/// Starts an artist radio tab from an artist id/name (artist page or track menu).
+priv fn start_artist_radio_for(mut s: State, artist_id: str, name: str, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo || name.len() == 0u64 { return }
+    if !s.config.is_complete() {
+        s.notice = "Add Spotify API credentials in Settings to start radio."
+        return
+    }
+    s.radio_seq += 1u64
+    let key = "radio:artist:${s.radio_seq}"
+    let title = "${truncate(name.trim(), 26)} Radio"
+    let desc = "Artist radio mixing ${name} with similar artists."
+    s.tabs.push(OpenTab {
+        kind: 1
+        key: key.clone()
+        title
+        description: desc
+        owner: "Corti Radio"
+        followers: 0
+        track_count: 0
+        meta_loaded: true
+        loading: true
+        sort: 0
+    })
+    s.active_tab = .Some(s.tabs.len() - 1u64)
+    s.tab = .Playlists
+    s.radio_pending.push(RadioPending { key: key.clone(), kind: 1, seed_track: .None, play: true })
+    let token = radio_user_token(s)
+    SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 1u64, key, artist_id, name, name, "")
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}
+
+/// When the queue is close to ending, asks for similar songs and extends it.
+priv fn maybe_continue_queue(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo || !s.config.radio_autoplay || s.radio_continue_pending || s.radio_continue_done { return }
+    if s.queue.len() == 0u64 || s.queue_index >= s.queue.len() { return }
+    if s.queue_index + 3u64 < s.queue.len() { return }
+    if !s.now.queue_active || s.now.state is .Stopped { return }
+    if s.now.uri.len() == 0u64 { return }
+    if !s.config.is_complete() && radio_user_token(s).len() == 0u64 { return }
+    let context: str = ""
+    let start = if s.queue_index > 9u64 { s.queue_index - 9u64 } else { 0u64 }
+    for i in start..=s.queue_index {
+        if i < s.queue.len() {
+            let t = s.queue[i]
+            context.push("${t.name} | ${t.artists}\n")
+        }
+    }
+    let seed = s.queue[s.queue_index]
+    let seed_artist = seed.artists.clone()
+    let seed_name = seed.name.clone()
+    let seed_id = seed.artist_id.clone()
+    s.radio_seq += 1u64
+    let key = "radio:continue:${s.radio_seq}"
+    s.radio_continue_pending = true
+    s.radio_pending.push(RadioPending { key: key.clone(), kind: 2, seed_track: .None, play: false })
+    let token = radio_user_token(s)
+    SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 2u64, key, seed_id, seed_name, seed_artist, context)
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}
+
+/// Applies a finished radio outcome: fills and plays its tab, or appends to the queue.
+priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, player.Player } {
+    let key = outcome.radio_key.clone()
+    let found: Option<u64> = .None
+    for i in 0..s.radio_pending.len() {
+        if s.radio_pending[i].key == key { found = .Some(i); break }
+    }
+    let pending = match found {
+        .Some(i) => match s.radio_pending.try_remove(i) { .Some(p) => p, .None => RadioPending {} },
+        .None => return,
+    }
+    if pending.kind == 2u64 {
+        s.radio_continue_pending = false
+        let err_msg = match outcome.error {
+            .Some(err) => spotify.Error.message(err),
+            .None => "",
+        }
+        if err_msg.len() > 0u64 {
+            s.radio_continue_done = true
+            s.notice = "Radio could not add more songs: ${truncate(err_msg, 90)}"
+            return
+        }
+        if outcome.tracks.len() == 0u64 {
+            s.radio_continue_done = true
+            s.notice = "Radio found no more similar songs."
+            return
+        }
+        let added_uris: Vec<str> = []
+        for t in outcome.tracks {
+            if added_uris.len() >= 30u64 { break }
+            let dup: bool = for q in s.queue { if q.uri == t.uri || (q.uri.len() == 0u64 && q.id == t.id) { break true } } else { false }
+            if !dup && t.uri.len() > 0u64 {
+                added_uris.push(t.uri.clone())
+                s.queue.push(clone_track(t))
+            }
+        }
+        if added_uris.len() == 0u64 {
+            s.radio_continue_done = true
+            return
+        }
+        player.Player.append_tracks(added_uris) catch { err => { s.notice = err.message } }
+        return
+    }
+    let err_msg = match outcome.error {
+        .Some(err) => spotify.Error.message(err),
+        .None => "",
+    }
+    let tab_index: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == key { tab_index = .Some(j); break }
+    }
+    if tab_index is .Some(ti) {
+        if err_msg.len() > 0u64 {
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = err_msg
+            return
+        }
+        if outcome.tracks.len() == 0u64 {
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = "No similar songs found for this radio."
+            return
+        }
+        let tracks: Vec<spotify.Track> = []
+        let has_seed = false
+        let seed_uri = ""
+        let seed_id = ""
+        if pending.kind == 0u64 {
+            match pending.seed_track {
+                .Some(seed) => {
+                    tracks.push(clone_track(seed))
+                    seed_uri = seed.uri.clone()
+                    seed_id = seed.id.clone()
+                    has_seed = true
+                }
+                .None => {}
+            }
+        }
+        for t in outcome.tracks {
+            if tracks.len() >= 50u64 { break }
+            let dup = has_seed && (t.uri == seed_uri || (seed_uri.len() == 0u64 && t.id == seed_id))
+            if !dup { tracks.push(clone_track(t)) }
+        }
+        s.tabs[ti].tracks = move tracks
+        s.tabs[ti].track_count = s.tabs[ti].tracks.len()
+        s.tabs[ti].loading = false
+        s.tabs[ti].error = ""
+        s.tabs[ti].meta_loaded = true
+        s.active_tab = .Some(ti)
+        if pending.play {
+            let list = clone_tracks(s.tabs[ti].tracks)
+            s.queue_playlist_key = key.clone()
+            s.queue_playlist_sort = 0u64
+            s.queue_playlist_filter = ""
+            play_track_list(mut s, list, 0u64, mut cmds)
+        }
+    }
 }
 
 priv fn clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
@@ -4786,6 +5098,7 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
         if tok.access_token.len() == 0 { return }
         let id = s.playlists[i].id.clone()
         let name = s.playlists[i].name.clone()
+        let image_url = s.playlists[i].image_url.clone()
         s.tab = .Playlists
         s.playlists_error = ""
         let existing: Option<u64> = .None
@@ -4802,6 +5115,7 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
                 s.active_tab = .Some(ti)
                 if s.tabs[ti].owner.len() == 0 { s.tabs[ti].owner = owner.clone() }
                 if s.tabs[ti].description.len() == 0 { s.tabs[ti].description = desc.clone() }
+                if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = image_url.clone() }
                 if s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.playlists[i].track_count }
                 if s.tabs[ti].followers == 0 { s.tabs[ti].followers = s.playlists[i].followers }
                 s.tabs[ti].meta_loaded = true
@@ -4811,7 +5125,7 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
                 let count = s.playlists[i].track_count
                 let flw = s.playlists[i].followers
                 let saved_sort = playlist_sort_for(s, id)
-                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true, sort: saved_sort })
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true, sort: saved_sort, image_url: image_url.clone() })
                 target = s.tabs.len() - 1
                 s.active_tab = .Some(target)
             }
@@ -4834,7 +5148,7 @@ priv fn tracks_need_added_dates(list: Vec<spotify.Track>) -> bool {
 priv fn request_tab_tracks_chunk(mut s: State, index: u64) needs { SearchWorker } {
     if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
     let key = s.tabs[index].key.clone()
-    if key.len() == 0 || key.starts_with("for-you:") { return }
+    if key.len() == 0 || is_local_tab_key(key) { return }
     let offset = s.tabs[index].tracks_next_offset
     if s.tabs[index].fetch_catalog {
         SearchWorker.fetch_catalog_playlist(s.config.to_credentials(), key, offset)
@@ -4872,7 +5186,7 @@ priv fn begin_tab_tracks_load(mut s: State, index: u64, catalog: bool) needs { S
 /// Re-fetches a playlist tab's tracks so date sorting has `added_at` timestamps.
 priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorker } {
     if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].key.len() == 0 { return }
-    if s.tabs[index].key.starts_with("for-you:") || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") || s.tabs[index].tracks_loading { return }
+    if is_local_tab_key(s.tabs[index].key) || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") || s.tabs[index].tracks_loading { return }
     if s.user_token is .Some(tok) {
         if tok.access_token.len() > 0 {
             s.tabs[index].fetch_catalog = false
@@ -4889,7 +5203,7 @@ priv fn refresh_dirty_playlist_tab(mut s: State, index: u64) needs { SearchWorke
     if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
     if !s.tabs[index].needs_refresh { return }
     let key = s.tabs[index].key.clone()
-    if key.len() == 0 || key.starts_with("for-you:") || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if key.len() == 0 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
     if s.tabs[index].loading || s.tabs[index].tracks_loading { return }
     let can_user = match s.user_token { .Some(tok) => tok.access_token.len() > 0u64, .None => false }
     if key == spotify.LIKED_PLAYLIST_ID && !can_user {
@@ -4913,7 +5227,7 @@ priv fn mark_playlist_tab_dirty(mut s: State, playlist_id: str) needs { SearchWo
     for i in 0..s.tabs.len() {
         if s.tabs[i].kind == 1u8 && s.tabs[i].key == playlist_id {
             let key = s.tabs[i].key.clone()
-            if key.starts_with("for-you:") || key.starts_with("album:") || key.starts_with("artist:") { continue }
+            if is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { continue }
             s.tabs[i].needs_refresh = true
             let active = match s.active_tab { .Some(a) => a == i, .None => false }
             if active { refresh_dirty_playlist_tab(mut s, i) }
@@ -4925,7 +5239,7 @@ priv fn mark_playlist_tab_dirty(mut s: State, playlist_id: str) needs { SearchWo
 /// or a catalogue result whose description/search metadata was incomplete).
 priv fn request_tab_meta(mut s: State, index: u64) needs { SearchWorker } {
     if index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].meta_loaded { return }
-    if s.tabs[index].key.starts_with("for-you:") || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") { return }
+    if is_local_tab_key(s.tabs[index].key) || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") { return }
     if s.tabs[index].key == spotify.LIKED_PLAYLIST_ID {
         s.tabs[index].description = "Your saved tracks"
         s.tabs[index].owner = "You"
@@ -4987,6 +5301,7 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
             if desc.len() > 0 { s.tabs[ti].description = desc.clone() }
             if pl.track_count > 0 { s.tabs[ti].track_count = pl.track_count }
             if pl.followers > 0 { s.tabs[ti].followers = pl.followers }
+            if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = pl.image_url.clone() }
             if s.tabs[ti].loading || s.tabs[ti].tracks_loading {
                 should_fetch = false
             } else if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].error.len() == 0 {
@@ -4998,7 +5313,7 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
         }
         .None => {
             let saved_sort = playlist_sort_for(s, id)
-            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true, sort: saved_sort })
+            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true, sort: saved_sort, image_url: pl.image_url.clone() })
             target = s.tabs.len() - 1
             s.active_tab = .Some(target)
         }
@@ -5374,6 +5689,24 @@ priv fn queue_needed_playlist_previews(mut s: State) -> bool needs { SearchWorke
             }
         }
         .None => {}
+    }
+    // Every open playlist tab shows its cover/collage in the titlebar chip, so load covers
+    // and previews for all of them, not just the active one.
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 {
+            let key = s.tabs[i].key.clone()
+            if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") || key == spotify.LIKED_PLAYLIST_ID { continue }
+            let img = s.tabs[i].image_url.clone()
+            if img.len() > 0u64 {
+                queue_art_job(mut s, "spotify:playlist:${key}", img)
+            } else {
+                let name = s.tabs[i].title.clone()
+                if name.len() > 0u64 {
+                    let pl = spotify.Playlist { id: key.clone(), name, uri: "spotify:playlist:${key}" }
+                    if ensure_playlist_preview(mut s, pl) { requested = true }
+                }
+            }
+        }
     }
     requested
 }
@@ -6032,6 +6365,9 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
                 v.text("eyebrow", "ARTIST", eyebrow_st)
                 v.text_box("name", truncate(t.title, 90), .Fill, .Fixed(38.0), name_st)
                 v.text_box("meta", truncate(meta, 140), .Fill, .Fixed(18.0), meta_st)
+                v.row("arow", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, right: 0.0, top: 4.0, bottom: 0.0 } }) { mut v =>
+                    flat_button_sm(p, "artistradiobtn", "Artist radio", Msg.ArtistRadio(tab_idx), false, mut v)
+                }
             }
         }
         if t.tracks.len() > 0u64 {
@@ -6144,6 +6480,9 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     .Some(mix) => for_you_cover(mix, "plcover", 46.0, mut v),
                     .None => playlist_badge(p, 46.0, true, "plcover", mut v),
                 }
+            } else if !is_local_tab_key(t.key) && !t.key.starts_with("album:") && !t.key.starts_with("artist:") {
+                let header_pl = spotify.Playlist { id: t.key.clone(), name: t.title.clone(), uri: "spotify:playlist:${t.key}", image_url: t.image_url.clone() }
+                draw_playlist_tile(s, p, header_pl, "plcover", 46.0, true, mut v)
             } else {
                 playlist_badge(p, 46.0, true, "plcover", mut v)
             }
@@ -7291,6 +7630,9 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>)
                             .Some(mix) => for_you_cover(mix, "pland", 18.0, mut v),
                             .None => playlist_badge(p, 18.0, active, "pland", mut v),
                         }
+                    } else if !is_local_tab_key(tb.key) && !tb.key.starts_with("album:") && !tb.key.starts_with("artist:") {
+                        let tab_pl = spotify.Playlist { id: tb.key.clone(), name: tb.title.clone(), uri: "spotify:playlist:${tb.key}", image_url: tb.image_url.clone() }
+                        draw_playlist_tile(s, p, tab_pl, "pland", 18.0, active, mut v)
                     } else {
                         playlist_badge(p, 18.0, active, "pland", mut v)
                     }
@@ -7865,6 +8207,17 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 v.field("ai_oc_base", "Base URL (optional)", s.config.ai_opencode_base_url, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeBaseChanged(move text) })
                             }
                         }
+                        v.rect("sep_radio", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("radiorow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Radio autoplay", row_label_st)
+                                v.text_box("detail", "Keep playing similar songs when a playlist or queue ends.", .Fill, .Hug, row_desc_st)
+                            }
+                            v.row("toggle", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                                v.decorative()
+                                flat_button_sm(p, "radiotoggle", if s.config.radio_autoplay { "On" } else { "Off" }, Msg.ToggleRadioAutoplay, false, mut v)
+                            }
+                        }
                         v.rect("sep_actions", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                         v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             if s.ai_save_msg.len() > 0u64 {
@@ -7892,7 +8245,9 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                     v.rect("sep_call_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
                                 }
                                 let c = s.ai_history[i]
-                                let meta = if c.model.len() > 0u64 { c.model.clone() } else { "Unknown model" }
+                                let purpose: str = if c.purpose.len() > 0u64 { c.purpose.clone() } else { "For You" }
+                                let model_name: str = if c.model.len() > 0u64 { c.model.clone() } else { "Unknown model" }
+                                let meta = "${purpose} - ${model_name}"
                                 v.row("call_${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 11.0, bottom: 11.0 } }) { mut v =>
                                     v.row("ic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
                                         v.decorative()
@@ -8284,6 +8639,26 @@ priv fn track_menu_go_artist(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Searc
     }
 }
 
+/// Start a song radio from the open song menu.
+priv fn track_menu_track_radio(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if !s.track_menu_open { return }
+    let tr = clone_track(s.track_menu_track)
+    close_track_menu(mut s)
+    start_track_radio(mut s, tr, mut cmds)
+}
+
+/// Start an artist radio from the open song menu.
+priv fn track_menu_artist_radio(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if !s.track_menu_open { return }
+    let tr = clone_track(s.track_menu_track)
+    close_track_menu(mut s)
+    if tr.artists.len() == 0u64 {
+        s.notice = "No artist information for this song."
+        return
+    }
+    start_artist_radio_for(mut s, tr.artist_id, first_artist_name(tr.artists), mut cmds)
+}
+
 /// Go to album from the open song menu.
 priv fn track_menu_go_album(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
     if !s.track_menu_open { return }
@@ -8404,7 +8779,7 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
         let rows_shown = if pl_count > 9u64 { 9u64 } else { pl_count }
         100.0 + rows_shown.to_f32() * 35.0 + 24.0
     } else {
-        212.0
+        282.0
     }
     let px_raw = if s.track_menu_has_pos { s.track_menu_x - 8.0 } else { overlay_w - card_w - 18.0 }
     let py_raw = if s.track_menu_has_pos { s.track_menu_y - top_h } else { 108.0 }
@@ -8427,6 +8802,8 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
                 if !s.track_menu_show_playlists {
                     draw_track_menu_row(p, "goartist", "Go to artist", "", 1u64, 0u64, mut v)
                     draw_track_menu_row(p, "goalbum", "Go to album", "", 2u64, 0u64, mut v)
+                    draw_track_menu_row(p, "trackradio", "Start track radio", "", 7u64, 0u64, mut v)
+                    draw_track_menu_row(p, "artistradio", "Start artist radio", "", 8u64, 0u64, mut v)
                     v.rect("line2", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
                     let like_label = if s.track_menu_remove_liked { "Remove from Liked songs" } else { "Add to Liked songs" }
                     draw_track_menu_row(p, "like", like_label, "", 3u64, 0u64, mut v)

@@ -9,6 +9,7 @@ priv const TEST_SEARCH: str = r#"{"tracks":{"items":[{"id":"t1","name":"One More
 priv struct Recorder {
     pub snapshot: player.Snapshot = player.Snapshot {}
     pub queued: Vec<str> = []
+    pub appended: Vec<str> = []
     pub start: u64 = 0
     pub toggles: u64 = 0
     pub nexts: u64 = 0
@@ -65,6 +66,13 @@ priv struct Recorder {
     pub for_you_fetches: u64 = 0
     pub ai_curations: u64 = 0
     pub ai_prompt: str = ""
+    pub radio_calls: u64 = 0
+    pub radio_kind: u64 = 0
+    pub radio_key: str = ""
+    pub radio_seed_id: str = ""
+    pub radio_seed_name: str = ""
+    pub radio_seed_artist: str = ""
+    pub radio_context: str = ""
     pub device_target: str = ""
     pub playlists_ready: bool = false
     /// One-shot arbitrary worker outcome for library/OAuth tests (polled first).
@@ -111,6 +119,15 @@ priv layer RecordingPlayer(rec: std.sync.Shared<std.sync.Mutex<Recorder>>): play
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.queued = uris.clone()
             r.start = start
+        })
+    }
+
+    fn append_tracks(uris: Vec<str>) -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            for u in uris { r.appended.push(u.clone()) }
         })
     }
 
@@ -331,6 +348,21 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.ai_curations += 1
             r.ai_prompt = prompt.clone()
+        })
+    }
+
+    fn radio(cfg: ai.Config, creds: spotify.Credentials, token: str, kind: u64, key: str, seed_id: str, seed_name: str, seed_artist: str, context: str) -> () {
+        let _ = cfg
+        let _ = creds
+        let _ = token
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.radio_calls += 1
+            r.radio_kind = kind
+            r.radio_key = key.clone()
+            r.radio_seed_id = seed_id.clone()
+            r.radio_seed_name = seed_name.clone()
+            r.radio_seed_artist = seed_artist.clone()
+            r.radio_context = context.clone()
         })
     }
 
@@ -3197,6 +3229,7 @@ test "OpenCode AI curator uses config, Corti history and keeps local fallback" {
         assert st.ai_history[0].ok
         assert st.ai_history[0].provider == "opencode"
         assert st.ai_history[0].model == "gpt-6-luna"
+        assert st.ai_history[0].purpose == "For You"
         assert st.ai_history[0].mix_count == 1u64 && st.ai_history[0].track_count == 2u64
         assert st.ai_history[0].prompt_tokens == 120u64 && st.ai_history[0].total_tokens == 150u64
         assert st.ai_history[0].cost_text == "$0.00012"
@@ -3688,4 +3721,179 @@ test "truncate keeps short text and cuts long text on a character boundary" {
     // "é" is two bytes: cutting at byte 1 must back up to a boundary instead of trapping.
     assert truncate("é!", 1u64) == "…"
     assert truncate("é!", 2u64) == "é…"
+}
+
+test "AI mixes can include up to 50 tracks" {
+    let candidates: Vec<spotify.Track> = []
+    let ids: Vec<str> = []
+    for i in 0..60u64 {
+        candidates.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
+        ids.push("t${i}")
+    }
+    let raw: Vec<ai.Mix> = [ai.Mix { name: "Long Mix", description: "Big", track_ids: ids, colors: [], icon: "star" }]
+    let mixes = build_ai_mixes(raw, candidates)
+    assert mixes.len() == 1u64
+    assert mixes[0].tracks.len() == 50u64
+    assert mixes[0].tracks[49].id == "t49"
+}
+
+test "track radio opens a loading tab, requests a song radio, and plays it when it lands" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let tr = spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1" }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(tr), mut cmds)
+        update(mut st, move Msg.TrackMenuCommand(7u64, 0u64), mut cmds)
+        let r = recorded(rec)
+        assert r.radio_calls == 1u64
+        assert r.radio_kind == 0u64
+        assert r.radio_seed_id == "ar1"
+        assert r.radio_seed_name == "One More Time"
+        assert r.radio_seed_artist == "Daft Punk"
+        assert r.radio_key.starts_with("radio:track:")
+        assert st.tabs.len() == 1u64 && st.tabs[0].kind == 1u8 && st.tabs[0].loading
+        assert st.active_tab is .Some(0u64)
+        let key = r.radio_key.clone()
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 23u64, radio_key: key.clone(), ai_attempted: true, ai_purpose: "Radio", ai_provider: "opencode", ai_model: "gpt-6-luna", ai_prompt_tokens: 100, ai_completion_tokens: 20, ai_total_tokens: 120, ai_cost_available: true, ai_cost_usd: 0.001, tracks: [
+                spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t1" }
+                spotify.Track { id: "t2", name: "Two", artists: "B", album: "X", duration_ms: 1000, uri: "spotify:track:t2" }
+                spotify.Track { id: "t3", name: "Three", artists: "C", album: "X", duration_ms: 1000, uri: "spotify:track:t3" }
+            ] })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert st.ai_history.len() == 1u64
+        assert st.ai_history[0].purpose == "Radio"
+        assert st.ai_history[0].ok
+        assert st.ai_history[0].track_count == 3u64
+        assert st.ai_history[0].summary.contains("Radio")
+        assert st.ai_history[0].prompt_tokens == 100u64
+        assert !st.tabs[0].loading
+        assert st.tabs[0].error == ""
+        assert st.tabs[0].tracks.len() == 3u64
+        assert st.tabs[0].tracks[0].uri == "spotify:track:t1"
+        assert st.tabs[0].tracks[1].uri == "spotify:track:t2"
+        let after = recorded(rec)
+        assert after.queued.len() == 3u64
+        assert after.queued[0] == "spotify:track:t1"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "artist radio starts from the artist tab and fills its radio tab" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab { kind: 2, key: "artist:ar1", title: "Daft Punk" }]
+        st.active_tab = .Some(0u64)
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ArtistRadio(0u64), mut cmds)
+        let r = recorded(rec)
+        assert r.radio_calls == 1u64
+        assert r.radio_kind == 1u64
+        assert r.radio_seed_id == "ar1"
+        assert r.radio_seed_name == "Daft Punk"
+        assert st.tabs.len() == 2u64 && st.tabs[1].kind == 1u8 && st.tabs[1].loading
+        let key = r.radio_key.clone()
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 23u64, radio_key: key.clone(), tracks: [
+                spotify.Track { id: "t2", name: "Two", artists: "Similar", album: "X", duration_ms: 1000, uri: "spotify:track:t2" }
+            ] })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert !st.tabs[1].loading
+        assert st.tabs[1].tracks.len() == 1u64 && st.tabs[1].tracks[0].id == "t2"
+        assert recorded(rec).queued[0] == "spotify:track:t2"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "queue continuation appends similar songs when a playlist nears its end" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let tracks: Vec<spotify.Track> = []
+        for i in 0..5u64 {
+            tracks.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
+        }
+        st.queue = tracks
+        st.queue_index = 3u64
+        st.now = player.NowPlaying { state: .Playing, name: "Track 3", artist: "A", uri: "spotify:track:t3", queue_active: true }
+        let cmds = ui.Cmds.new<Msg>()
+        maybe_continue_queue(mut st, mut cmds)
+        let r = recorded(rec)
+        assert r.radio_calls == 1u64
+        assert r.radio_kind == 2u64
+        assert r.radio_context.contains("Track 3 | A")
+        assert st.radio_continue_pending
+        let key = r.radio_key.clone()
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 23u64, radio_key: key.clone(), ai_attempted: true, ai_purpose: "Continue playing", ai_provider: "opencode", ai_model: "gpt-6-luna", ai_prompt_tokens: 80, ai_completion_tokens: 10, ai_total_tokens: 90, tracks: [
+                spotify.Track { id: "t0", name: "Track 0", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t0" }
+                spotify.Track { id: "t5", name: "Five", artists: "C", album: "X", duration_ms: 1000, uri: "spotify:track:t5" }
+                spotify.Track { id: "t6", name: "Six", artists: "D", album: "X", duration_ms: 1000, uri: "spotify:track:t6" }
+                spotify.Track { id: "t7", name: "Seven", artists: "E", album: "X", duration_ms: 1000, uri: "spotify:track:t7" }
+                spotify.Track { id: "t8", name: "Eight", artists: "F", album: "X", duration_ms: 1000, uri: "spotify:track:t8" }
+            ] })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert st.ai_history.len() == 1u64
+        assert st.ai_history[0].purpose == "Continue playing"
+        assert st.ai_history[0].summary.contains("Continue playing")
+        assert !st.radio_continue_pending
+        // The already-queued duplicate is skipped; the new tracks extend the queue.
+        assert st.queue.len() == 9u64
+        let after = recorded(rec)
+        assert after.appended.len() == 4u64
+        assert after.appended[0] == "spotify:track:t5"
+
+        // Far from the end, the tick does not request another continuation.
+        let idle = ui.Cmds.new<Msg>()
+        maybe_continue_queue(mut st, mut idle)
+        assert recorded(rec).radio_calls == 1u64
+
+        // Disabling radio autoplay prevents continuation at the end of a queue.
+        st.config.radio_autoplay = false
+        st.queue_index = 8u64
+        let off = ui.Cmds.new<Msg>()
+        maybe_continue_queue(mut st, mut off)
+        assert recorded(rec).radio_calls == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "coverless playlist header reuses the first-four-tracks collage" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.playlist_previews = [PlaylistPreview { key: "nocover", status: 1u8, tracks: [
+            spotify.Track { id: "a0", name: "A0", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a0", art_url: "https://img.example/a0.jpg" }
+            spotify.Track { id: "a1", name: "A1", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a1", art_url: "https://img.example/a1.jpg" }
+            spotify.Track { id: "a2", name: "A2", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a2", art_url: "https://img.example/a2.jpg" }
+            spotify.Track { id: "a3", name: "A3", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a3", art_url: "https://img.example/a3.jpg" }
+        ] }]
+        st.tabs = [OpenTab { kind: 1, key: "nocover", title: "No Cover", owner: "me", track_count: 10, tracks: [
+            spotify.Track { id: "a0", name: "A0", artists: "X", album: "Y", duration_ms: 1000, uri: "spotify:track:a0" }
+        ] }]
+        st.active_tab = .Some(0u64)
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let cover = ui.key("root").child("shellwrap").child("shell").child("plmeta").child("plcover")
+        assert w.slab.v.decl.find(cover.child("r0").child("c0")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("r0").child("c1")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("r1").child("c2")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("r1").child("c3")) is .Some(_)
+        // The titlebar tab chip uses the same collage.
+        let tab_cover = ui.key("root").child("top").child("left").child("opentabs").child("tabrow").index(0u64).child("t").child("vis").child("pland")
+        assert w.slab.v.decl.find(tab_cover.child("r0").child("c0")) is .Some(_)
+        assert w.slab.v.decl.find(tab_cover.child("r1").child("c3")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
