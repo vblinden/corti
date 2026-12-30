@@ -3017,10 +3017,17 @@ test "palette query searches Spotify songs and plays the first result" {
         let st = ready_state()
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("d"), mut cmds)
+        let stale_seq = st.palette_search_seq
         update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
-        assert st.palette_searching
         let seq = st.palette_search_seq
+        assert !st.palette_searching
+        // A stale debounce firing from an earlier keystroke is ignored.
+        update(mut st, move Msg.PaletteSearch(stale_seq), mut cmds)
+        assert !st.palette_searching && recorded(rec).search_starts == 0u64
         update(mut st, move Msg.PaletteSearch(seq), mut cmds)
+        assert st.palette_searching
+        assert recorded(rec).search_starts == 1u64
         // Worker delivers the song results; they stay in the palette (no tab yet).
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.search_tracks = [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }]

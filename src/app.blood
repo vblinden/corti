@@ -783,8 +783,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.palette_searching = false
             let seq = s.palette_search_seq
             if s.palette_query.trim().len() >= 2 && s.config.is_complete() && s.account is .Ready {
-                s.palette_searching = true
-                cmds.after(std.time.millis(220), Msg.PaletteSearch(seq))
+                // Wait until typing pauses for 500 ms; a newer keystroke bumps `seq` so
+                // earlier scheduled searches are ignored.
+                cmds.after(std.time.millis(500), Msg.PaletteSearch(seq))
             }
         }
         .PaletteSearch(seq) => {
