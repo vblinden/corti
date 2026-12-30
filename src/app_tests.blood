@@ -1264,16 +1264,15 @@ test "song context menu renders actions and the user's playlists" {
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
         let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
-        assert w.slab.v.decl.find(card.child("goartist")) is .Some(_)
-        assert w.slab.v.decl.find(card.child("goalbum")) is .Some(_)
-        assert w.slab.v.decl.find(card.child("like")) is .Some(_)
-        assert w.slab.v.decl.find(card.child("addpl")) is .Some(_)
+        assert w.slab.v.decl.find(card.child("goartist").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(card.child("goalbum").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(card.child("like").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(card.child("addpl").index(0u64)) is .Some(_)
         let .Some(cix) = w.slab.shown.find(card) else { assert false; return }
         let cr = w.slab.shown.presented[cix]
         assert (cr.x - 300.0).abs() < 1.0
         assert (cr.y - 250.0).abs() < 1.0
     }
-    st.track_menu_show_playlists = true
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, MediaControl.Noop, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
         let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
         w.prefer(.Instant)
@@ -1281,11 +1280,64 @@ test "song context menu renders actions and the user's playlists" {
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
         let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
-        assert w.slab.v.decl.find(card.child("back")) is .Some(_)
-        let pllist = card.child("tmenuplaylists")
-        assert w.slab.v.decl.find(pllist.child("pl1")) is .Some(_)
-        assert w.slab.v.decl.find(pllist.child("pl2")) is .None
-        assert w.slab.v.decl.find(pllist.child("pl3")) is .Some(_)
+        let .Some(aix) = w.slab.shown.find(card.child("addpl").index(0u64)) else { assert false; return }
+        let ar = w.slab.shown.presented[aix]
+        w.input_with(mut st, ui.Input.Move { x: ar.x + ar.w * 0.5, y: ar.y + ar.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        let fly = ui.key("root").child("shellwrap").child("trackmenu").child("playlistfly").index(0u64)
+        let pl3 = fly.child("flycard").child("tmenuplaylists").child("pl3").index(0u64)
+        assert w.slab.v.decl.find(fly.child("flycard").child("tmenuplaylists").child("pl1").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(fly.child("flycard").child("tmenuplaylists").child("pl2").index(0u64)) is .None
+        assert w.slab.v.decl.find(pl3) is .Some(_)
+        // Clicking a playlist in the flyout adds the track and closes the menu.
+        let .Some(pix) = w.slab.shown.find(pl3) else { assert false; return }
+        let pr = w.slab.shown.presented[pix]
+        w.input_with(mut st, ui.Input.Down { x: pr.x + pr.w * 0.5, y: pr.y + pr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert !st.track_menu_open
+        assert recorded(rec).playlist_adds == 1u64 && recorded(rec).playlist_add_id == "p3"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "playlist flyout opens left and stays open while moving into it" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, MediaControl.Noop, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+        st.user_id = "me"
+        st.playlists = [spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You", owner_id: "me" }]
+        st.track_menu_open = true
+        st.track_menu_has_pos = true
+        st.track_menu_x = 900.0
+        st.track_menu_y = 250.0
+        st.track_menu_track = spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
+        let addpl = card.child("addpl").index(0u64)
+        let .Some(aix) = w.slab.shown.find(addpl) else { assert false; return }
+        let ar = w.slab.shown.presented[aix]
+        let .Some(cix) = w.slab.shown.find(card) else { assert false; return }
+        let cr = w.slab.shown.presented[cix]
+        w.input_with(mut st, ui.Input.Move { x: ar.x + ar.w * 0.5, y: ar.y + ar.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        let fly = ui.key("root").child("shellwrap").child("trackmenu").child("playlistfly").index(0u64)
+        let pl1 = fly.child("flycard").child("tmenuplaylists").child("pl0").index(0u64)
+        assert w.slab.v.decl.find(pl1) is .Some(_)
+        let .Some(fcix) = w.slab.shown.find(fly.child("flycard")) else { assert false; return }
+        let fcr = w.slab.shown.presented[fcix]
+        assert fcr.x + fcr.w <= cr.x + 8.0
+        // Crossing the card's left padding keeps the flyout open.
+        w.input_with(mut st, ui.Input.Move { x: cr.x + 3.0, y: ar.y + ar.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(pl1) is .Some(_)
+        // Moving onto the flyout rows keeps it open.
+        w.input_with(mut st, ui.Input.Move { x: fcr.x + fcr.w - 12.0, y: ar.y + ar.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(pl1) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -1317,7 +1369,7 @@ test "row menu button opens the track menu at the pointer and does not select th
         // One click on Go to artist must open the artist tab.
         let _ = w.step_with(st, mut sh, text, draw)
         let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
-        let .Some(gix) = w.slab.shown.find(card.child("goartist")) else { assert false; return }
+        let .Some(gix) = w.slab.shown.find(card.child("goartist").index(0u64)) else { assert false; return }
         let gr = w.slab.shown.presented[gix]
         w.input_with(mut st, ui.Input.Down { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         // The action fires on the first press (pointer down), before release.
@@ -1341,7 +1393,7 @@ test "clicking Go to artist in the context menu opens the artist tab" {
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
         let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
-        let .Some(cix) = w.slab.shown.find(card.child("goartist")) else { assert false; return }
+        let .Some(cix) = w.slab.shown.find(card.child("goartist").index(0u64)) else { assert false; return }
         let r = w.slab.shown.presented[cix]
         w.input_with(mut st, ui.Input.Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         w.input_with(mut st, ui.Input.Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
@@ -1451,7 +1503,7 @@ test "song context menu likes, adds to playlists, and navigates to artist and al
 
         let cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenTrackMenu(tr), mut cmds)
-        assert st.track_menu_open && !st.track_menu_show_playlists
+        assert st.track_menu_open
         assert st.track_menu_track.name == "In My Room"
 
         let like_cmds = ui.Cmds.new<Msg>()
@@ -1468,8 +1520,7 @@ test "song context menu likes, adds to playlists, and navigates to artist and al
 
         let add_cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }), mut add_cmds)
-        update(mut st, move Msg.TrackMenuShowPlaylists, mut add_cmds)
-        assert st.track_menu_open && st.track_menu_show_playlists
+        assert st.track_menu_open
         update(mut st, move Msg.TrackMenuAddPlaylist(1u64), mut add_cmds)
         assert !st.track_menu_open
         assert recorded(rec).playlist_adds == 1u64
@@ -3485,7 +3536,6 @@ test "window blur dismisses palette and popover menus" {
         st.palette_results = [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }]
         st.palette_searching = true
         st.track_menu_open = true
-        st.track_menu_show_playlists = true
         st.sort_menu_open = true
         st.device_menu_open = true
         let cmds = ui.Cmds.new<Msg>()
@@ -3493,7 +3543,6 @@ test "window blur dismisses palette and popover menus" {
         assert st.palette_open && st.track_menu_open && st.sort_menu_open && st.device_menu_open
         update(mut st, move Msg.WindowChanged(1000.0, 800.0, false), mut cmds)
         assert !st.palette_open && !st.track_menu_open && !st.sort_menu_open && !st.device_menu_open
-        assert !st.track_menu_show_playlists
         assert st.palette_query.len() == 0u64
         assert st.palette_results.len() == 0u64
         assert !st.palette_searching
@@ -3862,6 +3911,66 @@ test "queue continuation appends similar songs when a playlist nears its end" {
         let off = ui.Cmds.new<Msg>()
         maybe_continue_queue(mut st, mut off)
         assert recorded(rec).radio_calls == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "track menu hides Go to artist on that artist page and Go to album on that album page" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab { kind: 2, key: "artist:ar1", title: "Daft Punk" }]
+        st.active_tab = .Some(0u64)
+        st.track_menu_open = true
+        st.track_menu_track = spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
+        assert w.slab.v.decl.find(card.child("goartist").index(0u64)) is .None
+        assert w.slab.v.decl.find(card.child("goalbum").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(card.child("startradio").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(card.child("trackradio").index(0u64)) is .None
+        assert w.slab.v.decl.find(card.child("artistradio").index(0u64)) is .None
+
+        // Hovering Start radio expands the flyout beside the menu.
+        let .Some(six) = w.slab.shown.find(card.child("startradio").index(0u64)) else { assert false; return }
+        let sr = w.slab.shown.presented[six]
+        w.input_with(mut st, ui.Input.Move { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        let fly = ui.key("root").child("shellwrap").child("trackmenu").child("radiofly").index(0u64)
+        assert w.slab.v.decl.find(fly.child("flycard").child("trackradio").index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(fly.child("flycard").child("artistradio").index(0u64)) is .Some(_)
+        // The main card stays visible instead of being replaced by the submenu.
+        assert w.slab.v.decl.find(card.child("goalbum").index(0u64)) is .Some(_)
+        // The menu sits at the right edge, so the flyout opens on the left; moving straight
+        // into the flyout must keep it open (no gap or vertical mismatch).
+        let .Some(fcix) = w.slab.shown.find(fly.child("flycard")) else { assert false; return }
+        let fcr = w.slab.shown.presented[fcix]
+        assert fcr.x + fcr.w <= sr.x + 2.0
+        // Bridge point inside the card's left padding (between the row and the flyout).
+        let .Some(cix2) = w.slab.shown.find(card) else { assert false; return }
+        let cr2 = w.slab.shown.presented[cix2]
+        w.input_with(mut st, ui.Input.Move { x: cr2.x + 3.0, y: sr.y + sr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(fly.child("flycard").child("trackradio").index(0u64)) is .Some(_)
+        // Moving deeper into the flyout keeps it open too.
+        w.input_with(mut st, ui.Input.Move { x: fcr.x + fcr.w - 12.0, y: sr.y + sr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert w.slab.v.decl.find(fly.child("flycard").child("trackradio").index(0u64)) is .Some(_)
+
+        // On the matching album page, only Go to album is hidden.
+        st.tabs = [OpenTab { kind: 1, key: "album:al1", title: "Discovery" }]
+        st.active_tab = .Some(0u64)
+        let w2 = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        assert w2.slab.v.decl.find(card.child("goartist").index(0u64)) is .Some(_)
+        assert w2.slab.v.decl.find(card.child("goalbum").index(0u64)) is .None
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
