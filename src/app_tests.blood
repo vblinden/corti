@@ -3103,6 +3103,32 @@ test "pressing Enter on a palette search opens a results tab" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "window blur dismisses palette and popover menus" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.palette_open = true
+        st.palette_query = "daft"
+        st.palette_results = [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }]
+        st.palette_searching = true
+        st.track_menu_open = true
+        st.track_menu_show_playlists = true
+        st.sort_menu_open = true
+        st.device_menu_open = true
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.WindowChanged(1000.0, 800.0, true), mut cmds)
+        assert st.palette_open && st.track_menu_open && st.sort_menu_open && st.device_menu_open
+        update(mut st, move Msg.WindowChanged(1000.0, 800.0, false), mut cmds)
+        assert !st.palette_open && !st.track_menu_open && !st.sort_menu_open && !st.device_menu_open
+        assert !st.track_menu_show_playlists
+        assert st.palette_query.len() == 0u64
+        assert st.palette_results.len() == 0u64
+        assert !st.palette_searching
+        assert st.window_w == 1000.0 && st.window_h == 800.0
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "permission notices render a reconnect Spotify button" {
     assert notice_wants_connect("Spotify denied permission. Reconnect Spotify in Settings to allow library and playlist changes.")
     assert notice_wants_connect("Connect Spotify in Settings to add songs to Liked Songs.")

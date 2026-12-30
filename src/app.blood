@@ -336,6 +336,7 @@ pub enum Msg {
     ZoomOut
     ZoomReset
     WindowResized(f32, f32)
+    WindowChanged(f32, f32, bool)
     ToggleSortMenu
     CloseSortMenu
     SetTabSort(u64)
@@ -641,7 +642,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
         capacity: 1400u64
     })
     sh.on_close(.Quit)
-    sh.on_change(|info: ui.WindowInfo| -> Msg { Msg.WindowResized(info.w, info.h) })
+    sh.on_change(|info: ui.WindowInfo| -> Msg { Msg.WindowChanged(info.w, info.h, info.focused) })
     // A second is enough to animate the progress line and catch sign-in finishing.
     sh.every("now-playing", std.time.millis(1000), .Tick)
     // Poll macOS remote commands (MacBook media keys / Control Center) promptly.
@@ -655,6 +656,24 @@ pub fn draw_window(_w: Win, s: State, mut v: ui.View<Msg>) {
 // ---------------------------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------------------------
+
+/// Closes transient overlays (command palette, song menu, sort/device popovers) when the
+/// window loses focus (the user clicked outside the app).
+priv fn dismiss_overlays(mut s: State) {
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_selected = 0u64
+    s.palette_results = []
+    s.palette_playlists = []
+    s.palette_albums = []
+    s.palette_artists = []
+    s.palette_searching = false
+    s.palette_search_seq += 1u64
+    s.track_menu_open = false
+    s.track_menu_show_playlists = false
+    s.sort_menu_open = false
+    s.device_menu_open = false
+}
 
 /// Saves the session, stops Soloist, and asks the runner to exit (window close / Cmd+W on
 /// the last remaining view).
@@ -1058,6 +1077,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.window_h = h
             clear_list_view_overrides(mut s)
             if first_size && art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+        }
+        .WindowChanged(w, h, focused) => {
+            let first_size = !s.window_sized
+            s.window_sized = true
+            s.window_w = w
+            s.window_h = h
+            clear_list_view_overrides(mut s)
+            if first_size && art_active(s) { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+            if !focused { dismiss_overlays(mut s) }
         }
         .ToggleSortMenu => {
             if s.sort_menu_open {
