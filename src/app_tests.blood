@@ -1917,6 +1917,32 @@ test "playlist header shows icon, description, author and stats without repeatin
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "playlist header shows muted No description placeholder when description is empty" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.italic_face_ready = true
+        st.tabs = [OpenTab {
+            kind: 1
+            key: "p1"
+            title: "Empty Description"
+            description: ""
+            owner: "Emma"
+            track_count: 1
+            tracks: [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }]
+        }]
+        st.active_tab = .Some(0u64)
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let meta = ui.key("root").child("shellwrap").child("shell").child("plmeta")
+        assert w.slab.v.decl.find(meta.child("pltext").child("desc")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "titlebar tabs shrink and truncate titles to fit the window width" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {

@@ -6,6 +6,10 @@
 /// progress line at the bottom. Playback goes through `player.Player` (corti-engine / Soloist).
 namespace corti
 
+/// App-registered font face slot for italic text (registered in `main` from the macOS
+/// system italic font; falls back to the regular face when unavailable).
+pub const FACE_ITALIC: u8 = 16u8
+
 @derive(Copy, Eq) pub enum Win { Main }
 
 @derive(Copy, Eq) pub enum Tab {
@@ -426,6 +430,8 @@ pub struct State {
     pub tab: Tab = .Search
     /// Selected section inside the Playlists (Your Library) view: 0 Playlists, 1 For You.
     pub library_tab: u64 = 0
+    /// True once the italic face slot has been registered with the window host.
+    pub italic_face_ready: bool = false
     /// User OAuth token (Playlists tab) and the library loaded with it.
     pub user_token: Option<spotify.UserToken> = .None
     /// Signed-in user's Spotify id (from `/v1/me`), used to show only editable playlists.
@@ -5843,6 +5849,8 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     if t.kind == 1u8 {
         let owner_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
         let desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.text.with_alpha(0.86)) })
+        let italic_face = if s.italic_face_ready { FACE_ITALIC } else { ui.FACE_REGULAR }
+        let no_desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, italic_face), color: .Some(p.subtle) })
         let stat_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
         let track_n = if t.track_count > 0 { t.track_count } else { t.tracks.len() }
         let track_label = if track_n == 1u64 { "1 track" } else { "${track_n} tracks" }
@@ -5853,6 +5861,8 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                 let desc = clean_playlist_description(t.description).replace("\n", " ").trim()
                 if desc.len() > 0 {
                     v.text_box("desc", truncate(desc, 240), .Fill, .Fixed(18.0), desc_st)
+                } else {
+                    v.text_box("desc", "No description", .Fill, .Fixed(18.0), no_desc_st)
                 }
                 if t.owner.len() > 0 {
                     v.text_box("author", truncate("by ${t.owner}", 100), .Fill, .Fixed(18.0), owner_st)

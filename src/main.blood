@@ -27,9 +27,18 @@ pub fn main() -> u8 {
                 let state = boot()
                 let applied_scale = 0u64
                 let main_host = 0u64
+                let italic_attempted = false
                 while runner.next(mut state, shell, draw_window, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
                     let host = runner.window_handle(.Main)
                     if host != 0u64 { main_host = host }
+                    if host != 0u64 && !italic_attempted {
+                        italic_attempted = true
+                        let italic_spec = std.bytes.of_str("/System/Library/Fonts/SFNSItalic.ttf")
+                        if ui.WindowHost.font(host, FACE_ITALIC.to_u64(), italic_spec.view_of(), 0u64) == 1u64 {
+                            state.italic_face_ready = true
+                            runner.invalidate_all()
+                        }
+                    }
                     if drain_art_uploads(mut state, host) { runner.invalidate_all() }
                     sync_window_origin(mut state, host)
                     if state.ui_scale != applied_scale && host != 0u64 {
