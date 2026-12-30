@@ -1247,6 +1247,17 @@ test "row menu button opens the track menu at the pointer and does not select th
         assert (st.track_menu_x - cx).abs() < 1.0
         assert (st.track_menu_y - cy).abs() < 1.0
         assert st.selected_track_key.len() == 0u64
+        // One click on Go to artist must open the artist tab.
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
+        let .Some(gix) = w.slab.shown.find(card.child("goartist")) else { assert false; return }
+        let gr = w.slab.shown.presented[gix]
+        w.input_with(mut st, ui.Input.Down { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        // The action fires on the first press (pointer down), before release.
+        assert st.tabs.len() == 2u64 && st.tabs[1].key == "artist:ar1"
+        assert !st.track_menu_open
+        w.input_with(mut st, ui.Input.Up { x: gr.x + gr.w * 0.5, y: gr.y + gr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.tabs.len() == 2u64 && st.tabs[0].key == "p1"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -2980,6 +2991,44 @@ test "pressing Enter on a palette search opens a results tab" {
         assert st2.tabs[0].tracks.len() == 1u64
         assert st2.active_tab is .Some(0u64)
         assert st2.notice == ""
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "permission notices render a reconnect Spotify button" {
+    assert notice_wants_connect("Spotify denied permission. Reconnect Spotify in Settings to allow library and playlist changes.")
+    assert notice_wants_connect("Connect Spotify in Settings to add songs to Liked Songs.")
+    assert !notice_wants_connect("Added to Liked Songs")
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.notice = "Spotify denied permission. Reconnect Spotify in Settings to allow library and playlist changes."
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast")
+        assert w.slab.v.decl.find(toast.child("toastconnect")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "palette search shows a spinner while Spotify search is in flight" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.palette_open = true
+        st.palette_query = "beach"
+        st.palette_searching = true
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("palette").child("center").child("card")
+        assert w.slab.v.decl.find(card.child("input").child("spsearch")) is .Some(_)
+        assert w.slab.v.decl.find(card.child("ssearching")) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
