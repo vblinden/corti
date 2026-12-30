@@ -2770,15 +2770,27 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         assert st.for_you[4].key == "for-you:history"
         assert st.for_you_candidates.len() == 5u64
         assert recorded(rec).ai_curations == 0u64
-        // Playlists view draws the For You section above the library list.
+        // Your Library defaults to the Playlists tab; For You lives behind the second pill.
         let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
-        let list = ui.key("root").child("shellwrap").child("shell").child("plists")
-        assert w.slab.v.decl.find(list.child("foryouhead")) is .Some(_)
+        let shell = ui.key("root").child("shellwrap").child("shell")
+        assert w.slab.v.decl.find(shell.child("libhead").child("libtabs").child("libtabplaylists")) is .Some(_)
+        assert w.slab.v.decl.find(shell.child("libhead").child("libtabs").child("libtabforyou")) is .Some(_)
+        let list = shell.child("plists")
         assert w.slab.v.decl.find(list.child("plsection")) is .Some(_)
+        assert w.slab.v.decl.find(list.child("foryouhead")) is .None
+        update(mut st, move Msg.LibraryTab(1u64), mut cmds)
+        assert st.library_tab == 1u64
+        let w2 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        let fylist = ui.key("root").child("shellwrap").child("shell").child("foryouscroll")
+        assert w2.slab.v.decl.find(fylist.child("foryouhead")) is .Some(_)
         update(mut st, move Msg.OpenForYou(0u64), mut cmds)
         assert st.tabs.len() == 1u64
         assert st.active_tab is .Some(0u64)

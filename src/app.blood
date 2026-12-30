@@ -145,6 +145,7 @@ pub struct PlaylistSortPref {
 @derive(std.Json)
 pub struct SessionData {
     pub tab: u8 = 0
+    pub library_tab: u64 = 0
     pub has_active_tab: bool = false
     pub active_tab: u64 = 0
     pub query: str = ""
@@ -266,6 +267,7 @@ pub enum Msg {
     TabPlaylists
     TabHistory
     TabSettings
+    LibraryTab(u64)
     SettingsTab(u64)
     PlaylistConnect
     PlaylistsRefresh
@@ -422,6 +424,8 @@ pub struct State {
     pub soloist_found: bool = false
     /// Which top tab is showing.
     pub tab: Tab = .Search
+    /// Selected section inside the Playlists (Your Library) view: 0 Playlists, 1 For You.
+    pub library_tab: u64 = 0
     /// User OAuth token (Playlists tab) and the library loaded with it.
     pub user_token: Option<spotify.UserToken> = .None
     /// Signed-in user's Spotify id (from `/v1/me`), used to show only editable playlists.
@@ -889,6 +893,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 if s.for_you_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
             }
             session_save(s)
+        }
+        .LibraryTab(tab) => {
+            let next = if tab == 1u64 { 1u64 } else { 0u64 }
+            if next != s.library_tab {
+                s.library_tab = next
+                if next == 1u64 {
+                    maybe_refresh_for_you(mut s)
+                    if s.for_you_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+                } else {
+                    maybe_refresh_playlists(mut s)
+                }
+            }
         }
         .TabSettings => toggle_settings(mut s)
         .SettingsTab(tab) => { s.settings_tab = if tab == 1u64 { 1u64 } else { 0u64 } }
@@ -1534,6 +1550,11 @@ priv fn active_art_keep(s: State) -> Vec<str> {
             keep.push(playlist_art_key(s.playlists[matches[k]]))
         }
     }
+    if library_view_active(s) {
+        for pl in s.playlists {
+            if pl.image_url.len() > 0u64 { keep.push(playlist_art_key(pl)) }
+        }
+    }
     if s.now.uri.len() > 0u64 { keep.push(s.now.uri.clone()) }
     move keep
 }
@@ -1610,6 +1631,11 @@ priv fn track_list_view_h(s: State) -> f32 {
 /// True when the History base view is the active list (no open titlebar tab selected).
 priv fn history_view_active(s: State) -> bool {
     s.tab is .History && s.active_tab is .None
+}
+
+/// True when the Playlists library base view is showing the playlist list.
+priv fn library_view_active(s: State) -> bool {
+    s.tab is .Playlists && s.active_tab is .None && s.library_tab == 0u64
 }
 
 /// Records the real scrollbar viewport height from a pointer event and rebuilds the virtual
@@ -1849,7 +1875,16 @@ priv fn queue_visible_active_art(mut s: State) {
     match s.active_tab {
         .Some(ti) => queue_visible_tab_art(mut s, ti),
         .None => {
-            if history_view_active(s) { queue_visible_history_art(mut s) }
+            if history_view_active(s) {
+                queue_visible_history_art(mut s)
+            } else if library_view_active(s) {
+                for i in 0..s.playlists.len() {
+                    let pl = s.playlists[i]
+                    if pl.image_url.len() > 0u64 {
+                        queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone())
+                    }
+                }
+            }
         }
     }
 }
@@ -3390,6 +3425,7 @@ priv fn session_snapshot(s: State) -> SessionData {
     }
     SessionData {
         tab: tab_kind
+        library_tab: s.library_tab
         has_active_tab: has_active
         active_tab: active
         query: s.query.clone()
@@ -3459,6 +3495,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
     s.playlist_sorts = move saved_sorts
     s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
+    s.library_tab = if data.library_tab == 1u64 { 1u64 } else { 0u64 }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
         tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), albums: from_session_albums(t.albums), artists: from_session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
@@ -7792,6 +7829,32 @@ priv fn draw_tab_gate(p: Palette, page: str, move msg: Msg, title: str, detail: 
 }
 
 /// Playlists tab: connect card (OAuth), playlist list, or one playlist's tracks.
+/// Spotify-style filter pill used for the Your Library sections.
+priv fn library_tab_pill(p: Palette, key: str, label: str, count_text: str, active: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(if active { p.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.accent_soft } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        border_w: 1.0
+        border: .Some(if active { p.accent } else { p.line })
+        corners: .Capsule
+        radius: 15.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(if active { p.accent } else { p.muted }) })
+    let cnt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(if active { p.accent } else { p.subtle }) })
+    let w: f32 = 30.0 + label.len().to_f32() * 6.8 + if count_text.len() > 0u64 { 12.0 + count_text.len().to_f32() * 6.2 } else { 0.0 }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(30.0) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, pill_st, move msg)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets { left: 11.0, right: 11.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.text("label", label, tx)
+            if count_text.len() > 0u64 { v.text("count", count_text, cnt_st) }
+        }
+    }
+}
+
 priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
     if !s.config.is_complete() || !(s.account is .Ready) {
         draw_tab_gate(p, "plgate", Msg.TabSearch, "Finish setup first", "Corti needs its Spotify keys and Soloist connected before playlists can load. Finish those steps on the Search tab.", "Go to Search", mut v)
@@ -7832,14 +7895,10 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
         return
     }
-    // Connected: For You mixes + the playlist list (opening one creates a titlebar tab).
-    v.row("plhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 26.0, right: 24.0, top: 4.0, bottom: 10.0 } }) { mut v =>
-        let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
-        v.text("label", "YOUR LIBRARY", lab_st)
-        flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
-    }
+    // Connected: Spotify-style library with Playlists as the main tab and For You as an extra.
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
-    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
     let msg_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 4.0, bottom: 6.0 } })
     let err_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger), pad: ui.Insets { left: 10.0, right: 8.0, top: 4.0, bottom: 6.0 } })
     let row_st = v.style(ui.Style {
@@ -7848,104 +7907,134 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         pressed_bg: .Some(p.pressed)
         corners: .Rounded
         radius: 8.0
-        pad: ui.Insets.xy(12.0, 8.0)
+        pad: ui.Insets.xy(10.0, 6.0)
     })
-    let name_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.text) })
-    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
-    let section_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 0.0, top: 10.0, bottom: 2.0 } })
-    v.scroll("plists", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-        // For You section (local mixes + optional AI-curated mixes)
-        v.row("foryouhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 6.0, top: 2.0, bottom: 4.0 } }) { mut v =>
-            v.text("label", "FOR YOU", lab_st)
-            if s.for_you_ai_loading {
-                v.row("aistatus", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+    let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let pl_count = if s.playlists.len() == 1u64 { "1" } else { "${s.playlists.len()}" }
+    let fy_count = if s.for_you.len() > 0u64 { "${s.for_you.len()}" } else { "" }
+    let library_sub = if s.library_tab == 0u64 {
+        if s.playlists.len() == 1u64 { "1 playlist" } else { "${s.playlists.len()} playlists" }
+    } else {
+        "Mixes based on your listening"
+    }
+    v.col("libhead", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets { left: 26.0, right: 24.0, top: 8.0, bottom: 10.0 } }) { mut v =>
+        v.row("libtop", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("libtitle", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("title", "Your Library", title_st)
+                v.text("sub", library_sub, sub_st)
+            }
+            flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
+        }
+        v.row("libtabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            library_tab_pill(p, "libtabplaylists", "Playlists", pl_count, s.library_tab == 0u64, Msg.LibraryTab(0u64), mut v)
+            library_tab_pill(p, "libtabforyou", "For You", fy_count, s.library_tab == 1u64, Msg.LibraryTab(1u64), mut v)
+        }
+    }
+    if s.library_tab == 0u64 {
+        v.scroll("plists", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+            v.row("plsection", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 6.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+                v.text("label", "PLAYLISTS", lab_st)
+                if s.playlists_loading {
+                    v.row("plspin", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 13.0, "spin", mut v)
+                    }
+                }
+            }
+            if s.liked_auth_needed {
+                v.row("likedwarn", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 10.0, right: 6.0, top: 0.0, bottom: 6.0 } }) { mut v =>
+                    v.text("msg", "Reconnect Spotify to load Liked Songs", msg_st)
+                    flat_button(p, "reconnect", "Reconnect", Msg.PlaylistConnect, true, mut v)
+                }
+            }
+            if s.playlists_error.len() > 0 {
+                let err_row_st = v.style(ui.Style { bg: .Some(p.danger_soft), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xf87171u32, 0.22)), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
+                v.col("plerr", ui.Box { w: .Fill, h: .Hug, style: err_row_st, gap: 6.0 }) { mut v =>
+                    v.text("h", "Playlists failed", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.danger) }))
+                    v.text_box("d", truncate(s.playlists_error, 160), .Fill, .Hug, err_st)
+                    v.row("act", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                        flat_button(p, "retry", "Try again", Msg.PlaylistsRefresh, true, mut v)
+                    }
+                }
+            } else if s.playlists_loading && s.playlists.len() == 0 {
+                v.row("plloading", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                     v.decorative()
-                    lucide_loader(p.accent, 12.0, "spin", mut v)
-                    v.text("msg", "Curating AI mixes…", sub_st)
+                    lucide_loader(p.accent, 15.0, "spin", mut v)
+                    v.text("msg", "Loading your playlists…", msg_st)
                 }
-            } else if ai_configured(s) {
-                v.text("mode", "AI + local", sub_st)
-            }
-        }
-        if s.for_you_error.len() > 0 {
-            v.row("foryouerr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
-                v.text_box("msg", truncate(s.for_you_error, 110), .Fill, .Fixed(20.0), err_st)
-                if s.for_you_auth_needed {
-                    let label = if s.user_token is .None { "Connect Spotify" } else { "Reconnect Spotify" }
-                    flat_button(p, "connect", label, Msg.PlaylistConnect, true, mut v)
-                } else {
-                    flat_button(p, "retry", "Try again", Msg.PlaylistsRefresh, false, mut v)
+            } else if s.playlists.len() == 0 {
+                v.row("plnone", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
+                    v.text("msg", "No playlists were returned for this Spotify account.", msg_st)
+                    flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
                 }
-            }
-        } else if s.for_you_loading && s.for_you.len() == 0 {
-            v.row("foryouload", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
-                v.decorative()
-                lucide_loader(p.accent, 15.0, "spin", mut v)
-                v.text("msg", "Loading your For You mixes…", msg_st)
-            }
-        } else if s.for_you.len() == 0 {
-            v.text_box("foryouempty", "Play some music on Spotify to build your For You mixes.", .Fill, .Hug, msg_st)
-        } else {
-            for i in 0..s.for_you.len() {
-                let mix = s.for_you[i]
-                let meta = "${mix.tracks.len()} tracks - ${mix.description}"
-                v.row_ix(2000u64 + i, ui.Box { style: row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
-                    v.on_click(.OpenForYou(i))
-                    for_you_badge(p, 36.0, mix.ai, "pic", mut v)
-                    v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text_box("name", truncate(mix.name, 90), .Fill, .Fixed(21.0), name_st)
-                        v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+            } else {
+                for i in 0..s.playlists.len() {
+                    let pl = s.playlists[i]
+                    let meta = if pl.id == spotify.LIKED_PLAYLIST_ID {
+                        if s.liked_auth_needed { "Reconnect to load Liked Songs" } else { "${pl.track_count} liked songs - You" }
+                    } else {
+                        "${pl.track_count} tracks - ${pl.owner}"
+                    }
+                    v.row_ix(i, ui.Box { style: row_st, h: .Fixed(60.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(.OpenPlaylist(i))
+                        draw_playlist_tile(s, p, pl, "pic", 46.0, false, mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), name_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+                        }
                     }
                 }
             }
         }
-        if s.for_you_ai_error.len() > 0 {
-            v.text_box("aierr", truncate("AI curation failed: ${s.for_you_ai_error} Showing local mixes.", 160), .Fill, .Hug, err_st)
-        }
-        // Your playlists section
-        v.text("plsection", "YOUR PLAYLISTS", section_st)
-        if s.liked_auth_needed {
-            v.row("likedwarn", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 10.0, right: 6.0, top: 0.0, bottom: 6.0 } }) { mut v =>
-                v.text("msg", "Reconnect Spotify to load Liked Songs", msg_st)
-                flat_button(p, "reconnect", "Reconnect", Msg.PlaylistConnect, true, mut v)
-            }
-        }
-        if s.playlists_error.len() > 0 {
-            let err_row_st = v.style(ui.Style { bg: .Some(p.danger_soft), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xf87171u32, 0.22)), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
-            v.col("plerr", ui.Box { w: .Fill, h: .Hug, style: err_row_st, gap: 6.0 }) { mut v =>
-                v.text("h", "Playlists failed", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.danger) }))
-                v.text_box("d", truncate(s.playlists_error, 160), .Fill, .Hug, err_st)
-                v.row("act", ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                    flat_button(p, "retry", "Try again", Msg.PlaylistsRefresh, true, mut v)
+    } else {
+        v.scroll("foryouscroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+            v.row("foryouhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 6.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+                v.text("label", "MADE FOR YOU", lab_st)
+                if s.for_you_ai_loading {
+                    v.row("aistatus", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 12.0, "spin", mut v)
+                        v.text("msg", "Curating AI mixes…", sub_st)
+                    }
+                } else if ai_configured(s) {
+                    v.text("mode", "AI + local", sub_st)
                 }
             }
-        } else if s.playlists_loading && s.playlists.len() == 0 {
-            v.row("plloading", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
-                v.decorative()
-                lucide_loader(p.accent, 15.0, "spin", mut v)
-                v.text("msg", "Loading your playlists…", msg_st)
-            }
-        } else if s.playlists.len() == 0 {
-            v.row("plnone", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
-                v.text("msg", "No playlists were returned for this Spotify account.", msg_st)
-                flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
-            }
-        } else {
-            for i in 0..s.playlists.len() {
-                let pl = s.playlists[i]
-                let meta = if pl.id == spotify.LIKED_PLAYLIST_ID {
-                    if s.liked_auth_needed { "Reconnect to load Liked Songs" } else { "${pl.track_count} liked songs - You" }
-                } else {
-                    "${pl.track_count} tracks - ${pl.owner}"
-                }
-                v.row_ix(i, ui.Box { style: row_st, h: .Fixed(54.0), align: .Center, gap: 12.0 }) { mut v =>
-                    v.on_click(.OpenPlaylist(i))
-                    playlist_badge(p, 36.0, false, "pic", mut v)
-                    v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), name_st)
-                        v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+            if s.for_you_error.len() > 0 {
+                v.row("foryouerr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                    v.text_box("msg", truncate(s.for_you_error, 110), .Fill, .Fixed(20.0), err_st)
+                    if s.for_you_auth_needed {
+                        let label = if s.user_token is .None { "Connect Spotify" } else { "Reconnect Spotify" }
+                        flat_button(p, "connect", label, Msg.PlaylistConnect, true, mut v)
+                    } else {
+                        flat_button(p, "retry", "Try again", Msg.PlaylistsRefresh, false, mut v)
                     }
                 }
+            } else if s.for_you_loading && s.for_you.len() == 0 {
+                v.row("foryouload", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.accent, 15.0, "spin", mut v)
+                    v.text("msg", "Loading your For You mixes…", msg_st)
+                }
+            } else if s.for_you.len() == 0 {
+                v.text_box("foryouempty", "Play some music on Spotify to build your For You mixes.", .Fill, .Hug, msg_st)
+            } else {
+                for i in 0..s.for_you.len() {
+                    let mix = s.for_you[i]
+                    let meta = "${mix.tracks.len()} tracks - ${mix.description}"
+                    v.row_ix(2000u64 + i, ui.Box { style: row_st, h: .Fixed(60.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(.OpenForYou(i))
+                        for_you_badge(p, 42.0, mix.ai, "pic", mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(mix.name, 90), .Fill, .Fixed(21.0), name_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+                        }
+                    }
+                }
+            }
+            if s.for_you_ai_error.len() > 0 {
+                v.text_box("aierr", truncate("AI curation failed: ${s.for_you_ai_error} Showing local mixes.", 160), .Fill, .Hug, err_st)
             }
         }
     }
