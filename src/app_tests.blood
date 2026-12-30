@@ -39,6 +39,15 @@ priv struct Recorder {
     pub playlist_preview_fetches: u64 = 0
     pub album_track_fetches: u64 = 0
     pub artist_page_fetches: u64 = 0
+    pub liked_adds: u64 = 0
+    pub liked_track_id: str = ""
+    pub playlist_adds: u64 = 0
+    pub playlist_add_id: str = ""
+    pub playlist_add_uri: str = ""
+    pub artist_resolves: u64 = 0
+    pub resolved_artist_name: str = ""
+    pub album_resolves: u64 = 0
+    pub resolved_album_query: str = ""
     pub playlist_track_offsets: Vec<u64> = []
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
@@ -242,6 +251,35 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
 
     fn fetch_artist_page(creds: spotify.Credentials, token: str, artist_id: str, tab_key: str, name: str) -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.artist_page_fetches += 1 })
+    }
+
+    fn add_to_liked(token: str, track_id: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.liked_adds += 1
+            r.liked_track_id = track_id.clone()
+        })
+    }
+
+    fn add_to_playlist(token: str, playlist_id: str, track_uri: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.playlist_adds += 1
+            r.playlist_add_id = playlist_id.clone()
+            r.playlist_add_uri = track_uri.clone()
+        })
+    }
+
+    fn resolve_artist(creds: spotify.Credentials, name: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.artist_resolves += 1
+            r.resolved_artist_name = name.clone()
+        })
+    }
+
+    fn resolve_album(creds: spotify.Credentials, album_name: str, artist_name: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.album_resolves += 1
+            r.resolved_album_query = "${album_name}|${artist_name}"
+        })
     }
 
     fn refresh_token(client_id: str, refresh_token: str) -> () {
@@ -1139,6 +1177,129 @@ test "song query naming title and artist ranks the song above playlists" {
     let tracks2: Vec<spotify.Track> = [spotify.Track { id: "t2", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t2" }]
     let hits2 = rank_search_results("the beach boys", tracks2, playlists, albums, artists)
     assert hits2[0].kind == 3u8 && hits2[0].index == 0u64
+}
+
+test "song context menu renders actions and the user's playlists" {
+    let rec = new_recorder()
+    let st = ready_state()
+    st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+    st.playlists = [
+        spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: 1, owner: "You" }
+        spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You" }
+    ]
+    st.track_menu_open = true
+    st.track_menu_track = spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1" }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, MediaControl.Noop, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
+        assert w.slab.v.decl.find(card.child("goartist")) is .Some(_)
+        assert w.slab.v.decl.find(card.child("goalbum")) is .Some(_)
+        assert w.slab.v.decl.find(card.child("like")) is .Some(_)
+        assert w.slab.v.decl.find(card.child("addpl")) is .Some(_)
+    }
+    st.track_menu_show_playlists = true
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, MediaControl.Noop, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
+        assert w.slab.v.decl.find(card.child("back")) is .Some(_)
+        let pllist = card.child("tmenuplaylists")
+        assert w.slab.v.decl.find(pllist.child("pl1")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "song context menu likes, adds to playlists, and navigates to artist and album" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+        st.playlists = [
+            spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: 0, owner: "You" }
+            spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You" }
+        ]
+        let tr = spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }
+
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(tr), mut cmds)
+        assert st.track_menu_open && !st.track_menu_show_playlists
+        assert st.track_menu_track.name == "In My Room"
+
+        let like_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TrackMenuLike, mut like_cmds)
+        assert !st.track_menu_open
+        assert recorded(rec).liked_adds == 1u64 && recorded(rec).liked_track_id == "t1"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 13 })
+        })
+        let poll1 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll1)
+        assert st.notice == "Added to Liked Songs"
+        assert st.playlists[0].track_count == 1u64
+
+        let add_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }), mut add_cmds)
+        update(mut st, move Msg.TrackMenuShowPlaylists, mut add_cmds)
+        assert st.track_menu_open && st.track_menu_show_playlists
+        update(mut st, move Msg.TrackMenuAddPlaylist(1u64), mut add_cmds)
+        assert !st.track_menu_open
+        assert recorded(rec).playlist_adds == 1u64
+        assert recorded(rec).playlist_add_id == "p1"
+        assert recorded(rec).playlist_add_uri == "spotify:track:t1"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 14, playlist_id: "p1" })
+        })
+        let poll2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll2)
+        assert st.notice == "Added to Road Trip"
+        assert st.playlists[1].track_count == 6u64
+
+        // Go to artist / Go to album use stored ids directly.
+        let nav_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }), mut nav_cmds)
+        update(mut st, move Msg.TrackMenuGoArtist, mut nav_cmds)
+        assert !st.track_menu_open
+        assert recorded(rec).artist_page_fetches == 1u64
+        assert st.tabs.len() == 1u64 && st.tabs[0].kind == 2u8 && st.tabs[0].key == "artist:ar1"
+
+        let nav2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }), mut nav2)
+        update(mut st, move Msg.TrackMenuGoAlbum, mut nav2)
+        assert recorded(rec).album_track_fetches == 1u64
+        assert st.tabs.len() == 2u64 && st.tabs[1].kind == 1u8 && st.tabs[1].key == "album:al1"
+
+        // Tracks without stored ids fall back to worker lookup by name.
+        let old_track = spotify.Track { id: "spotify:track:t9", name: "Old Song", artists: "Old Artist", album: "Old Album", duration_ms: 1000, uri: "spotify:track:t9" }
+        let res1 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(clone_track(old_track)), mut res1)
+        update(mut st, move Msg.TrackMenuGoArtist, mut res1)
+        assert recorded(rec).artist_resolves == 1u64 && recorded(rec).resolved_artist_name == "Old Artist"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 15, artist: .Some(spotify.Artist { id: "ar9", name: "Old Artist", uri: "spotify:artist:ar9" }) })
+        })
+        let poll3 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll3)
+        assert st.tabs.len() == 3u64 && st.tabs[2].key == "artist:ar9"
+
+        let res2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(clone_track(old_track)), mut res2)
+        update(mut st, move Msg.TrackMenuGoAlbum, mut res2)
+        assert recorded(rec).album_resolves == 1u64 && recorded(rec).resolved_album_query == "Old Album|Old Artist"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 16, albums: [spotify.Album { id: "al9", name: "Old Album", artists: "Old Artist", uri: "spotify:album:al9" }] })
+        })
+        let poll4 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll4)
+        assert st.tabs.len() == 4u64 && st.tabs[3].key == "album:al9"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "artist counts and release years format cleanly" {

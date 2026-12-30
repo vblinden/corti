@@ -237,6 +237,53 @@ test "devices decode and transfer sends PUT with device id" {
     }
 }
 
+test "track search keeps first artist id and album id" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[{"id":"t1","name":"In My Room","uri":"spotify:track:t1","duration_ms":1000,"artists":[{"id":"ar1","name":"The Beach Boys"},{"id":"ar2","name":"Guest"}],"album":{"id":"al1","name":"Surfer Girl"}}]}}"#)
+        let tracks = spotify.search_tracks("tok", "in my room")?
+        assert tracks.len() == 1u64
+        assert tracks[0].artist_id == "ar1" && tracks[0].album_id == "al1"
+    }
+}
+
+test "library and playlist writes use PUT/POST with expected payloads" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_put("/v1/me/tracks", 200u16, "")
+        spotify.add_track_to_liked("tok", "t1")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method == http.Method.Put
+        assert sent[0].url == "https://api.spotify.com/v1/me/tracks"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer tok")
+        match sent[0].body {
+            .Text { data } => assert data.contains("\"ids\":[\"t1\"]")
+            .Json { data } => assert data.contains("\"ids\":[\"t1\"]")
+            _ => assert false,
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/playlists/p1/items", 201u16, "")
+        spotify.add_track_to_playlist("tok", "p1", "spotify:track:t1")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method == http.Method.Post
+        assert sent[0].url == "https://api.spotify.com/v1/playlists/p1/items"
+        match sent[0].body {
+            .Text { data } => assert data.contains("\"uris\":[\"spotify:track:t1\"]")
+            .Json { data } => assert data.contains("\"uris\":[\"spotify:track:t1\"]")
+            _ => assert false,
+        }
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/playlists/p1/items", 404u16, "")
+        http.ClientStubCtrl.on_post("/v1/playlists/p1/tracks", 201u16, "")
+        spotify.add_track_to_playlist("tok", "p1", "spotify:track:t1")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2u64
+        assert sent[1].url == "https://api.spotify.com/v1/playlists/p1/tracks"
+    }
+}
+
 test "search decodes an empty result set" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[]}}"#)

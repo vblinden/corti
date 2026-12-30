@@ -24,6 +24,8 @@ pub struct HistoryEntry {
     pub album: str = ""
     pub duration_ms: u64 = 0
     pub art_url: str = ""
+    pub artist_id: str = ""
+    pub album_id: str = ""
 }
 
 /// Persisted AI-curated For You mix (~/.cache/corti/ai_mixes.json).
@@ -74,6 +76,8 @@ pub struct SessionTrack {
     pub uri: str = ""
     pub art_url: str = ""
     pub added_at: str = ""
+    pub artist_id: str = ""
+    pub album_id: str = ""
 }
 
 /// Persisted playlist shape for session restore.
@@ -331,6 +335,14 @@ pub enum Msg {
     CloseSortMenu
     SetTabSort(u64)
     TabFilterChanged(u64, str)
+    OpenTrackMenu(spotify.Track)
+    CloseTrackMenu
+    TrackMenuShowPlaylists
+    TrackMenuBack
+    TrackMenuGoArtist
+    TrackMenuGoAlbum
+    TrackMenuLike
+    TrackMenuAddPlaylist(u64)
     MediaPoll
     Tick
     Quit
@@ -488,6 +500,10 @@ pub struct State {
     pub playlist_previews: Vec<PlaylistPreview> = []
     /// Playlist sort dropdown visibility.
     pub sort_menu_open: bool = false
+    /// Track context menu (right-click / row ... button) state.
+    pub track_menu_open: bool = false
+    pub track_menu_show_playlists: bool = false
+    pub track_menu_track: spotify.Track = spotify.Track { id: "", name: "", artists: "", album: "", duration_ms: 0, uri: "" }
     /// Last Now Playing snapshot published to macOS (skip identical updates).
     pub media_published: str = ""
     /// GitHub release update state (checked in the background worker).
@@ -866,6 +882,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .ActivateTab(i) => {
             s.sort_menu_open = false
+            s.track_menu_open = false
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
@@ -874,6 +891,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .SelectTab(i) => {
             s.sort_menu_open = false
+            s.track_menu_open = false
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
@@ -1049,6 +1067,92 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     if s.selected_track_key == sel_key {
                         s.selected_track_key = ""
                         s.selected_track_index = 0u64
+                    }
+                }
+            }
+        }
+        .OpenTrackMenu(track) => {
+            s.track_menu_open = true
+            s.track_menu_show_playlists = false
+            s.track_menu_track = clone_track(track)
+            s.sort_menu_open = false
+            s.device_menu_open = false
+            s.palette_open = false
+        }
+        .CloseTrackMenu => {
+            s.track_menu_open = false
+            s.track_menu_show_playlists = false
+        }
+        .TrackMenuShowPlaylists => s.track_menu_show_playlists = true
+        .TrackMenuBack => s.track_menu_show_playlists = false
+        .TrackMenuGoArtist => {
+            if s.track_menu_open {
+                let tr = clone_track(s.track_menu_track)
+                s.track_menu_open = false
+                s.track_menu_show_playlists = false
+                if tr.artist_id.len() > 0u64 {
+                    let artist_name = first_artist_name(tr.artists)
+                    open_artist(mut s, spotify.Artist { id: tr.artist_id.clone(), name: artist_name, uri: "spotify:artist:${tr.artist_id}", image_url: "", followers: 0u64, genres: "" })
+                    session_save(s)
+                    cmds.after(std.time.millis(80), Msg.SearchPoll)
+                } else if tr.artists.len() > 0u64 {
+                    SearchWorker.resolve_artist(s.config.to_credentials(), first_artist_name(tr.artists))
+                } else {
+                    s.notice = "No artist information for this song."
+                }
+            }
+        }
+        .TrackMenuGoAlbum => {
+            if s.track_menu_open {
+                let tr = clone_track(s.track_menu_track)
+                s.track_menu_open = false
+                s.track_menu_show_playlists = false
+                if tr.album_id.len() > 0u64 {
+                    open_album(mut s, spotify.Album { id: tr.album_id.clone(), name: tr.album.clone(), artists: tr.artists.clone(), uri: "spotify:album:${tr.album_id}", track_count: 0u64, release_date: "", album_type: "", image_url: "" })
+                    session_save(s)
+                    cmds.after(std.time.millis(80), Msg.SearchPoll)
+                } else if tr.album.len() > 0u64 {
+                    SearchWorker.resolve_album(s.config.to_credentials(), tr.album, tr.artists)
+                } else {
+                    s.notice = "No album information for this song."
+                }
+            }
+        }
+        .TrackMenuLike => {
+            if s.track_menu_open {
+                let tr = clone_track(s.track_menu_track)
+                s.track_menu_open = false
+                s.track_menu_show_playlists = false
+                if s.user_token is .None {
+                    s.notice = "Connect Spotify in Settings to add songs to Liked Songs."
+                } else {
+                    let tid = track_api_id(tr)
+                    if tid.len() == 0u64 {
+                        s.notice = "This song cannot be added to Liked Songs."
+                    } else {
+                        let token = match s.user_token { .Some(t) => t.access_token.clone(), .None => "" }
+                        SearchWorker.add_to_liked(token, tid)
+                    }
+                }
+            }
+        }
+        .TrackMenuAddPlaylist(index) => {
+            if s.track_menu_open && index < s.playlists.len() {
+                let pl_id = s.playlists[index].id.clone()
+                let tr = clone_track(s.track_menu_track)
+                s.track_menu_open = false
+                s.track_menu_show_playlists = false
+                if pl_id == spotify.LIKED_PLAYLIST_ID {
+                    s.notice = "Use Add to Liked songs for Liked Songs."
+                } else if s.user_token is .None {
+                    s.notice = "Connect Spotify in Settings to add songs to playlists."
+                } else {
+                    let uri = track_api_uri(tr)
+                    if uri.len() == 0u64 {
+                        s.notice = "This song cannot be added to a playlist."
+                    } else {
+                        let token = match s.user_token { .Some(t) => t.access_token.clone(), .None => "" }
+                        SearchWorker.add_to_playlist(token, pl_id, uri)
                     }
                 }
             }
@@ -2514,6 +2618,87 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 }
                 return true
             }
+            if outcome.kind == 13u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .None => {
+                        s.notice = "Added to Liked Songs"
+                        for i in 0..s.playlists.len() {
+                            if s.playlists[i].id == spotify.LIKED_PLAYLIST_ID { s.playlists[i].track_count += 1u64 }
+                        }
+                        for i in 0..s.tabs.len() {
+                            if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID { s.tabs[i].track_count += 1u64 }
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 14u64 {
+                let pid = outcome.playlist_id.clone()
+                match outcome.error {
+                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .None => {
+                        let pl_name = ""
+                        for i in 0..s.playlists.len() {
+                            if s.playlists[i].id == pid {
+                                s.playlists[i].track_count += 1u64
+                                pl_name = s.playlists[i].name.clone()
+                            }
+                        }
+                        for i in 0..s.tabs.len() {
+                            if s.tabs[i].kind == 1u8 && s.tabs[i].key == pid { s.tabs[i].track_count += 1u64 }
+                        }
+                        if pl_name.len() > 0u64 {
+                            s.notice = "Added to ${pl_name}"
+                        } else {
+                            s.notice = "Added to playlist"
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 15u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .None => {
+                        match outcome.artist {
+                            .Some(a) => {
+                                open_artist(mut s, a)
+                                session_save(s)
+                                cmds.after(std.time.millis(80), Msg.SearchPoll)
+                            }
+                            .None => { s.notice = "Could not find that artist." }
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 16u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .None => {
+                        let want = std.text.lower(s.track_menu_track.album)
+                        let chosen: Option<spotify.Album> = .None
+                        for i in 0..outcome.albums.len() {
+                            if chosen is .None && std.text.lower(outcome.albums[i].name) == want {
+                                chosen = .Some(outcome.albums[i].clone())
+                            }
+                        }
+                        if chosen is .None && outcome.albums.len() > 0u64 {
+                            chosen = .Some(outcome.albums[0].clone())
+                        }
+                        match chosen {
+                            .Some(al) => {
+                                open_album(mut s, al)
+                                session_save(s)
+                                cmds.after(std.time.millis(80), Msg.SearchPoll)
+                            }
+                            .None => { s.notice = "Could not find that album." }
+                        }
+                    }
+                }
+                return true
+            }
             if outcome.kind == 12u64 {
                 let pid = outcome.playlist_id.clone()
                 let tab_idx: Option<u64> = .None
@@ -2826,7 +3011,7 @@ priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     if i >= s.history.len() { return }
     let list: Vec<spotify.Track> = []
     for h in s.history {
-        list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone() })
+        list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() })
     }
     s.queue_playlist_key = ""
     s.queue_playlist_sort = 0u64
@@ -2906,6 +3091,8 @@ priv fn session_tracks(list: Vec<spotify.Track>) -> Vec<SessionTrack> {
             uri: t.uri.clone()
             art_url: t.art_url.clone()
             added_at: t.added_at.clone()
+            artist_id: t.artist_id.clone()
+            album_id: t.album_id.clone()
         })
     }
     out
@@ -2923,6 +3110,8 @@ priv fn from_session_tracks(list: Vec<SessionTrack>) -> Vec<spotify.Track> {
             uri: t.uri.clone()
             art_url: t.art_url.clone()
             added_at: t.added_at.clone()
+            artist_id: t.artist_id.clone()
+            album_id: t.album_id.clone()
         })
     }
     out
@@ -3403,11 +3592,25 @@ priv fn record_history(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     if s.now.uri.len() == 0 || s.now.name.len() == 0 { return }
     if s.now.uri == s.history_last_uri { return }
     s.history_last_uri = s.now.uri.clone()
+    let now_artist_id = ""
+    let now_album_id = ""
+    if s.queue_index < s.queue.len() && s.queue[s.queue_index].uri == s.now.uri {
+        now_artist_id = s.queue[s.queue_index].artist_id.clone()
+        now_album_id = s.queue[s.queue_index].album_id.clone()
+    } else {
+        for t in s.queue {
+            if t.uri == s.now.uri {
+                now_artist_id = t.artist_id.clone()
+                now_album_id = t.album_id.clone()
+                break
+            }
+        }
+    }
     let next: Vec<HistoryEntry> = []
-    next.push(HistoryEntry { uri: s.now.uri.clone(), name: s.now.name.clone(), artists: s.now.artist.clone(), album: s.now.album.clone(), duration_ms: s.now.duration_ms, art_url: s.now.art_url.clone() })
+    next.push(HistoryEntry { uri: s.now.uri.clone(), name: s.now.name.clone(), artists: s.now.artist.clone(), album: s.now.album.clone(), duration_ms: s.now.duration_ms, art_url: s.now.art_url.clone(), artist_id: now_artist_id, album_id: now_album_id })
     for h in s.history {
         if h.uri != s.now.uri && next.len() < 100u64 {
-            next.push(HistoryEntry { uri: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, art_url: h.art_url.clone() })
+            next.push(HistoryEntry { uri: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() })
         }
     }
     s.history = move next
@@ -3475,7 +3678,45 @@ pub fn track_id_from_uri(uri: str) -> str {
     ""
 }
 
-priv fn clone_track(t: spotify.Track) -> spotify.Track {
+/// Best-effort bare Spotify track id for Web API writes.
+priv fn track_api_id(t: spotify.Track) -> str {
+    let from_uri = track_id_from_uri(t.uri)
+    if from_uri.len() > 0u64 { return from_uri }
+    if t.id.starts_with("spotify:track:") { return t.id[14..].clone() }
+    if t.id.starts_with("spotify:") { return "" }
+    t.id.clone()
+}
+
+/// Best-effort Spotify track URI for playlist writes.
+priv fn track_api_uri(t: spotify.Track) -> str {
+    if t.uri.starts_with("spotify:track:") { return t.uri.clone() }
+    let id = track_api_id(t)
+    if id.len() > 0u64 { return "spotify:track:${id}" }
+    ""
+}
+
+/// First artist name from the comma-joined `Track.artists` string.
+priv fn first_artist_name(artists: str) -> str {
+    for part in artists.split(",") {
+        let name = part.trim()
+        if name.len() > 0u64 { return name.clone() }
+    }
+    ""
+}
+
+/// Friendly write-permission error text (prompts reconnecting when scopes are missing).
+priv fn mutation_error_message(err: spotify.Error) -> str {
+    match err {
+        .Api { status, .. } => if status == 401u16 || status == 403u16 {
+            "Spotify denied permission. Reconnect Spotify in Settings to allow library and playlist changes."
+        } else {
+            spotify.Error.message(err)
+        },
+        _ => spotify.Error.message(err),
+    }
+}
+
+pub fn clone_track(t: spotify.Track) -> spotify.Track {
     spotify.Track {
         id: t.id.clone()
         name: t.name.clone()
@@ -3485,6 +3726,8 @@ priv fn clone_track(t: spotify.Track) -> spotify.Track {
         uri: t.uri.clone()
         art_url: t.art_url.clone()
         added_at: t.added_at.clone()
+        artist_id: t.artist_id.clone()
+        album_id: t.album_id.clone()
     }
 }
 
@@ -3800,10 +4043,11 @@ priv fn open_for_you_mix(mut s: State, i: u64) {
 priv fn clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
     let out: Vec<spotify.Track> = []
     for t in list {
-        out.push(spotify.Track { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone() })
+        out.push(spotify.Track { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone(), artist_id: t.artist_id.clone(), album_id: t.album_id.clone() })
     }
     out
 }
+
 
 /// Human label for a playlist sort mode.
 pub fn sort_mode_label(mode: u64) -> str {
@@ -4378,6 +4622,7 @@ priv struct PaletteAction {
 priv fn open_palette(mut s: State) {
     s.sort_menu_open = false
     s.device_menu_open = false
+    s.track_menu_open = false
     s.palette_open = true
     s.palette_query = ""
     s.palette_results = []
@@ -4997,6 +5242,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.sort_menu_open {
             v.key(.Escape, ui.Mods {}, Msg.CloseSortMenu)
         }
+        if s.track_menu_open {
+            v.key(.Escape, ui.Mods {}, Msg.CloseTrackMenu)
+        }
         if !s.palette_open && s.tab is .Settings && s.active_tab is .None {
             v.key(.Escape, ui.Mods {}, Msg.TabSettings)
         }
@@ -5032,6 +5280,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             if s.device_menu_open { draw_device_menu(s, p, mut v) }
             if s.sort_menu_open { draw_sort_menu(s, p, mut v) }
+            if s.track_menu_open { draw_track_menu(s, p, mut v) }
             if s.notice.len() > 0 { draw_toast(s, p, mut v) }
             if s.palette_open { draw_palette(s, p, mut v) }
         }
@@ -6885,8 +7134,12 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
     let meta = "${tr.artists} - ${tr.album}"
+    let more_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let menu_tr_right = clone_track(tr)
+    let menu_tr_button = clone_track(tr)
     v.row_ix(index, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
         v.on_click(move msg)
+        v.on_right_click(move Msg.OpenTrackMenu(menu_tr_right))
         cover_art("art", tr.uri, tr.id, 42.0, art, art_loading, mut v)
         v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text_box("title", truncate(tr.name, 120), .Fill, .Fixed(21.0), title_st)
@@ -6902,7 +7155,98 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
                 }
             }
         }
+        v.stack("more", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+            v.button_box("hit", "Song options", .Fill, .Fill, more_st, move Msg.OpenTrackMenu(menu_tr_button))
+            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                lucide_more(p.subtle, 17.0, "dots", mut v)
+            }
+        }
         v.text_box("dur", format_duration(tr.duration_ms / 1000), .Fixed(42.0), .Fixed(18.0), dur_st)
+    }
+}
+
+/// Lucide `more-horizontal` icon: three dots.
+priv fn lucide_more(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let s = size / 24.0
+        let dot = ui.canvas.StrokeStyle { width: size * 0.17, ink: tint, caps: ui.CAP_ROUND }
+        c.line(icon_pt(5.0, 12.0, s), icon_pt(5.1, 12.0, s), dot)
+        c.line(icon_pt(12.0, 12.0, s), icon_pt(12.1, 12.0, s), dot)
+        c.line(icon_pt(19.0, 12.0, s), icon_pt(19.1, 12.0, s), dot)
+    })
+}
+
+/// One action row in the song context menu.
+priv fn draw_track_menu_row(p: Palette, key: str, label: str, hint: str, move msg: Msg, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 0.0, bottom: 0.0 } })
+    let tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, justify: .SpaceBetween, gap: 8.0, style: row_st }) { mut v =>
+        v.on_click(move msg)
+        v.text_box("label", truncate(label, 38), .Fill, .Fixed(18.0), tx)
+        if hint.len() > 0u64 { v.text("hint", hint, hint_st) }
+    }
+}
+
+/// Song context menu opened by a row's ... button or right-click.
+priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 10.0, pad: ui.Insets.all(6.0), overlay: true, blocks_input: true })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 2.0 } })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let line_st = v.style(ui.Style { bg: .Some(p.line) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 9.0, right: 9.0, top: 8.0, bottom: 8.0 } })
+    let tr = s.track_menu_track
+    let pl_count: u64 = 0u64
+    for i in 0..s.playlists.len() {
+        if s.playlists[i].id != spotify.LIKED_PLAYLIST_ID { pl_count += 1u64 }
+    }
+    let raw_h = pl_count.to_f32() * 35.0
+    let list_h = if raw_h > 330.0 { 330.0 } else if raw_h < 35.0 { 35.0 } else { raw_h }
+    v.stack("trackmenu", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseTrackMenu)
+        v.decorative()
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 0.0, right: 18.0, top: 108.0, bottom: 0.0 } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(286.0), h: .Hug, style: card_st, gap: 1.0 }) { mut v =>
+                v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 4.0, bottom: 6.0 } }) { mut v =>
+                    v.text("eyebrow", "SONG OPTIONS", head_st)
+                    v.text_box("title", truncate(tr.name, 36), .Fill, .Fixed(18.0), title_st)
+                    v.text_box("artist", truncate(tr.artists, 40), .Fill, .Fixed(15.0), sub_st)
+                }
+                v.rect("line1", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+                if !s.track_menu_show_playlists {
+                    draw_track_menu_row(p, "goartist", "Go to artist", "", Msg.TrackMenuGoArtist, mut v)
+                    draw_track_menu_row(p, "goalbum", "Go to album", "", Msg.TrackMenuGoAlbum, mut v)
+                    v.rect("line2", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+                    draw_track_menu_row(p, "like", "Add to Liked songs", "", Msg.TrackMenuLike, mut v)
+                    draw_track_menu_row(p, "addpl", "Add to playlist", "›", Msg.TrackMenuShowPlaylists, mut v)
+                } else {
+                    draw_track_menu_row(p, "back", "‹ Back", "Playlists", Msg.TrackMenuBack, mut v)
+                    v.rect("line3", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
+                    if s.user_token is .None {
+                        v.text("nouser", "Connect Spotify in Settings to add songs to playlists.", note_st)
+                    } else if s.playlists_loading && s.playlists.len() == 0u64 {
+                        v.text("loading", "Loading your playlists…", note_st)
+                    } else if pl_count == 0u64 {
+                        v.text("nopls", "No playlists available.", note_st)
+                    } else {
+                        v.scroll("tmenuplaylists", ui.Box { w: .Fill, h: .Fixed(list_h), gap: 1.0 }) { mut v =>
+                            for i in 0..s.playlists.len() {
+                                let pl = s.playlists[i]
+                                if pl.id != spotify.LIKED_PLAYLIST_ID {
+                                    let hint = if pl.track_count > 0u64 { "${pl.track_count} tracks" } else { "" }
+                                    draw_track_menu_row(p, "pl${i}", pl.name, hint, move Msg.TrackMenuAddPlaylist(i), mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -7180,7 +7524,7 @@ priv fn draw_history_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
             for i in at.first..at.end {
                 if i >= total { break }
                 let h = s.history[i]
-                let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone() }
+                let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() }
                 let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
                 let selected = s.selected_track_key == "history" && s.selected_track_index == i
                 draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickHistoryTrack(i), mut v)

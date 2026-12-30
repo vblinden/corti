@@ -32,6 +32,9 @@ pub struct Track {
     pub art_url: str = ""
     /// ISO timestamp when the track was added to a playlist / Liked Songs ("" for searches).
     pub added_at: str = ""
+    /// First artist's Spotify id and the album's Spotify id (for Go to artist/album).
+    pub artist_id: str = ""
+    pub album_id: str = ""
 }
 
 pub enum Error {
@@ -72,7 +75,10 @@ priv struct TokenBody {
 }
 
 @derive(std.Json)
-priv struct ArtistName { name: str }
+priv struct ArtistName {
+    id: str = ""
+    name: str = ""
+}
 
 @derive(std.Json)
 priv struct ApiImage {
@@ -83,6 +89,7 @@ priv struct ApiImage {
 
 @derive(std.Json)
 priv struct AlbumName {
+    id: str = ""
     name: str = ""
     images: Vec<ApiImage> = []
 }
@@ -213,11 +220,14 @@ priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { h
 priv fn track_from_api(move t: ApiTrack, added_at: str) -> Track {
     let artists: str = ""
     let first = true
+    let artist_id = ""
     for a in t.artists {
         if !first { artists.push(", ") }
         artists.push(a.name)
+        if artist_id.len() == 0u64 && a.id.len() > 0u64 { artist_id = a.id.clone() }
         first = false
     }
+    let album_id = t.album.id.clone()
     let art_url: str = ""
     let best_w: u64 = 0
     for img in t.album.images {
@@ -248,6 +258,8 @@ priv fn track_from_api(move t: ApiTrack, added_at: str) -> Track {
         uri: t.uri
         art_url
         added_at: added_at.clone()
+        artist_id
+        album_id
     }
 }
 
@@ -326,7 +338,7 @@ priv struct DevicesBody {
 
 const AUTHORIZE_URL: str = "https://accounts.spotify.com/authorize"
 const ME_PLAYLISTS_URL: str = "https://api.spotify.com/v1/me/playlists?limit=50&offset="
-const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative user-read-private user-library-read user-read-playback-state user-modify-playback-state user-top-read user-read-recently-played"
+const AUTH_SCOPES: str = "playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private user-library-read user-library-modify user-read-private user-read-playback-state user-modify-playback-state user-top-read user-read-recently-played"
 
 /// A fresh PKCE code verifier (86 chars, base64url of 64 random bytes).
 pub fn pkce_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -920,6 +932,50 @@ pub fn fetch_liked_total(token: str) -> u64 needs { http.Client } fails { Error 
     if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
     let page: LikedPage = std.json.decode_bytes<LikedPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
     page.total
+}
+
+/// Adds one track to the signed-in user's Liked Songs (`PUT /me/tracks`).
+pub fn add_track_to_liked(token: str, track_id: str) -> () needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.put("https://api.spotify.com/v1/me/tracks")
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_header("Content-Type", "application/json") ?? fail Error.Request
+    req = req.with_text_body("{\"ids\":[\"${track_id}\"]}")
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 && resp.status != 201u16 && resp.status != 204u16 {
+        fail .Api { status: resp.status, message: api_error_message(resp) }
+    }
+}
+
+/// Adds one track URI to a playlist (`POST /playlists/{id}/items`, falling back to legacy
+/// `/tracks` when the newer items endpoint is not available).
+pub fn add_track_to_playlist(token: str, playlist_id: str, track_uri: str) -> () needs { http.Client } fails { Error } {
+    let use_items = true
+    loop {
+        let url = if use_items {
+            "https://api.spotify.com/v1/playlists/${playlist_id}/items"
+        } else {
+            "https://api.spotify.com/v1/playlists/${playlist_id}/tracks"
+        }
+        let req = http.ClientRequest.post(url)
+        req = req.with_bearer(token) ?? fail Error.Request
+        req = req.with_header("Accept", "application/json") ?? fail Error.Request
+        req = req.with_header("Content-Type", "application/json") ?? fail Error.Request
+        req = req.with_text_body("{\"uris\":[\"${track_uri}\"]}")
+        req = req.with_timeout(timeout())
+        req = req.with_max_response_bytes(MAX_BODY_BYTES)
+        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+        if resp.status == 404u16 && use_items {
+            use_items = false
+            continue
+        }
+        if resp.status != 200u16 && resp.status != 201u16 && resp.status != 204u16 {
+            fail .Api { status: resp.status, message: api_error_message(resp) }
+        }
+        return
+    }
 }
 
 /// One page of a playlist's tracks for progressive loading.
