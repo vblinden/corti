@@ -281,6 +281,7 @@ pub enum Msg {
     SelectTab(u64)
     DragTab(u64, f32)
     CloseTab(u64)
+    CloseTabOrWindow
     PlayTabTrack(u64, u64)
     ClickTabTrack(u64, u64)
     ClickBaseTrack(u64)
@@ -632,6 +633,7 @@ pub fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
             initial_origin: init_origin
             min: .Some(ui.Size { w: 620.0, h: 480.0 })
             toolbar: ui.app.Toolbar.Unified { sidebar_w: 0.0 }
+            tabbed: true
         }
         capacity: 1400u64
     })
@@ -650,6 +652,20 @@ pub fn draw_window(_w: Win, s: State, mut v: ui.View<Msg>) {
 // ---------------------------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------------------------
+
+/// Saves the session, stops Soloist, and asks the runner to exit (window close / Cmd+W on
+/// the last remaining view).
+priv fn shutdown_and_quit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, player.Player } {
+    session_save(s)
+    // Stop music and the sidecar when the window closes; a failed shutdown is harmless.
+    // Demo mode and the no-credentials welcome screen never started the engine, and
+    // asking it to shut down would spawn it just to kill it.
+    if !s.demo && s.config.is_complete() {
+        player.Player.shutdown() catch { err => { let _ = err } }
+        s.engine_stopped = true
+    }
+    cmds.quit()
+}
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
     match move msg {
@@ -1182,18 +1198,21 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.session_saved_ns = now_ns
             }
         }
-        .Quit => {
-            session_save(s)
-            // Stop music and the sidecar when the window closes; a failed shutdown is harmless.
-            // Demo mode and the no-credentials welcome screen never started the engine, and
-            // asking it to shut down would spawn it just to kill it. (Window-button closes may
-            // end the runner loop without delivering Quit at all — `main` shuts the engine
-            // down after the loop too, guarded by `engine_stopped`.)
-            if !s.demo && s.config.is_complete() {
-                player.Player.shutdown() catch { err => { let _ = err } }
-                s.engine_stopped = true
+        .Quit => shutdown_and_quit(mut s, mut cmds)
+        .CloseTabOrWindow => {
+            if s.tabs.len() == 0u64 {
+                shutdown_and_quit(mut s, mut cmds)
+            } else {
+                let target = match s.active_tab {
+                    .Some(i) => if i < s.tabs.len() { i } else { s.tabs.len() - 1u64 },
+                    .None => s.tabs.len() - 1u64,
+                }
+                s.sort_menu_open = false
+                s.track_menu_open = false
+                s.device_menu_open = false
+                close_tab(mut s, target)
+                session_save(s)
             }
-            cmds.quit()
         }
     }
     ensure_active_track_list(mut s)
@@ -5335,6 +5354,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, Msg.FocusSearch)
         v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.OpenPalette)
+        v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, Msg.CloseTabOrWindow)
         v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.TabSettings)
         v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods { cmd: true }, Msg.ZoomIn)
         v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods { cmd: true, shift: true }, Msg.ZoomIn)

@@ -3134,6 +3134,35 @@ test "palette search shows a spinner while Spotify search is in flight" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "Cmd+W closes the active tab and only closes the window when no tabs remain" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [
+            OpenTab { kind: 0, key: "one", title: "one" }
+            OpenTab { kind: 0, key: "two", title: "two" }
+        ]
+        st.active_tab = .Some(1u64)
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert st.tabs.len() == 1u64 && st.tabs[0].key == "one"
+        assert st.active_tab is .Some(0u64)
+        assert recorded(rec).shutdowns == 0u64
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        assert st.tabs.len() == 0u64 && st.active_tab is .None
+        assert recorded(rec).shutdowns == 0u64
+        w.input_with(mut st, ui.Input.Key { key: .Char { ch: 'w' }, mods: ui.Mods { cmd: true } }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert recorded(rec).shutdowns == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "clicking outside the command palette closes it" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
