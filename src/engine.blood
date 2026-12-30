@@ -238,11 +238,16 @@ priv fn require_ready(inner: std.sync.Shared<EngineRuntime>) -> Result<(), Engin
 pub fn login(inner: std.sync.Shared<EngineRuntime>) -> Result<(), EngineError> {
     let state = state_of(inner)
     let auth = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.auth.clone() })
-    let error = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str { s.error.clone() })
-    std.sync.Shared.release_mutex(move state)
     if auth == "error" {
-        return Result<(), EngineError>.Err(EngineError { message: if error.len() > 0 { error } else { "Soloist failed to start." } })
+        // Retry: restart the Soloist session (e.g. after a stale data-directory lock cleared).
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () {
+            s.auth = "connecting"
+            s.error = ""
+        })
+        std.sync.Shared.release_mutex(move state)
+        return send_cmd(inner, EngineCmd { kind: 11 })
     }
+    std.sync.Shared.release_mutex(move state)
     send_cmd(inner, EngineCmd { kind: 9 })
 }
 
@@ -1222,6 +1227,49 @@ pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shar
     }
 }
 
+/// True when `pid` is a running `soloist` process (used before reclaiming a stale lock).
+priv fn process_is_soloist(pid: u64) -> bool needs { std.sys.Process } {
+    let win = std.os.target_os() == 2u8
+    let cmd = std.sys.command(if win { "tasklist.exe" } else { "/bin/ps" })
+    if win {
+        cmd.args.push("/FI")
+        cmd.args.push("PID eq ${pid}")
+        cmd.args.push("/FO")
+        cmd.args.push("CSV")
+        cmd.args.push("/NH")
+    } else {
+        cmd.args.push("-p")
+        cmd.args.push("${pid}")
+        cmd.args.push("-o")
+        cmd.args.push("comm=")
+    }
+    cmd.timeout_ns = 2_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch { err => { let _ = err; return false } }
+    if !exit_ok(out.status) { return false }
+    std.text.lower(out.stdout).contains("soloist")
+}
+
+/// Terminates a Soloist process left over from a crashed/killed Corti instance that still
+/// holds the engine data-directory lock (`soloist.pid`). Only kills a process whose name
+/// matches Soloist so a recycled PID can never hit an unrelated program.
+priv fn reclaim_stale_soloist(data_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid_text = std.sys.Fs.read_text(std.path.join(data_dir, "soloist.pid")) ?? ""
+    let pid = std.num.parse_u64(pid_text.trim()) ?? 0u64
+    if pid == 0u64 || pid == std.sys.Process.pid().to_u64() { return }
+    if !process_is_soloist(pid) { return }
+    std.sys.Process.kill(pid, 15i32) catch { err => { let _ = err } }
+    let tries = 0u64
+    while tries < 25u64 {
+        if !process_is_soloist(pid) { return }
+        std.time.sleep(std.time.millis(100))
+        tries += 1u64
+    }
+    if process_is_soloist(pid) {
+        std.sys.Process.kill(pid, 9i32) catch { err => { let _ = err } }
+        std.time.sleep(std.time.millis(150))
+    }
+}
+
 /// Saves the Soloist API key into the Soloist data directory. Retries while the data
 /// directory is briefly locked by a previous Soloist build that is still exiting (for
 /// example right after an in-app update relaunch or engine reconfigure).
@@ -1310,6 +1358,10 @@ priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<s
             return SessionEnd.Lost
         }
     }
+
+    // Reclaim a Soloist orphaned by a crashed/killed previous instance before touching
+    // the data directory lock or spawning a new daemon.
+    reclaim_stale_soloist(data_dir)
 
     if cfg.soloist_api_key.trim().len() > 0 {
         match write_soloist_api_key(cfg.soloist_path, cfg.soloist_api_key, data_dir) {
