@@ -1188,6 +1188,9 @@ test "song context menu renders actions and the user's playlists" {
         spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You" }
     ]
     st.track_menu_open = true
+    st.track_menu_has_pos = true
+    st.track_menu_x = 300.0
+    st.track_menu_y = 250.0
     st.track_menu_track = spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1" }
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, MediaControl.Noop, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
         let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
@@ -1200,6 +1203,10 @@ test "song context menu renders actions and the user's playlists" {
         assert w.slab.v.decl.find(card.child("goalbum")) is .Some(_)
         assert w.slab.v.decl.find(card.child("like")) is .Some(_)
         assert w.slab.v.decl.find(card.child("addpl")) is .Some(_)
+        let .Some(cix) = w.slab.shown.find(card) else { assert false; return }
+        let cr = w.slab.shown.presented[cix]
+        assert (cr.x - 300.0).abs() < 1.0
+        assert (cr.y - 250.0).abs() < 1.0
     }
     st.track_menu_show_playlists = true
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, MediaControl.Noop, RecordingPlayer(rec), RecordingSearchWorker(rec) } {
@@ -1212,6 +1219,56 @@ test "song context menu renders actions and the user's playlists" {
         assert w.slab.v.decl.find(card.child("back")) is .Some(_)
         let pllist = card.child("tmenuplaylists")
         assert w.slab.v.decl.find(pllist.child("pl1")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "row menu button opens the track menu at the pointer and does not select the row" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "Mix", tracks: [
+            spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }
+        ] }]
+        st.active_tab = .Some(0u64)
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let more = ui.key("root").child("shellwrap").child("shell").child("results").child("list").index(0u64).child("hit").child("content").child("more").child("vis")
+        let .Some(mix) = w.slab.shown.find(more) else { assert false; return }
+        let r = w.slab.shown.presented[mix]
+        let cx = r.x + r.w * 0.5
+        let cy = r.y + r.h * 0.5
+        w.input_with(mut st, ui.Input.Down { x: cx, y: cy }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x: cx, y: cy }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.track_menu_open && st.track_menu_has_pos
+        assert (st.track_menu_x - cx).abs() < 1.0
+        assert (st.track_menu_y - cy).abs() < 1.0
+        assert st.selected_track_key.len() == 0u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "clicking Go to artist in the context menu opens the artist tab" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.track_menu_open = true
+        st.track_menu_track = spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let card = ui.key("root").child("shellwrap").child("trackmenu").child("anchor").child("card")
+        let .Some(cix) = w.slab.shown.find(card.child("goartist")) else { assert false; return }
+        let r = w.slab.shown.presented[cix]
+        w.input_with(mut st, ui.Input.Down { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        w.input_with(mut st, ui.Input.Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert !st.track_menu_open
+        assert st.tabs.len() == 1u64 && st.tabs[0].key == "artist:ar1"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -2146,9 +2203,12 @@ test "duplicate playlist tracks keep their clicked queue position and highlight"
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
         let list = ui.key("root").child("shellwrap").child("shell").child("results").child("list")
-        assert w.slab.v.decl.find(list.index(3u64).child("eq")) is .Some(_)
-        assert w.slab.v.decl.find(list.index(5u64).child("eq")) is .None
-        assert w.slab.v.decl.find(list.index(0u64).child("eq")) is .None
+        let row3 = list.index(3u64).child("hit").child("content")
+        let row5 = list.index(5u64).child("hit").child("content")
+        let row0 = list.index(0u64).child("hit").child("content")
+        assert w.slab.v.decl.find(row3.child("eq")) is .Some(_)
+        assert w.slab.v.decl.find(row5.child("eq")) is .None
+        assert w.slab.v.decl.find(row0.child("eq")) is .None
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -2285,7 +2345,7 @@ test "search result playlist rows align with track rows" {
         let shell = ui.key("root").child("shellwrap").child("shell")
         let results = shell.child("results")
         let plrow_k = results.index(1000u64)
-        let trrow_k = results.index(0u64)
+        let trrow_k = results.index(0u64).child("hit").child("content")
         let pric_k = plrow_k.child("ic")
         let trart_k = trrow_k.child("art")
         let .Some(plix) = w.slab.shown.find(plrow_k) else { assert false; return }

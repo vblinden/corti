@@ -336,6 +336,7 @@ pub enum Msg {
     SetTabSort(u64)
     TabFilterChanged(u64, str)
     OpenTrackMenu(spotify.Track)
+    OpenTrackMenuAt(spotify.Track, f32, f32)
     CloseTrackMenu
     TrackMenuShowPlaylists
     TrackMenuBack
@@ -503,6 +504,9 @@ pub struct State {
     /// Track context menu (right-click / row ... button) state.
     pub track_menu_open: bool = false
     pub track_menu_show_playlists: bool = false
+    pub track_menu_has_pos: bool = false
+    pub track_menu_x: f32 = 0.0
+    pub track_menu_y: f32 = 0.0
     pub track_menu_track: spotify.Track = spotify.Track { id: "", name: "", artists: "", album: "", duration_ms: 0, uri: "" }
     /// Last Now Playing snapshot published to macOS (skip identical updates).
     pub media_published: str = ""
@@ -1074,6 +1078,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .OpenTrackMenu(track) => {
             s.track_menu_open = true
             s.track_menu_show_playlists = false
+            s.track_menu_has_pos = false
+            s.track_menu_track = clone_track(track)
+            s.sort_menu_open = false
+            s.device_menu_open = false
+            s.palette_open = false
+        }
+        .OpenTrackMenuAt(track, x, y) => {
+            s.track_menu_open = true
+            s.track_menu_show_playlists = false
+            s.track_menu_has_pos = true
+            s.track_menu_x = x
+            s.track_menu_y = y
             s.track_menu_track = clone_track(track)
             s.sort_menu_open = false
             s.device_menu_open = false
@@ -1097,6 +1113,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     cmds.after(std.time.millis(80), Msg.SearchPoll)
                 } else if tr.artists.len() > 0u64 {
                     SearchWorker.resolve_artist(s.config.to_credentials(), first_artist_name(tr.artists))
+                    cmds.after(std.time.millis(120), Msg.SearchPoll)
                 } else {
                     s.notice = "No artist information for this song."
                 }
@@ -1113,6 +1130,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     cmds.after(std.time.millis(80), Msg.SearchPoll)
                 } else if tr.album.len() > 0u64 {
                     SearchWorker.resolve_album(s.config.to_credentials(), tr.album, tr.artists)
+                    cmds.after(std.time.millis(120), Msg.SearchPoll)
                 } else {
                     s.notice = "No album information for this song."
                 }
@@ -1132,6 +1150,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     } else {
                         let token = match s.user_token { .Some(t) => t.access_token.clone(), .None => "" }
                         SearchWorker.add_to_liked(token, tid)
+                        cmds.after(std.time.millis(120), Msg.SearchPoll)
                     }
                 }
             }
@@ -1153,6 +1172,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                     } else {
                         let token = match s.user_token { .Some(t) => t.access_token.clone(), .None => "" }
                         SearchWorker.add_to_playlist(token, pl_id, uri)
+                        cmds.after(std.time.millis(120), Msg.SearchPoll)
                     }
                 }
             }
@@ -7134,35 +7154,49 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
     let meta = "${tr.artists} - ${tr.album}"
-    let more_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let more_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero() })
     let menu_tr_right = clone_track(tr)
     let menu_tr_button = clone_track(tr)
-    v.row_ix(index, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
-        v.on_click(move msg)
-        v.on_right_click(move Msg.OpenTrackMenu(menu_tr_right))
-        cover_art("art", tr.uri, tr.id, 42.0, art, art_loading, mut v)
-        v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text_box("title", truncate(tr.name, 120), .Fill, .Fixed(21.0), title_st)
-            v.text_box("meta", truncate(meta, 160), .Fill, .Fixed(17.0), meta_st)
-        }
-        if current {
-            v.row("eq", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
-                v.decorative()
-                if playing {
-                    lucide_volume(p.accent, 14.0, false, "i", mut v)
-                } else {
-                    lucide_play(p.accent, 14.0, "i", mut v)
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(62.0) }) { mut v =>
+        v.stack("hit", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("content", ui.Box { style: row_st, w: .Fill, h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                v.on_click(move msg)
+                cover_art("art", tr.uri, tr.id, 42.0, art, art_loading, mut v)
+                v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("title", truncate(tr.name, 120), .Fill, .Fixed(21.0), title_st)
+                    v.text_box("meta", truncate(meta, 160), .Fill, .Fixed(17.0), meta_st)
                 }
+                if current {
+                    v.row("eq", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        if playing {
+                            lucide_volume(p.accent, 14.0, false, "i", mut v)
+                        } else {
+                            lucide_play(p.accent, 14.0, "i", mut v)
+                        }
+                    }
+                }
+                v.stack("more", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+                    v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: more_st }) { mut v =>
+                        v.decorative()
+                        lucide_more(p.subtle, 17.0, "dots", mut v)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+                        .Down { button, .. } => if button is .Left {
+                            ui.Reply.Send(Msg.OpenTrackMenuAt(clone_track(menu_tr_button), e.rect.x + e.x, e.rect.y + e.y))
+                        } else { ui.Reply.Pass },
+                        _ => ui.Reply.Pass,
+                    })
+                }
+                v.text_box("dur", format_duration(tr.duration_ms / 1000), .Fixed(42.0), .Fixed(18.0), dur_st)
             }
+            v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+                .Down { button, .. } => if button is .Right {
+                    ui.Reply.Send(Msg.OpenTrackMenuAt(clone_track(menu_tr_right), e.rect.x + e.x, e.rect.y + e.y))
+                } else { ui.Reply.Pass },
+                _ => ui.Reply.Pass,
+            })
         }
-        v.stack("more", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
-            v.button_box("hit", "Song options", .Fill, .Fill, more_st, move Msg.OpenTrackMenu(menu_tr_button))
-            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                v.decorative()
-                lucide_more(p.subtle, 17.0, "dots", mut v)
-            }
-        }
-        v.text_box("dur", format_duration(tr.duration_ms / 1000), .Fixed(42.0), .Fixed(18.0), dur_st)
     }
 }
 
@@ -7206,11 +7240,33 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     let raw_h = pl_count.to_f32() * 35.0
     let list_h = if raw_h > 330.0 { 330.0 } else if raw_h < 35.0 { 35.0 } else { raw_h }
+    // Position the card at the pointer (converted from window coords to this overlay's coords)
+    // and flip/clamp it so it stays on screen. Without a recorded pointer (keyboard/opened
+    // programmatically), fall back to the old top-right anchor.
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 1000.0 }
+    let win_h = if s.window_h > 0.0 { s.window_h } else { 700.0 }
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let top_h = 52.0 / ui_sc
+    let overlay_w = if win_w - 16.0 > 1.0 { win_w - 16.0 } else { win_w }
+    let overlay_h = if win_h - top_h - 8.0 > 1.0 { win_h - top_h - 8.0 } else { win_h }
+    let card_w = 286.0
+    let card_h = if s.track_menu_show_playlists {
+        let rows_shown = if pl_count > 9u64 { 9u64 } else { pl_count }
+        100.0 + rows_shown.to_f32() * 35.0 + 24.0
+    } else {
+        212.0
+    }
+    let px_raw = if s.track_menu_has_pos { s.track_menu_x - 8.0 } else { overlay_w - card_w - 18.0 }
+    let py_raw = if s.track_menu_has_pos { s.track_menu_y - top_h } else { 108.0 }
+    let px_flipped = if px_raw + card_w > overlay_w - 8.0 { overlay_w - card_w - 8.0 } else { px_raw }
+    let pad_l = if px_flipped < 8.0 { 8.0 } else { px_flipped }
+    let py_flipped = if py_raw + card_h > overlay_h - 8.0 { overlay_h - card_h - 8.0 } else { py_raw }
+    let pad_t = if py_flipped < 8.0 { 8.0 } else { py_flipped }
     v.stack("trackmenu", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
         v.on_click(.CloseTrackMenu)
         v.decorative()
-        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 0.0, right: 18.0, top: 108.0, bottom: 0.0 } }) { mut v =>
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: pad_l, right: 0.0, top: pad_t, bottom: 0.0 } }) { mut v =>
             v.col("card", ui.Box { w: .Fixed(286.0), h: .Hug, style: card_st, gap: 1.0 }) { mut v =>
                 v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 1.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 4.0, bottom: 6.0 } }) { mut v =>
                     v.text("eyebrow", "SONG OPTIONS", head_st)
