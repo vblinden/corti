@@ -18,5 +18,13 @@ Corti is a lightweight, fast native Spotify client for macOS, designed to stay o
 - In-app updates from GitHub Releases
 
 <p align="center">
-  <img src="assets/screenshot.png" width="720" alt="Corti screenshot">
+  <img src="assets/screenshots/your-library.png" width="720" alt="Your Library">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/for-you.png" width="720" alt="For You mixes">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/playlist.png" width="720" alt="Playlist view with now playing">
 </p>
