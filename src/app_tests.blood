@@ -2708,6 +2708,7 @@ test "settings shows version, update status and manual check controls" {
         let sidebar = settings.child("settingssidebar")
         assert w.slab.v.decl.find(sidebar.child("back")) is .Some(_)
         assert w.slab.v.decl.find(sidebar.child("nav_general")) is .Some(_)
+        assert w.slab.v.decl.find(sidebar.child("nav_player")) is .Some(_)
         assert w.slab.v.decl.find(sidebar.child("nav_ai")) is .Some(_)
         let base = settings.child("settingsscroll").child("settingsbody")
         let general = base.child("generalcard")
@@ -2735,6 +2736,57 @@ test "settings shows version, update status and manual check controls" {
         update(mut st, move Msg.CheckUpdates, mut cmds)
         assert st.update_checking
         assert recorded(rec).update_checks == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "settings player and API tab shows Soloist expiry and API key fields" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert soloist_expiry_text(0u64) == "Unknown"
+        assert soloist_expiry_text(1u64) == "1 day left"
+        assert soloist_expiry_text(12u64) == "12 days left"
+        let st = ready_state()
+        st.tab = Tab.Settings
+        st.config = Config { client_id: "cid", client_secret: "secret", soloist_api_key: "spak_live", soloist_device: "Corti" }
+        st.file_config = st.config.clone()
+        st.soloist_version = "soloist 2.1.1.18"
+        st.soloist_found = true
+        st.soloist_expiry_days = 12
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SettingsTab(2u64), mut cmds)
+        assert st.settings_tab == 2u64
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let settings = ui.key("root").child("shellwrap").child("shell").child("settings")
+        let sidebar = settings.child("settingssidebar")
+        assert w.slab.v.decl.find(sidebar.child("nav_player")) is .Some(_)
+        let base = settings.child("settingsscroll").child("settingsbody")
+        let playercard = base.child("playercard")
+        assert w.slab.v.decl.find(playercard.child("playerstatus").child("status")) is .Some(_)
+        assert w.slab.v.decl.find(playercard.child("expiryrow").child("expiry")) is .Some(_)
+        assert w.slab.v.decl.find(playercard.child("playeractions").child("actions").child("updatesoloist").child("hit")) is .Some(_)
+        let apicard = base.child("apicard")
+        assert w.slab.v.decl.find(apicard.child("clientidrow").child("control").child("settings_client_id")) is .Some(_)
+        assert w.slab.v.decl.find(apicard.child("clientsecretrow").child("control").child("settings_client_secret")) is .Some(_)
+        assert w.slab.v.decl.find(apicard.child("soloistkeyrow").child("control").child("settings_soloist_key")) is .Some(_)
+        assert w.slab.v.decl.find(apicard.child("apiactions").child("savekeys").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("opencodecard").child("opencode").child("manageai").child("hit")) is .Some(_)
+        // Editing and saving from Settings persists the keys and reconfigures the player.
+        let edit_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ClientIdChanged("new-client"), mut edit_cmds)
+        update(mut st, move Msg.ClientSecretChanged("new-secret"), mut edit_cmds)
+        update(mut st, move Msg.SoloistKeyChanged("spak_new"), mut edit_cmds)
+        update(mut st, move Msg.SaveCredentials, mut edit_cmds)
+        let saved = std.sys.Fs.read_text("/home/tester/.config/corti/config") ?? ""
+        assert saved.contains("client_id=new-client")
+        assert saved.contains("client_secret=new-secret")
+        assert saved.contains("soloist_api_key=spak_new")
+        assert recorded(rec).reconfigures == 1u64
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

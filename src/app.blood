@@ -574,7 +574,7 @@ pub struct State {
     pub ai_save_msg: str = ""
     /// Recent AI curation calls (newest first, persisted).
     pub ai_history: Vec<AiCall> = []
-    /// Active Settings section: 0 = General, 1 = AI.
+    /// Active Settings section: 0 = General, 1 = AI, 2 = Player & API keys.
     pub settings_tab: u64 = 0
     /// Open playlist tab to restore when leaving Settings (else History).
     pub settings_return_playlist: Option<u64> = .None
@@ -917,7 +917,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .TabSettings => toggle_settings(mut s)
-        .SettingsTab(tab) => { s.settings_tab = if tab == 1u64 { 1u64 } else { 0u64 } }
+        .SettingsTab(tab) => { s.settings_tab = if tab == 1u64 { 1u64 } else if tab == 2u64 { 2u64 } else { 0u64 } }
         .TabHistory => {
             s.sort_menu_open = false
             if s.tab is .History && s.active_tab is .None {
@@ -5907,6 +5907,13 @@ priv fn draw_playlist_tile(s: State, p: Palette, pl: spotify.Playlist, key: str,
     }
 }
 
+/// Human-readable countdown for the Soloist build expiry (`0` means unknown).
+pub fn soloist_expiry_text(days: u64) -> str {
+    if days == 0u64 { return "Unknown" }
+    if days == 1u64 { return "1 day left" }
+    "${days} days left".clone()
+}
+
 /// Formats a count with thousands separators (e.g. 1234567 -> "1,234,567").
 priv fn format_count(n: u64) -> str {
     let digits = "${n}"
@@ -7670,6 +7677,12 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                 lucide_sliders(if general_active { p.text } else { p.muted }, 16.0, "i", mut v)
                 v.text("label", "General", if general_active { nav_active_tx_st } else { nav_tx_st })
             }
+            let player_active = s.settings_tab == 2u64
+            v.row("nav_player", ui.Box { style: if player_active { nav_active_st } else { nav_st }, w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.SettingsTab(2u64))
+                lucide_play(if player_active { p.text } else { p.muted }, 16.0, "i", mut v)
+                v.text("label", "Player & API", if player_active { nav_active_tx_st } else { nav_tx_st })
+            }
             let ai_active = s.settings_tab == 1u64
             v.row("nav_ai", ui.Box { style: if ai_active { nav_active_st } else { nav_st }, w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.on_click(.SettingsTab(1u64))
@@ -7681,9 +7694,12 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
         v.scroll("settingsscroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 14.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 26.0, bottom: 24.0 } }) { mut v =>
                 let is_ai = s.settings_tab == 1u64
+                let is_player = s.settings_tab == 2u64
                 v.col("settingsheader", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    v.text("title", if is_ai { "AI" } else { "Settings" }, title_st)
-                    v.text("subtitle", if is_ai { "Curate extra For You mixes from your listening with a cheap AI model" } else { "General preferences and app updates" }, subtitle_st)
+                    let page_title = if is_ai { "AI" } else if is_player { "Player & API keys" } else { "Settings" }
+                    let page_sub = if is_ai { "Curate extra For You mixes from your listening with a cheap AI model" } else if is_player { "Soloist player, build expiry and Spotify API credentials" } else { "General preferences and app updates" }
+                    v.text("title", page_title, title_st)
+                    v.text("subtitle", page_sub, subtitle_st)
                 }
                 if is_ai {
                     v.text("section", "AI curator", section_st)
@@ -7773,6 +7789,103 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                     }
                                 }
                             }
+                        }
+                    }
+                } else if is_player {
+                    let expiry_days = s.soloist_expiry_days
+                    let expiry_known = expiry_days > 0u64
+                    let expiry_text = soloist_expiry_text(expiry_days)
+                    let expiry_danger = expiry_known && expiry_days <= 14u64
+                    let expiry_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(if expiry_danger { p.danger } else if !expiry_known { p.muted } else { p.text }) })
+                    let installed = s.soloist_version.len() > 0u64 || s.soloist_found
+                    let player_status = if s.soloist_version.len() > 0u64 { "Installed" } else if s.soloist_found { "Found" } else { "Missing" }
+                    let player_detail = if s.soloist_version.len() > 0u64 {
+                        s.soloist_version.clone()
+                    } else if s.config.soloist_path.len() > 0u64 {
+                        "Configured at ${s.config.soloist_path}"
+                    } else {
+                        "Soloist is not installed yet. Download the official build to start playback."
+                    }
+                    let expiry_detail = if !expiry_known {
+                        if s.soloist_version.len() > 0u64 { "Build expiry was not reported in the Soloist log." } else { "Start Soloist once to read its build expiry." }
+                    } else {
+                        "Soloist builds expire 90 days after release. Update the player before this build expires."
+                    }
+                    let device = local_device_name(s)
+                    let ai_ready = s.config.to_ai_config().is_configured()
+                    v.text("section", "Player", section_st)
+                    v.col("playercard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                        v.row("playerstatus", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Soloist player", row_label_st)
+                                v.text_box("detail", player_detail, .Fill, .Hug, row_desc_st)
+                            }
+                            v.text("status", player_status, if installed { val_st } else { err_st })
+                        }
+                        v.rect("sep_playerstatus", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("expiryrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Build expiry", row_label_st)
+                                v.text_box("detail", expiry_detail, .Fill, .Hug, row_desc_st)
+                            }
+                            v.text("expiry", expiry_text, expiry_st)
+                        }
+                        v.rect("sep_expiry", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("playeractions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Player updates", row_label_st)
+                                v.text_box("detail", "Connected as “${device}”. Download a fresh official Soloist build to renew its 90-day lifetime.", .Fill, .Hug, row_desc_st)
+                            }
+                            v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.decorative()
+                                flat_button_sm(p, "updatesoloist", if installed { "Update Soloist" } else { "Download Soloist" }, Msg.DownloadSoloist, false, mut v)
+                                flat_button_sm(p, "soloistdownloads", "Downloads page", Msg.OpenUrl("https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates"), false, mut v)
+                            }
+                        }
+                    }
+                    v.text("section", "Spotify API keys", section_st)
+                    v.col("apicard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                        v.col("clientidrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.text("label", "Spotify Client ID", row_label_st)
+                            v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.field("settings_client_id", "Client ID", s.config.client_id, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .ClientIdChanged(move text) })
+                            }
+                        }
+                        v.rect("sep_clientid", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.col("clientsecretrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.text("label", "Spotify Client Secret", row_label_st)
+                            v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.field("settings_client_secret", "Client Secret", s.config.client_secret, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .ClientSecretChanged(move text) })
+                            }
+                        }
+                        v.rect("sep_clientsecret", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.col("soloistkeyrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "Soloist API key", row_label_st)
+                                v.text_box("detail", "Required by the Soloist player. Stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
+                            }
+                            v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.field("settings_soloist_key", "Soloist API key (spak_…)", s.config.soloist_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .SoloistKeyChanged(move text) })
+                            }
+                        }
+                        v.rect("sep_apikeys", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
+                        v.row("apiactions", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                            v.row("links", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                v.decorative()
+                                flat_button_sm(p, "spotifydashboard", "Spotify dashboard", Msg.OpenUrl("https://developer.spotify.com/dashboard"), false, mut v)
+                                flat_button_sm(p, "soloistkeylink", "Get Soloist key", Msg.OpenUrl("https://developer.spotify.com/dashboard/soloist"), false, mut v)
+                            }
+                            flat_button_sm(p, "savekeys", "Save API keys", Msg.SaveCredentials, true, mut v)
+                        }
+                    }
+                    v.text("section", "OpenCode AI", section_st)
+                    v.col("opencodecard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                        v.row("opencode", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("label", "OpenCode API key", row_label_st)
+                                v.text_box("detail", if ai_ready { "Configured. Used for optional AI-curated For You mixes." } else { "Not configured. Local For You mixes work without it." }, .Fill, .Hug, row_desc_st)
+                            }
+                            flat_button_sm(p, "manageai", "Manage AI", Msg.SettingsTab(1u64), false, mut v)
                         }
                     }
                 } else {
