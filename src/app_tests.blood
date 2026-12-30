@@ -1917,6 +1917,40 @@ test "playlist header shows icon, description, author and stats without repeatin
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "Liked Songs draws the gradient heart cover in the library and playlist header" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok" })
+        st.playlists = [spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: 1, owner: "You" }]
+        st.tabs = [OpenTab { kind: 1, key: spotify.LIKED_PLAYLIST_ID, title: "Liked Songs", description: "Your saved tracks", owner: "You", track_count: 1, tracks: [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }] }]
+        st.active_tab = .Some(0u64)
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let cover = ui.key("root").child("shellwrap").child("shell").child("plmeta").child("plcover")
+        assert w.slab.v.decl.find(cover.child("base")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("mint")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("violet")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("heartrow")) is .Some(_)
+
+        // Library list tile uses the same cover.
+        st.active_tab = .None
+        st.tab = Tab.Playlists
+        let w2 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        let tile = ui.key("root").child("shellwrap").child("shell").child("plists").index(0u64).child("pic")
+        assert w2.slab.v.decl.find(tile.child("base")) is .Some(_)
+        assert w2.slab.v.decl.find(tile.child("heartrow")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "playlist header shows muted No description placeholder when description is empty" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
