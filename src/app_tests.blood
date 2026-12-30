@@ -3115,6 +3115,70 @@ test "permission notices render a reconnect Spotify button" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "recent searches stay unique, newest first, and capped at ten" {
+    let list: Vec<str> = []
+    list = updated_recent_searches(list, "beach boys")
+    assert list.len() == 1u64 && list[0] == "beach boys"
+    list = updated_recent_searches(list, "daft punk")
+    assert list.len() == 2u64 && list[0] == "daft punk" && list[1] == "beach boys"
+    list = updated_recent_searches(list, "BEACH BOYS")
+    assert list.len() == 2u64 && list[0] == "BEACH BOYS" && list[1] == "daft punk"
+    for i in 0..12u64 { list = updated_recent_searches(list, "query ${i}") }
+    assert list.len() == 10u64
+    assert list[0] == "query 11" && list[9] == "query 2"
+}
+
+test "palette shows recent searches at the top and reruns the selected one" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        update(mut st, move Msg.OpenPalette, mut ui.Cmds.new<Msg>())
+        st.recent_searches = ["beach boys", "daft punk"]
+        let entries = palette_entries(st)
+        assert entries.len() > 2u64
+        assert entries[0].kind == 6u8 && entries[0].label == "beach boys" && entries[0].section == "RECENT SEARCHES"
+        assert entries[1].kind == 6u8 && entries[1].label == "daft punk"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PaletteClick(0u64), mut cmds)
+        assert !st.palette_open
+        assert st.pending_query == "beach boys"
+        assert recorded(rec).search_query == "beach boys"
+        assert st.recent_searches[0] == "beach boys"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "search results show songs first, then playlists and other categories" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.pending_query = "beach boys"
+        st.searching = true
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { generation: 0u64, search_partial: true, tracks: [spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1" }] })
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.searching
+        assert st.tabs.len() == 1u64 && st.tabs[0].key == "beach boys" && !st.tabs[0].loading
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].playlists.len() == 0u64
+        assert st.phase is Phase.Results
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { generation: 0u64,
+                tracks: [spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1" }]
+                playlists: [spotify.Playlist { id: "p1", name: "Beach Boys", uri: "spotify:playlist:p1" }]
+            })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert !st.searching
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].playlists.len() == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "palette search shows a spinner while Spotify search is in flight" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {

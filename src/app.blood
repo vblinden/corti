@@ -148,6 +148,7 @@ pub struct SessionData {
     pub has_active_tab: bool = false
     pub active_tab: u64 = 0
     pub query: str = ""
+    pub recent_searches: Vec<str> = []
     pub tabs: Vec<SessionTab> = []
     pub queue: Vec<SessionTrack> = []
     pub queue_index: u64 = 0
@@ -371,6 +372,8 @@ pub struct State {
     /// never wiped by the per-second tick re-reading the file.
     pub file_config: Config = Config {}
     pub query: str = ""
+    /// Last ten committed search queries, newest first.
+    pub recent_searches: Vec<str> = []
     pub tracks: Vec<spotify.Track> = []
     pub phase: Phase = .Welcome
     pub account: player.AccountState = .NeedsLogin
@@ -2316,7 +2319,7 @@ priv fn publish_now_playing(mut s: State) needs { MediaControl, std.sys.Env } {
 /// HTTP now happen on the worker task, never on the UI thread. `SearchPoll` (and the
 /// 1-second tick as backstop) collects the outcome.
 priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
-    let q = s.query.trim()
+    let q = s.query.trim().clone()
     if q.len() == 0 {
         s.notice = "Type an artist, song, or album to search."
         return
@@ -2331,6 +2334,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
         s.phase = if s.account is .Connecting { .Loading } else { .SignIn }
         return
     }
+    record_recent_search(mut s, q)
     s.tab = .Search
     s.active_tab = .None
     s.pending_query = q.clone()
@@ -2829,6 +2833,56 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             if outcome.generation != s.search_generation {
                 return true
             }
+            // Songs arrive first; show them immediately while playlists/albums/artists load.
+            if outcome.search_partial {
+                if s.search_is_palette {
+                    s.palette_results = clone_tracks(outcome.tracks)
+                    return true
+                }
+                let query = s.pending_query.clone()
+                s.tracks = clone_tracks(outcome.tracks)
+                let tabs = clone_tracks(s.tracks)
+                let empty_pls: Vec<spotify.Playlist> = []
+                let empty_albs: Vec<spotify.Album> = []
+                let empty_ars: Vec<spotify.Artist> = []
+                let tab_idx: Option<u64> = .None
+                for j in 0..s.tabs.len() {
+                    if s.tabs[j].kind == 0u8 && s.tabs[j].key == query { tab_idx = .Some(j); break }
+                }
+                match tab_idx {
+                    .Some(ti) => {
+                        s.tabs[ti].tracks = tabs
+                        s.tabs[ti].playlists = empty_pls
+                        s.tabs[ti].albums = empty_albs
+                        s.tabs[ti].artists = empty_ars
+                        s.tabs[ti].loading = false
+                        s.tabs[ti].error = ""
+                    }
+                    .None => {
+                        s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks: tabs, playlists: empty_pls, albums: empty_albs, artists: empty_ars })
+                        tab_idx = .Some(s.tabs.len() - 1)
+                    }
+                }
+                match tab_idx {
+                    .Some(ti) => refresh_tab_search_hits(mut s, ti),
+                    .None => {}
+                }
+                s.active_tab = tab_idx
+                s.tab = .Search
+                s.phase = Phase.Results
+                s.notice = ""
+                for t in s.tracks {
+                    if t.art_url.len() == 0 { continue }
+                    if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
+                    let queued = false
+                    for job in s.art_outbox {
+                        if job.uri == t.uri { queued = true }
+                    }
+                    if !queued { s.art_pending.push(t.uri.clone()) }
+                }
+                session_save(s)
+                return true
+            }
             s.searching = false
             match outcome.error {
                 .Some(err) => {
@@ -3114,6 +3168,39 @@ pub fn session_path() -> str needs { std.sys.Env } {
     std.path.join(std.path.join(home, ".cache/corti"), "session.json")
 }
 
+/// Copies a list of strings.
+priv fn clone_strings(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list { out.push(item.clone()) }
+    out
+}
+
+/// Returns the recent-search list after adding `query` at the front: deduplicated
+/// case-insensitively, trimmed, newest first, capped at 10.
+pub fn updated_recent_searches(list: Vec<str>, query: str) -> Vec<str> {
+    let q = query.trim()
+    let trimmed = if q.len() > 0u64 { q.clone() } else { "" }
+    let out: Vec<str> = []
+    if trimmed.len() > 0u64 { out.push(trimmed.clone()) }
+    for old in list {
+        if out.len() >= 10u64 { break }
+        let item = old.trim()
+        if item.len() == 0u64 { continue }
+        if trimmed.len() > 0u64 && std.text.lower(item) == std.text.lower(trimmed) { continue }
+        let dup = for had in out {
+            if std.text.lower(had) == std.text.lower(item) { break true }
+        } else { false }
+        if !dup { out.push(item.clone()) }
+    }
+    out
+}
+
+/// Records a committed search query in the recent-searches list.
+priv fn record_recent_search(mut s: State, query: str) {
+    if query.trim().len() == 0u64 { return }
+    s.recent_searches = updated_recent_searches(s.recent_searches, query)
+}
+
 priv fn session_tracks(list: Vec<spotify.Track>) -> Vec<SessionTrack> {
     let out: Vec<SessionTrack> = []
     for t in list {
@@ -3276,6 +3363,7 @@ priv fn session_snapshot(s: State) -> SessionData {
         has_active_tab: has_active
         active_tab: active
         query: s.query.clone()
+        recent_searches: clone_strings(s.recent_searches)
         tabs
         queue: session_tracks(s.queue)
         queue_index: s.queue_index
@@ -3324,6 +3412,9 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         .None => return
     }
     s.query = data.query.clone()
+    let saved_searches: Vec<str> = []
+    for q in data.recent_searches { saved_searches.push(q.clone()) }
+    s.recent_searches = move saved_searches
     s.ui_scale = clamp_scale(data.ui_scale)
     if data.window_w > 0.0 && data.window_h > 0.0 {
         s.window_w = data.window_w
@@ -4838,7 +4929,8 @@ priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Tra
 /// Plays palette song `i` as the start of its result set and opens the matching search tab.
 priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if i >= s.palette_results.len() { return }
-    let query = s.palette_query.trim()
+    let query = s.palette_query.trim().clone()
+    record_recent_search(mut s, query)
     let list = clone_tracks(s.palette_results)
     let pls = clone_playlists(s.palette_playlists)
     let albs = clone_albums(s.palette_albums)
@@ -4899,6 +4991,12 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
                 let ar = s.palette_artists[h.index]
                 out.push(PaletteEntry { kind: 5, index: h.index, label: ar.name.clone(), hint: "Artist", section: "RESULTS" })
             }
+        }
+    }
+    if !has_q {
+        let rn = if s.recent_searches.len() > 10u64 { 10u64 } else { s.recent_searches.len() }
+        for r in 0..rn {
+            out.push(PaletteEntry { kind: 6, index: r, label: s.recent_searches[r].clone(), hint: "Search", section: "RECENT SEARCHES" })
         }
     }
     let acts = palette_actions(s)
@@ -5003,7 +5101,16 @@ priv fn queue_palette_playlist_art(mut s: State) {
 }
 
 priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
-    if kind == 0u8 {
+    if kind != 2u8 && kind != 6u8 && s.palette_query.trim().len() > 0u64 {
+        let searched = s.palette_query.trim().clone()
+        record_recent_search(mut s, searched)
+    }
+    if kind == 6u8 {
+        if index < s.recent_searches.len() {
+            s.palette_query = s.recent_searches[index].clone()
+            submit_palette_search(mut s, mut cmds)
+        }
+    } else if kind == 0u8 {
         palette_play_track(mut s, index, mut cmds)
     } else if kind == 1u8 {
         s.palette_open = false
@@ -5061,8 +5168,9 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
 /// Enter on a search query: close the palette and show the results in a search-results tab,
 /// starting a background search when the inline preview has not landed yet.
 priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
-    let q = s.palette_query.trim()
+    let q = s.palette_query.trim().clone()
     if q.len() == 0 { return }
+    record_recent_search(mut s, q)
     let preview = clone_tracks(s.palette_results)
     let preview_pls = clone_playlists(s.palette_playlists)
     let preview_albs = clone_albums(s.palette_albums)
@@ -5316,6 +5424,11 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 let ar = s.palette_artists[e.index]
                                 let rkey = artist_art_key(ar)
                                 cover_art("art", rkey, ar.id, 28.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
+                            } else if e.kind == 6u8 {
+                                v.row("recenticon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.decorative()
+                                    lucide_history(p.muted, 15.0, "i", mut v)
+                                }
                             } else {
                                 v.row("cmdicon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                                     v.decorative()
