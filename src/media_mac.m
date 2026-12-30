@@ -35,7 +35,8 @@ static NSString *media_string(const uint8_t *p, uint64_t len) {
 }
 
 // Command codes shared with src/media.blood: 1 play, 2 pause, 3 toggle, 4 next, 5 prev, 6 seek.
-uint64_t corti_media_init(void) {
+uint64_t corti_media_init(uint64_t host) {
+    (void)host;
     if (g_media_inited) return 1u;
     g_media_inited = 1;
     MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
@@ -79,7 +80,10 @@ uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
                             const uint8_t *artist, uint64_t artist_len,
                             const uint8_t *album, uint64_t album_len,
                             uint64_t duration_ms, uint64_t position_ms,
-                            uint64_t playing, const uint8_t *art_path, uint64_t art_len) {
+                            uint64_t playing, const uint8_t *art_path, uint64_t art_len,
+                            const uint8_t *art_url, uint64_t art_url_len) {
+    (void)art_url;
+    (void)art_url_len;
     @autoreleasepool {
         NSString *t = media_string(title, title_len);
         NSString *ar = media_string(artist, artist_len);

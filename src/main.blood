@@ -30,7 +30,6 @@ pub fn main() -> u8 {
             provide { player.Player.Engine(cell, engine_rt), SearchWorker.Live(inner) } {
                 let runner = ui.app.Runner.open<Win, Msg>()
                 defer runner.close()
-                let _ = MediaControl.init()
                 let state = boot()
                 let applied_scale = 0u64
                 let main_host = 0u64
@@ -38,9 +37,14 @@ pub fn main() -> u8 {
                 let chrome_applied = false
                 let chrome_key = 0u64
                 let icon_attempted = false
+                let media_inited = false
                 while runner.next(mut state, shell, draw_window, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
                     let host = runner.window_handle(.Main)
                     if host != 0u64 { main_host = host }
+                    if host != 0u64 && !media_inited {
+                        media_inited = true
+                        let _ = MediaControl.init(host)
+                    }
                     if host != 0u64 && on_windows() {
                         if !icon_attempted {
                             icon_attempted = true

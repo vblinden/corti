@@ -5,7 +5,7 @@
 
 <p align="center"><strong>Super pre-alpha.</strong></p>
 
-A minimalist native macOS and Windows Spotify client rewritten in [Blood](https://blood-lang.org), with a fast native UI (Metal on macOS, Direct3D 12 on Windows), Spotify search and playlists, queued playback through Soloist, playlist sorting, disk-cached album art, and macOS Now Playing / media-key support.
+A minimalist native macOS and Windows Spotify client rewritten in [Blood](https://blood-lang.org), with a fast native UI (Metal on macOS, Direct3D 12 on Windows), Spotify search and playlists, queued playback through Soloist, playlist sorting, disk-cached album art, and system media controls (Now Playing / media keys) on macOS and Windows.
 
 The Playlists view includes **For You** mixes built from your Spotify top tracks, recently played tracks, and Corti history. You can optionally connect the **OpenCode API** in Settings (`⌘,`) to curate extra mixes with a cheap AI model.
 
@@ -17,7 +17,7 @@ Corti is intentionally lightweight: on Apple Silicon it idles around **80–100 
 
 Windows 10/11 x64 builds ship as `Corti-windows-x64.zip` beside the macOS `Corti.app.zip` on the GitHub release. Unzip it and run `corti.exe` (`Corti.ico` is included for a desktop shortcut). The Windows build uses `Ctrl` instead of `⌘` for shortcuts, downloads the official Windows x64 Soloist archive from Settings, and can self-update from the titlebar button.
 
-Windows notes: hardware media keys / Now Playing are not wired to the system media controls yet (use Corti's own controls); config and cache live under `%USERPROFILE%\.config\corti\config` and `%USERPROFILE%\.cache\corti`.
+Windows media keys, the volume/media flyout, and Now Playing metadata (title, artist, album, artwork, progress and seek) use the Windows System Media Transport Controls. Config and cache live under `%USERPROFILE%\.config\corti\config` and `%USERPROFILE%\.cache\corti`.
 
 <p align="center">
   <img src="assets/screenshot.png" width="720" alt="Corti screenshot">

@@ -2443,21 +2443,23 @@ priv fn handle_media_keys(mut s: State, mut cmds: ui.Cmds<Msg>) needs { MediaCon
     let _ = apply_media_command(mut s, packed, mut cmds)
 }
 
-/// Publishes the current track to macOS Now Playing (title/artist/album/artwork/progress) so
-/// Control Center, the Lock Screen and media keys stay attached to Corti.
+/// Publishes the current track to the system media controls (macOS Now Playing / Windows SMTC:
+/// title, artist, album, artwork, progress) so media keys and system flyouts stay attached to
+/// Corti.
 priv fn publish_now_playing(mut s: State) needs { MediaControl, std.sys.Env } {
     if s.demo { return }
     let playing = if s.now.state is .Playing { 1u64 } else { 0u64 }
     let art_path = if s.now.uri.len() > 0 && s.now.art_url.len() > 0 {
         art_cache_path(art_cache_dir(), s.now.uri, s.now.art_url)
     } else { "" }
-    let sig = "${s.now.uri}|${s.now.name}|${s.now.artist}|${s.now.album}|${s.now.duration_ms}|${s.now.position_ms}|${playing}|${art_path}"
+    let sig = "${s.now.uri}|${s.now.name}|${s.now.artist}|${s.now.album}|${s.now.duration_ms}|${s.now.position_ms}|${playing}|${art_path}|${s.now.art_url}"
     if sig == s.media_published { return }
     let tb = std.bytes.of_str(s.now.name)
     let arb = std.bytes.of_str(s.now.artist)
     let alb = std.bytes.of_str(s.now.album)
     let apb = std.bytes.of_str(art_path)
-    let _ = MediaControl.update(tb.view_of(), arb.view_of(), alb.view_of(), s.now.duration_ms, s.now.position_ms, playing, apb.view_of())
+    let urlb = std.bytes.of_str(s.now.art_url)
+    let _ = MediaControl.update(tb.view_of(), arb.view_of(), alb.view_of(), s.now.duration_ms, s.now.position_ms, playing, apb.view_of(), urlb.view_of())
     s.media_published = move sig
 }
 
