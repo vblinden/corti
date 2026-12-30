@@ -3226,7 +3226,7 @@ test "palette card keeps a fixed height and results scroll inside it" {
         let card_k = ui.key("root").child("shellwrap").child("palette").child("center").child("card")
         let .Some(c1ix) = w1.slab.shown.find(card_k) else { assert false; return }
         let h1 = w1.slab.shown.presented[c1ix].h
-        assert w1.slab.v.decl.find(card_k.child("palettebody").child("palettelist")) is .Some(_)
+        assert w1.slab.v.decl.find(card_k.child("palettebody").child("palettelist_0")) is .Some(_)
 
         let st2 = ready_state()
         st2.palette_open = true
@@ -3246,7 +3246,7 @@ test "palette card keeps a fixed height and results scroll inside it" {
         let h2 = w2.slab.shown.presented[c2ix].h
         assert (h1 - h2).abs() < 0.01
         assert h1 > 300.0
-        assert w2.slab.v.decl.find(card_k.child("palettebody").child("palettelist")) is .Some(_)
+        assert w2.slab.v.decl.find(card_k.child("palettebody").child("palettelist_0")) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
