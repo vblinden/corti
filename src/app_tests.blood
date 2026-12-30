@@ -55,6 +55,9 @@ priv struct Recorder {
     pub update_checks: u64 = 0
     pub update_installs: u64 = 0
     pub update_install_url: str = ""
+    pub soloist_downloads: u64 = 0
+    pub soloist_download_url: str = ""
+    pub soloist_download_root: str = ""
     pub auth_sets: u64 = 0
     pub auth_refresh: str = ""
     pub device_fetches: u64 = 0
@@ -241,6 +244,14 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.update_installs += 1
             r.update_install_url = url.clone()
+        })
+    }
+
+    fn download_soloist(url: str, root: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.soloist_downloads += 1
+            r.soloist_download_url = url.clone()
+            r.soloist_download_root = root.clone()
         })
     }
 
@@ -2727,7 +2738,7 @@ test "settings shows version, update status and manual check controls" {
         let _ = w2.step_with(st, mut sh2, text2, draw)
         let ai = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
         assert w2.slab.v.decl.find(ai.child("providerrow").child("provider")) is .Some(_)
-        assert w2.slab.v.decl.find(ai.child("keyrow").child("control").child("ai_oc_key")) is .Some(_)
+        assert w2.slab.v.decl.find(ai.child("keyrow").child("control").child("aikeyfield").child("ai_oc_key")) is .Some(_)
         assert w2.slab.v.decl.find(ai.child("actions").child("saveai").child("hit")) is .Some(_)
         // Manual check via the explicit message increments the worker request count.
         st.settings_tab = 0u64
@@ -2772,11 +2783,28 @@ test "settings player and API tab shows Soloist expiry and API key fields" {
         assert w.slab.v.decl.find(playercard.child("playeractions").child("actions").child("updatesoloist").child("hit")) is .Some(_)
         let apicard = base.child("apicard")
         assert w.slab.v.decl.find(apicard.child("clientidrow").child("control").child("settings_client_id")) is .Some(_)
-        assert w.slab.v.decl.find(apicard.child("clientsecretrow").child("control").child("settings_client_secret")) is .Some(_)
-        assert w.slab.v.decl.find(apicard.child("soloistkeyrow").child("control").child("settings_soloist_key")) is .Some(_)
+        // Existing secrets are masked until the eye toggle reveals them.
+        let secret_ctl = apicard.child("clientsecretrow").child("control")
+        assert w.slab.v.decl.find(secret_ctl.child("clientsecretfield").child("masked")) is .Some(_)
+        assert w.slab.v.decl.find(secret_ctl.child("clientsecretfield").child("eye").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(secret_ctl.child("clientsecretfield").child("settings_client_secret")) is .None
+        let soloist_ctl = apicard.child("soloistkeyrow").child("control")
+        assert w.slab.v.decl.find(soloist_ctl.child("soloistkeyfield").child("masked")) is .Some(_)
+        assert w.slab.v.decl.find(soloist_ctl.child("soloistkeyfield").child("eye").child("hit")) is .Some(_)
         assert w.slab.v.decl.find(apicard.child("apiactions").child("savekeys").child("hit")) is .Some(_)
         assert w.slab.v.decl.find(base.child("opencodecard").child("opencode").child("manageai").child("hit")) is .Some(_)
-        // Editing and saving from Settings persists the keys and reconfigures the player.
+        let reveal_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ToggleClientSecret, mut reveal_cmds)
+        update(mut st, move Msg.ToggleSoloistKey, mut reveal_cmds)
+        let w_rev = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w_rev.prefer(.Instant)
+        let sh_rev = ui.FakeShell {}
+        let text_rev = ui.OutlineText {}
+        let _ = w_rev.step_with(st, mut sh_rev, text_rev, draw)
+        let apicard_rev = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("apicard")
+        assert w_rev.slab.v.decl.find(apicard_rev.child("clientsecretrow").child("control").child("clientsecretfield").child("settings_client_secret")) is .Some(_)
+        assert w_rev.slab.v.decl.find(apicard_rev.child("soloistkeyrow").child("control").child("soloistkeyfield").child("settings_soloist_key")) is .Some(_)
+        // Editing and saving from Settings persists the keys, reconfigures the player and re-masks.
         let edit_cmds = ui.Cmds.new<Msg>()
         update(mut st, move Msg.ClientIdChanged("new-client"), mut edit_cmds)
         update(mut st, move Msg.ClientSecretChanged("new-secret"), mut edit_cmds)
@@ -2786,7 +2814,109 @@ test "settings player and API tab shows Soloist expiry and API key fields" {
         assert saved.contains("client_id=new-client")
         assert saved.contains("client_secret=new-secret")
         assert saved.contains("soloist_api_key=spak_new")
+        assert !st.show_client_secret && !st.show_soloist_key
         assert recorded(rec).reconfigures == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "Soloist download runs in the background and activates the new build" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.config = Config { client_id: "id", client_secret: "secret", soloist_api_key: "spak", soloist_device: "Corti" }
+        st.file_config = st.config.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.DownloadSoloist, mut cmds)
+        assert st.soloist_downloading
+        assert st.notice == "Downloading Soloist…"
+        let r = recorded(rec)
+        assert r.soloist_downloads == 1u64
+        assert r.soloist_download_url == soloist_download_url()
+        assert r.soloist_download_root.starts_with(soloist_install_dir())
+        // Ignore a second click while a download is already in flight.
+        let dup_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.DownloadSoloist, mut dup_cmds)
+        assert recorded(rec).soloist_downloads == 1u64
+        // Failure clears the busy state and surfaces the error without touching the config.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 19, update_error: "Soloist download failed. Check your connection and try again." })
+        })
+        let fail_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut fail_cmds)
+        assert !st.soloist_downloading
+        assert st.notice == "Soloist download failed. Check your connection and try again."
+        assert st.config.soloist_path == ""
+        assert recorded(rec).reconfigures == 0u64
+        // Success installs the returned build directory, saves it and restarts the player.
+        let retry_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.DownloadSoloist, mut retry_cmds)
+        assert st.soloist_downloading
+        let root = std.path.join(soloist_install_dir(), "build-123")
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 19, update_root: root.clone() })
+        })
+        let ok_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut ok_cmds)
+        assert !st.soloist_downloading
+        assert st.notice == "Soloist updated."
+        assert st.config.soloist_path == std.path.join(root, soloist_binary_name())
+        assert st.file_config.soloist_path == st.config.soloist_path
+        assert st.soloist_found
+        assert recorded(rec).reconfigures == 1u64
+        let saved = std.sys.Fs.read_text(config_path()) ?? ""
+        assert saved.contains("soloist_path=")
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "expiring Soloist build is updated automatically once per session" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.snapshot.soloist_version = "soloist 2.1.1.18"
+            r.snapshot.soloist_expiry_days = 5
+        })
+        let st = ready_state()
+        st.config = Config { client_id: "id", client_secret: "secret", soloist_api_key: "spak" }
+        st.file_config = st.config.clone()
+        let tick_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Tick, mut tick_cmds)
+        assert st.soloist_downloading
+        assert st.soloist_auto_attempted
+        assert recorded(rec).soloist_downloads == 1u64
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 19, update_error: "Soloist download failed. Check your connection and try again." })
+        })
+        let fail_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut fail_cmds)
+        assert !st.soloist_downloading
+        assert st.notice == "Soloist download failed. Check your connection and try again."
+        // A failed automatic attempt does not loop on subsequent ticks.
+        let tick2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Tick, mut tick2)
+        assert !st.soloist_downloading
+        assert recorded(rec).soloist_downloads == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "boot downloads Soloist automatically when it is missing" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/corti") catch { err => { let _ = err } }
+        std.sys.write_text(config_path(), "client_id=id\nclient_secret=secret\nsoloist_api_key=spak\n") catch { err => { let _ = err } }
+        let st = boot()
+        assert !(st.phase is Phase.Welcome)
+        assert st.soloist_downloading
+        assert st.notice == "Downloading Soloist…"
+        let r = recorded(rec)
+        assert r.soloist_downloads == 1u64
+        assert r.soloist_download_url == soloist_download_url()
+        assert r.soloist_download_root.starts_with(soloist_install_dir())
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
@@ -2821,6 +2951,7 @@ test "settings saves OpenCode AI curator settings" {
         let st = ready_state()
         st.tab = Tab.Settings
         st.settings_tab = 1u64
+        st.config.ai_opencode_api_key = "oc_sk_saved"
         let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -2828,8 +2959,17 @@ test "settings saves OpenCode AI curator settings" {
         let _ = w.step_with(st, mut sh, text, draw)
         let base = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
         assert w.slab.v.decl.find(base.child("providerrow").child("provider")) is .Some(_)
-        assert w.slab.v.decl.find(base.child("keyrow").child("control").child("ai_oc_key")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("keyrow").child("control").child("aikeyfield").child("masked")) is .Some(_)
+        assert w.slab.v.decl.find(base.child("keyrow").child("control").child("aikeyfield").child("ai_oc_key")) is .None
         let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ToggleAiKey, mut cmds)
+        let w2 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.FakeShell {}
+        let text2 = ui.OutlineText {}
+        let _ = w2.step_with(st, mut sh2, text2, draw)
+        let base2 = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("aicard")
+        assert w2.slab.v.decl.find(base2.child("keyrow").child("control").child("aikeyfield").child("ai_oc_key")) is .Some(_)
         update(mut st, move Msg.AiOpencodeKeyChanged("oc_sk_test"), mut cmds)
         update(mut st, move Msg.AiOpencodeModelChanged("gpt-6-luna"), mut cmds)
         update(mut st, move Msg.AiOpencodeBaseChanged("https://opencode.ai/inference/go/openai/v1"), mut cmds)
@@ -2839,6 +2979,7 @@ test "settings saves OpenCode AI curator settings" {
         assert saved.contains("ai_opencode_api_key=oc_sk_test")
         assert saved.contains("ai_opencode_model=gpt-6-luna")
         assert saved.contains("ai_opencode_base_url=https://opencode.ai/inference/go/openai/v1")
+        assert !st.show_ai_key
         assert !saved.contains("ai_api_key")
         assert !saved.contains("ai_account_id")
         assert st.config.to_ai_config().endpoint() == "https://opencode.ai/inference/go/openai/v1/chat/completions"

@@ -83,6 +83,8 @@ pub struct SearchOutcome {
     pub update_url: str = ""
     pub update_page_url: str = ""
     pub update_error: str = ""
+    /// Install directory used by a background Soloist download/update (kind 19 outcomes).
+    pub update_root: str = ""
     /// Available Spotify Connect devices (kind 7 outcomes).
     pub devices: Vec<spotify.Device> = []
     /// Listening data for locally built / AI-curated For You mixes (kind 9 outcomes).
@@ -139,6 +141,8 @@ pub service SearchWorker {
     fn check_update() -> ()
     /// Downloads and prepares a Corti update in the background (kind 16).
     fn install_update(url: str, root: str) -> ()
+    /// Downloads and unpacks the official Soloist player in the background (kind 17).
+    fn download_soloist(url: str, root: str) -> ()
     /// Loads top tracks and recently played tracks for For You mixes.
     fn fetch_for_you(token: str) -> ()
     /// Asks the configured AI curator to turn a prompt into For You mixes.
@@ -448,6 +452,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = upd_tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 16, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, update_url: url.clone(), update_root: root.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn download_soloist(url: str, root: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = upd_tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 17, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, update_url: url.clone(), update_root: root.clone() })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -1059,8 +1076,9 @@ pub fn background_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.s
     }
 }
 
-/// Dedicated background worker for in-app update installation: downloads and prepares the
-/// release archive without blocking the UI thread or the interactive search worker.
+/// Dedicated background worker for in-app update installation (kind 16) and managed Soloist
+/// download/updates (kind 17): downloads and prepares archives without blocking the UI thread
+/// or the interactive search worker.
 pub fn update_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.Shared<SearchInner>) needs { std.sys.Fs, std.sys.Process } {
     let slot = slot_of(inner)
     let alive = true
@@ -1071,6 +1089,15 @@ pub fn update_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let outcome = match run_update_install_in(cmd.update_url, cmd.update_root) {
                     .Ok(_) => SearchOutcome { kind: 18 },
                     .Err(msg) => SearchOutcome { kind: 18, update_error: msg },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 17u64 {
+                let root = cmd.update_root.clone()
+                let ok = run_soloist_download(root)
+                let outcome = if ok {
+                    SearchOutcome { kind: 19, update_root: root }
+                } else {
+                    SearchOutcome { kind: 19, update_root: root, update_error: "Soloist download failed. Check your connection and try again." }
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             }

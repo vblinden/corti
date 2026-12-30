@@ -284,6 +284,9 @@ pub enum Msg {
     AiOpencodeKeyChanged(str)
     AiOpencodeModelChanged(str)
     AiOpencodeBaseChanged(str)
+    ToggleClientSecret
+    ToggleSoloistKey
+    ToggleAiKey
     SaveAiSettings
     ClearAiHistory
     ClosePlaylist
@@ -430,6 +433,12 @@ pub struct State {
     /// Soloist binary believed present (engine version reported, explicit path exists, or
     /// the in-app download just installed it).
     pub soloist_found: bool = false
+    /// Background Soloist download/update is in flight.
+    pub soloist_downloading: bool = false
+    /// Set after one automatic update attempt this session so a failed download does not loop.
+    pub soloist_auto_attempted: bool = false
+    /// Expiry snapshot requested an automatic Soloist update (handled on the next Tick).
+    pub soloist_auto_pending: bool = false
     /// Which top tab is showing.
     pub tab: Tab = .Search
     /// Selected section inside the Playlists (Your Library) view: 0 Playlists, 1 For You.
@@ -572,6 +581,10 @@ pub struct State {
     pub for_you_candidates: Vec<spotify.Track> = []
     pub for_you_prompt: str = ""
     pub ai_save_msg: str = ""
+    /// Secret fields stay masked by default; the eye button toggles visibility.
+    pub show_client_secret: bool = false
+    pub show_soloist_key: bool = false
+    pub show_ai_key: bool = false
     /// Recent AI curation calls (newest first, persisted).
     pub ai_history: Vec<AiCall> = []
     /// Active Settings section: 0 = General, 1 = AI, 2 = Player & API keys.
@@ -604,6 +617,15 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     ensure_active_track_list(mut s)
     ensure_history_track_list(mut s)
     refresh_from_player(mut s)
+    if !s.demo && s.config.is_complete() && !s.soloist_downloading && s.soloist_version.len() == 0u64 {
+        let path = s.config.soloist_path.clone()
+        let path_ok = path.len() > 0u64 && (std.sys.Fs.exists(path) ?? false)
+        let env_path = std.sys.Env.var("CORTI_SOLOIST") ?? ""
+        let env_ok = env_path.len() > 0u64 && (std.sys.Fs.exists(env_path) ?? false)
+        if !path_ok && !env_ok {
+            let _ = start_soloist_download(mut s)
+        }
+    }
     queue_restored_tab_art(mut s)
     let _ = queue_needed_playlist_previews(mut s)
     // A stored user token lets the Playlists tab load right away.
@@ -722,13 +744,24 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             cmds.after(std.time.seconds(1), Msg.Tick)
         }
         .ClientIdChanged(text) => s.config.client_id = move text
-        .ClientSecretChanged(text) => s.config.client_secret = move text
-        .SoloistKeyChanged(text) => s.config.soloist_api_key = move text
+        .ClientSecretChanged(text) => {
+            s.config.client_secret = move text
+            s.show_client_secret = true
+        }
+        .SoloistKeyChanged(text) => {
+            s.config.soloist_api_key = move text
+            s.show_soloist_key = true
+        }
+        .ToggleClientSecret => s.show_client_secret = !s.show_client_secret
+        .ToggleSoloistKey => s.show_soloist_key = !s.show_soloist_key
+        .ToggleAiKey => s.show_ai_key = !s.show_ai_key
         .SaveCredentials => {
             save_credentials(mut s)
             cmds.after(std.time.seconds(1), Msg.Tick)
         }
-        .DownloadSoloist => download_soloist(mut s)
+        .DownloadSoloist => {
+            if start_soloist_download(mut s) { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+        }
         .InstallUpdate => install_update(mut s, mut cmds)
         .CheckUpdates => {
             check_for_updates(mut s, true)
@@ -945,7 +978,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
-        .AiOpencodeKeyChanged(text) => { s.config.ai_opencode_api_key = move text; s.ai_save_msg = "" }
+        .AiOpencodeKeyChanged(text) => { s.config.ai_opencode_api_key = move text; s.ai_save_msg = ""; s.show_ai_key = true }
         .AiOpencodeModelChanged(text) => { s.config.ai_opencode_model = move text; s.ai_save_msg = "" }
         .AiOpencodeBaseChanged(text) => { s.config.ai_opencode_base_url = move text; s.ai_save_msg = "" }
         .SaveAiSettings => {
@@ -1225,9 +1258,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .Tick => {
             reload_config(mut s)
             refresh_from_player(mut s)
+            if s.soloist_auto_pending {
+                s.soloist_auto_pending = false
+                if start_soloist_download(mut s) { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+            }
             maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.update_installing || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.update_installing || s.soloist_downloading || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
             if s.notice.len() == 0u64 {
@@ -1401,6 +1438,10 @@ priv fn refresh_from_player(mut s: State) needs { player.Player, std.sys.Env, st
         err => { set_account_error(mut s, err.message); return }
     }
     apply_snapshot(mut s, snap)
+    // Automatically refresh a Soloist build before its 90-day expiry.
+    if !s.demo && !s.soloist_downloading && !s.soloist_auto_attempted && s.soloist_expiry_days > 0u64 && s.soloist_expiry_days <= SOLOIST_AUTO_UPDATE_DAYS {
+        s.soloist_auto_pending = true
+    }
     maybe_fetch_now_art(mut s)
 }
 
@@ -1923,6 +1964,8 @@ priv fn save_credentials(mut s: State) needs { std.sys.Env, std.sys.Fs, player.P
     if s.demo { return }
     if config_save(s.config) {
         s.file_config = s.config.clone()
+        s.show_client_secret = false
+        s.show_soloist_key = false
         player.Player.reconfigure() catch { err => { let _ = err } }
         s.notice = "Keys saved to ~/.config/corti/config."
     } else {
@@ -1977,6 +2020,8 @@ priv fn open_detached(program: str, move args: Vec<str>) needs { std.sys.Process
 
 const SOLOIST_DOWNLOAD_URL_MAC: str = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
 const SOLOIST_DOWNLOAD_URL_WIN: str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"
+/// Refresh the managed Soloist build automatically once its expiry is this close.
+const SOLOIST_AUTO_UPDATE_DAYS: u64 = 14u64
 
 /// Official Soloist archive for this OS (Apple Silicon macOS tarball, Windows x64 zip).
 priv fn soloist_download_url() -> str {
@@ -2011,9 +2056,15 @@ priv fn open_spotify_app() needs { std.sys.Process } {
     }
 }
 
-/// `~/.cache/corti/soloist-bin`: where the in-app download installs Soloist.
+/// `~/.cache/corti/soloist-bin`: root for in-app Soloist builds.
 priv fn soloist_install_dir() -> str needs { std.sys.Env } {
     corti_cache_path("soloist-bin")
+}
+
+/// Each managed download unpacks into its own directory so an update can replace a running
+/// Soloist (Windows locks running executables, and macOS/Unix keeps the old inode alive).
+priv fn soloist_build_dir(stamp: i64) -> str needs { std.sys.Env } {
+    std.path.join(soloist_install_dir(), "build-${stamp}")
 }
 
 priv fn exit_ok(out: std.sys.Output) -> bool {
@@ -2041,32 +2092,25 @@ priv fn run_soloist_download(dest: str) -> bool needs { std.sys.Fs, std.sys.Proc
     // Windows 10/11 ships bsdtar as tar.exe, which unpacks both `.zip` and `.tar.gz`.
     let tar = std.sys.command(if win { "tar.exe" } else { "/usr/bin/tar" })
     tar.args.push(if win { "-xf" } else { "-xzf" })
-    tar.args.push(archive)
+    tar.args.push(archive.clone())
     tar.args.push("-C")
     tar.args.push(dest.clone())
     tar.timeout_ns = 60_000_000_000u64
     let put = std.sys.Process.run_status(tar) catch { err => { let _ = err; return false } }
     if !exit_ok(put) { return false }
+    std.sys.Fs.remove(archive) catch { err => { let _ = err } }
     std.sys.Fs.exists(std.path.join(dest, soloist_binary_name())) ?? false
 }
 
-/// Wizard Download button: install Soloist if missing, point the config at it, respawn engine.
-priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, player.Player } {
-    if s.demo { return }
-    let dest = soloist_install_dir()
-    let bin = std.path.join(dest, soloist_binary_name())
-    if run_soloist_download(dest) {
-        s.config.soloist_path = bin
-        s.soloist_found = true
-        let saved = config_save(s.config)
-        s.file_config = s.config.clone()
-        player.Player.reconfigure() catch { err => { let _ = err } }
-        s.notice = if saved { "Soloist installed." } else { "Soloist installed, but saving its path to the config failed." }
-    } else {
-        s.notice = "Soloist download failed. Check your connection, or install it manually from the downloads page."
-        return
-    }
-    refresh_from_player(mut s)
+/// Starts the background official-Soloist download/update and returns true when queued.
+/// Used by the wizard/settings buttons and automatic management (missing build or expiry).
+priv fn start_soloist_download(mut s: State) -> bool needs { SearchWorker, std.sys.Env, std.sys.Clock } {
+    if s.demo || s.soloist_downloading { return false }
+    s.soloist_downloading = true
+    s.soloist_auto_attempted = true
+    s.notice = "Downloading Soloist…"
+    SearchWorker.download_soloist(soloist_download_url(), soloist_build_dir(std.time.wall_ns()))
+    true
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2494,7 +2538,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
 /// anything is in flight. A non-blocking shared-slot read, so this never stalls the UI turn.
 /// Drains up to 32 finished worker outcomes per turn (artwork preloads arrive one per
 /// image) and re-arms the timer while anything is still in flight.
-priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
     let processed = 0u64
     let more = true
     while more && processed < 32u64 {
@@ -2505,13 +2549,13 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
         }
     }
     if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
-    if s.update_checking || s.update_installing { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+    if s.update_checking || s.update_installing || s.soloist_downloading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
     if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
     if s.for_you_loading || s.for_you_ai_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
 }
 
 /// Processes one worker outcome (if any) and reports whether one was consumed.
-priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
     match SearchWorker.poll() {
         .Some(outcome) => {
             if outcome.art_uri.len() > 0 {
@@ -2697,6 +2741,23 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     s.update_url = ""
                     s.update_page_url = ""
                     if manual && !(s.tab is .Settings) { s.notice = "Corti ${APP_VERSION} is up to date." }
+                }
+                return true
+            }
+            if outcome.kind == 19u64 {
+                s.soloist_downloading = false
+                if outcome.update_error.len() > 0u64 {
+                    s.notice = outcome.update_error.clone()
+                } else {
+                    let root = if outcome.update_root.len() > 0u64 { outcome.update_root.clone() } else { soloist_install_dir() }
+                    let bin = std.path.join(root, soloist_binary_name())
+                    s.config.soloist_path = bin.clone()
+                    s.soloist_found = true
+                    let saved = config_save(s.config)
+                    if saved { s.file_config = s.config.clone() }
+                    s.notice = if saved { "Soloist updated." } else { "Soloist updated, but saving its path failed." }
+                    player.Player.reconfigure() catch { err => { let _ = err } }
+                    refresh_from_player(mut s)
                 }
                 return true
             }
@@ -4395,6 +4456,7 @@ priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWo
     if s.demo { s.ai_save_msg = "AI settings are disabled in demo mode."; return }
     if config_save(s.config) {
         s.file_config = s.config.clone()
+        s.show_ai_key = false
         s.ai_save_msg = if ai_configured(s) {
             "Saved. OpenCode API will curate extra For You mixes."
         } else {
@@ -6484,6 +6546,23 @@ priv fn lucide_search(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) 
 
 priv fn icon_pt(x: f32, y: f32, s: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * s, y * s) }
 
+/// Lucide `eye` / `eye-off` icon: visibility toggle for secret fields.
+priv fn lucide_eye(tint: ui.Color, size: f32, off: bool, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.cubic_bezier(icon_pt(2.0, 12.0, s), icon_pt(5.8, 6.2, s), icon_pt(10.0, 4.0, s), icon_pt(12.0, 4.0, s), st)
+        c.cubic_bezier(icon_pt(12.0, 4.0, s), icon_pt(14.0, 4.0, s), icon_pt(18.2, 6.2, s), icon_pt(22.0, 12.0, s), st)
+        c.cubic_bezier(icon_pt(22.0, 12.0, s), icon_pt(18.2, 17.8, s), icon_pt(14.0, 20.0, s), icon_pt(12.0, 20.0, s), st)
+        c.cubic_bezier(icon_pt(12.0, 20.0, s), icon_pt(10.0, 20.0, s), icon_pt(5.8, 17.8, s), icon_pt(2.0, 12.0, s), st)
+        c.arc(icon_pt(12.0, 12.0, s), 3.0 * s, 0.0, 6.2831853, st)
+        if off {
+            c.line(icon_pt(3.0, 3.0, s), icon_pt(21.0, 21.0, s), st)
+        }
+    })
+}
+
+
 /// Lucide `list-music` icon: three list lines and a quaver note.
 priv fn lucide_playlist(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
@@ -7455,6 +7534,8 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
     } else if failed && s.account_error.len() > 0 {
         binary_detail.push(s.account_error)
+    } else if s.soloist_downloading {
+        binary_detail.push("Downloading the official Soloist build…")
     } else if s.config.soloist_path.len() > 0 {
         binary_detail.push("Not found at ${s.config.soloist_path}. Download it below or fix the path.")
     } else {
@@ -7566,21 +7647,17 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.row("fid", ui.Box { w: .Fill, h: .Fixed(48.0), style: field_box_st }) { mut v =>
                             v.field("client_id", "Client ID", s.config.client_id, ui.FieldSpec { w: .Fill, h: .Fixed(44.0), style: field_st }, { move text => .ClientIdChanged(move text) })
                         }
-                        v.row("fsecret", ui.Box { w: .Fill, h: .Fixed(48.0), style: field_box_st }) { mut v =>
-                            v.field("client_secret", "Client Secret", s.config.client_secret, ui.FieldSpec { w: .Fill, h: .Fixed(44.0), style: field_st }, { move text => .ClientSecretChanged(move text) })
-                        }
+                        secret_field(p, "fsecret", "client_secret", s.show_client_secret, "Client Secret", s.config.client_secret, Msg.ToggleClientSecret, { move text => .ClientSecretChanged(move text) }, mut v)
                     }
                 }
                 wizard_step_row("step_key", steps.key_done, steps.creds_done && !steps.key_done, "Soloist API key", key_detail, false, if steps.key_done { "" } else { "Get Soloist key" }, .OpenUrl("https://developer.spotify.com/dashboard/soloist"), p, mut v)
                 if show_key_field {
                     v.col("keyfield", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 44.0, right: 0.0, top: 0.0, bottom: 2.0 } }) { mut v =>
                         v.decorative()
-                        v.row("fkey", ui.Box { w: .Fill, h: .Fixed(48.0), style: field_box_st }) { mut v =>
-                            v.field("soloist_key", "Soloist API key (spak_…)", s.config.soloist_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(44.0), style: field_st }, { move text => .SoloistKeyChanged(move text) })
-                        }
+                        secret_field(p, "fkey", "soloist_key", s.show_soloist_key, "Soloist API key (spak_…)", s.config.soloist_api_key, Msg.ToggleSoloistKey, { move text => .SoloistKeyChanged(move text) }, mut v)
                     }
                 }
-                wizard_step_row("step_binary", steps.binary_done, steps.creds_done && steps.key_done && !steps.binary_done, "Soloist player", binary_detail, failed && !steps.binary_done && s.account_error.len() > 0, if steps.binary_done { "" } else { "Download Soloist" }, .DownloadSoloist, p, mut v)
+                wizard_step_row("step_binary", steps.binary_done, steps.creds_done && steps.key_done && !steps.binary_done, "Soloist player", binary_detail, failed && !steps.binary_done && s.account_error.len() > 0, if steps.binary_done || s.soloist_downloading { "" } else { "Download Soloist" }, .DownloadSoloist, p, mut v)
                 wizard_step_row("step_pair", steps.pair_done, steps.binary_done && !steps.pair_done, "Pair in Spotify", pair_detail, pair_danger, if steps.pair_done { "" } else { "Open Spotify app" }, .OpenSpotifyApp, p, mut v)
             }
             v.col("actionsblock", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { top: 2.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
@@ -7621,6 +7698,53 @@ priv fn draw_loading(p: Palette, mut v: ui.View<Msg>) {
         lucide_loader(p.accent, 28.0, "spin", mut v)
         v.text("title", "Loading Spotify connection…", title_st)
         v.text("sub", "Starting Soloist", sub_st)
+    }
+}
+
+/// Masked secret input with an eye toggle. Existing secrets are hidden by default; an empty
+/// field stays editable so a new key can be typed directly. The send callback receives edits.
+priv fn secret_field(p: Palette, key: str, field_key: str, revealed: bool, label: str, value: str, move toggle: Msg, send: |move str| -> Msg, mut v: ui.View<Msg>) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(p.inset)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets { left: 12.0, right: 4.0, top: 0.0, bottom: 0.0 }
+    })
+    let mask_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let inline_field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pressed_bg: .Some(ui.Color.clear())
+        color: .Some(p.text)
+        caret_ink: .Some(p.accent)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        pad: ui.Insets { left: 0.0, right: 0.0, top: 9.0, bottom: 9.0 }
+    })
+    let eye_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 6.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let show_field = revealed || value.len() == 0u64
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 6.0, style: box_st }) { mut v =>
+        if show_field {
+            v.field(field_key, label, value, ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style: inline_field_st }, send)
+        } else {
+            v.text_box("masked", "••••••••••••", .Fill, .Fixed(20.0), mask_st)
+        }
+        v.stack("eye", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+            v.button_box("hit", if show_field { "Hide secret" } else { "Show secret" }, .Fill, .Fill, eye_st, move toggle)
+            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                lucide_eye(if show_field { p.muted } else { p.subtle }, 16.0, !show_field, "i", mut v)
+            }
+        }
     }
 }
 
@@ -7718,7 +7842,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 v.text("label", "API key", row_label_st)
                             }
                             v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                v.field("ai_oc_key", "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .AiOpencodeKeyChanged(move text) })
+                                secret_field(p, "aikeyfield", "ai_oc_key", s.show_ai_key, "OpenCode API key (oc_sk_…)", s.config.ai_opencode_api_key, Msg.ToggleAiKey, { move text => .AiOpencodeKeyChanged(move text) }, mut v)
                             }
                         }
                         v.rect("sep_key", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
@@ -7809,7 +7933,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                     let expiry_detail = if !expiry_known {
                         if s.soloist_version.len() > 0u64 { "Build expiry was not reported in the Soloist log." } else { "Start Soloist once to read its build expiry." }
                     } else {
-                        "Soloist builds expire 90 days after release. Update the player before this build expires."
+                        "Soloist builds expire 90 days after release. Corti updates the player automatically before this build expires."
                     }
                     let device = local_device_name(s)
                     let ai_ready = s.config.to_ai_config().is_configured()
@@ -7838,7 +7962,8 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                             }
                             v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                                 v.decorative()
-                                flat_button_sm(p, "updatesoloist", if installed { "Update Soloist" } else { "Download Soloist" }, Msg.DownloadSoloist, false, mut v)
+                                let soloist_btn = if s.soloist_downloading { "Downloading…" } else if installed { "Update Soloist" } else { "Download Soloist" }
+                                flat_button_sm(p, "updatesoloist", soloist_btn, Msg.DownloadSoloist, false, mut v)
                                 flat_button_sm(p, "soloistdownloads", "Downloads page", Msg.OpenUrl("https://developer.spotify.com/documentation/soloist/reference/downloads-and-updates"), false, mut v)
                             }
                         }
@@ -7855,7 +7980,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.col("clientsecretrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.text("label", "Spotify Client Secret", row_label_st)
                             v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                v.field("settings_client_secret", "Client Secret", s.config.client_secret, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .ClientSecretChanged(move text) })
+                                secret_field(p, "clientsecretfield", "settings_client_secret", s.show_client_secret, "Client Secret", s.config.client_secret, Msg.ToggleClientSecret, { move text => .ClientSecretChanged(move text) }, mut v)
                             }
                         }
                         v.rect("sep_clientsecret", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
@@ -7865,7 +7990,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 v.text_box("detail", "Required by the Soloist player. Stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
                             }
                             v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                v.field("settings_soloist_key", "Soloist API key (spak_…)", s.config.soloist_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(38.0), style: field_st }, { move text => .SoloistKeyChanged(move text) })
+                                secret_field(p, "soloistkeyfield", "settings_soloist_key", s.show_soloist_key, "Soloist API key (spak_…)", s.config.soloist_api_key, Msg.ToggleSoloistKey, { move text => .SoloistKeyChanged(move text) }, mut v)
                             }
                         }
                         v.rect("sep_apikeys", ui.Box { w: .Fill, h: .Fixed(1.0), style: sep_st })
