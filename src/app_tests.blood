@@ -2794,7 +2794,8 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         let text2 = ui.OutlineText {}
         let _ = w2.step_with(st, mut sh2, text2, draw)
         let fylist = ui.key("root").child("shellwrap").child("shell").child("foryouscroll")
-        assert w2.slab.v.decl.find(fylist.child("foryouhead")) is .Some(_)
+        assert w2.slab.v.decl.find(fylist) is .Some(_)
+        assert w2.slab.v.decl.find(fylist.index(2000u64)) is .Some(_)
         assert w2.slab.v.decl.find(ui.key("root").child("shellwrap").child("shell").child("libhead").child("libtop").child("refresh")) is .Some(_)
         update(mut st, move Msg.OpenForYou(0u64), mut cmds)
         assert st.tabs.len() == 1u64

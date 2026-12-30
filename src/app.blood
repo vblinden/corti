@@ -7894,7 +7894,6 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         return
     }
     // Connected: Spotify-style library with Playlists as the main tab and For You as an extra.
-    let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
     let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
     let msg_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 4.0, bottom: 6.0 } })
@@ -7978,15 +7977,16 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
     } else {
         v.scroll("foryouscroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-            v.row("foryouhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
-                v.text("label", "MADE FOR YOU", lab_st)
-                if s.for_you_ai_loading {
+            if s.for_you_ai_loading {
+                v.row("foryoustatus", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
                     v.row("aistatus", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                         v.decorative()
                         lucide_loader(p.accent, 12.0, "spin", mut v)
                         v.text("msg", "Curating AI mixes…", sub_st)
                     }
-                } else if ai_configured(s) {
+                }
+            } else if ai_configured(s) {
+                v.row("foryoustatus", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
                     v.text("mode", "AI + local", sub_st)
                 }
             }
