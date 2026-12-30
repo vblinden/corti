@@ -59,6 +59,8 @@ pub struct SearchOutcome {
     /// Full artist details for artist-page outcomes (kind 12).
     pub artist: Option<spotify.Artist> = .None
     pub user_token: Option<spotify.UserToken> = .None
+    /// Signed-in user's Spotify id from `/v1/me` (for editable-playlist filtering).
+    pub user_id: str = ""
     /// Liked Songs count from `/v1/me/tracks` (0 when unavailable) and its error, e.g. a
     /// 403 "Insufficient client scope" for tokens granted before `user-library-read`.
     pub liked_total: u64 = 0
@@ -840,13 +842,18 @@ priv fn liked_count(token: str) -> (u64, Option<spotify.Error>) needs { http.Cli
 
 /// After an OAuth exchange/refresh: load the playlists and the Liked Songs count.
 priv fn library_outcome(kind: u64, generation: u64, move tok: spotify.UserToken) -> SearchOutcome needs { http.Client } {
+    let me_res: Result<str, spotify.Error> = try spotify.fetch_me_id(tok.access_token)
+    let me_id = match me_res {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
     let pl_result: Result<Vec<spotify.Playlist>, spotify.Error> = try spotify.fetch_playlists(tok.access_token)
     match pl_result {
         .Ok(playlists) => {
             let liked = liked_count(tok.access_token)
-            SearchOutcome { kind, generation, user_token: .Some(tok), playlists, liked_total: liked.0, liked_error: liked.1 }
+            SearchOutcome { kind, generation, user_token: .Some(tok), user_id: me_id, playlists, liked_total: liked.0, liked_error: liked.1 }
         }
-        .Err(_) => SearchOutcome { kind, generation, user_token: .Some(tok) },
+        .Err(_) => SearchOutcome { kind, generation, user_token: .Some(tok), user_id: me_id },
     }
 }
 

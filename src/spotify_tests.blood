@@ -248,18 +248,14 @@ test "track search keeps first artist id and album id" {
 
 test "library and playlist writes use PUT/POST with expected payloads" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_put("/v1/me/tracks", 200u16, "")
+        http.ClientStubCtrl.on_put("/v1/me/library", 200u16, "")
         spotify.add_track_to_liked("tok", "t1")?
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
         assert sent[0].method == http.Method.Put
-        assert sent[0].url == "https://api.spotify.com/v1/me/tracks"
+        assert sent[0].url.contains("/v1/me/library?uris=")
+        assert sent[0].url.contains("t1")
         assert sent[0].headers.get("Authorization") == .Some("Bearer tok")
-        match sent[0].body {
-            .Text { data } => assert data.contains("\"ids\":[\"t1\"]")
-            .Json { data } => assert data.contains("\"ids\":[\"t1\"]")
-            _ => assert false,
-        }
     }
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/playlists/p1/items", 201u16, "")

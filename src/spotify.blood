@@ -294,6 +294,10 @@ pub struct Playlist {
     pub followers: u64 = 0
     /// Playlist cover image URL ("" when Spotify provides none).
     pub image_url: str = ""
+    /// Owner's Spotify user id and whether the playlist is collaborative, used to tell
+    /// which playlists the signed-in user can add songs to.
+    pub owner_id: str = ""
+    pub collaborative: bool = false
 }
 
 /// One album shown in search results.
@@ -424,6 +428,7 @@ pub fn refresh_user_token(client_id: str, refresh_token: str) -> UserToken needs
 
 @derive(std.Json)
 priv struct PlaylistOwner {
+    id: str = ""
     display_name: str = ""
 }
 
@@ -447,6 +452,7 @@ priv struct ApiPlaylist {
     id: str = ""
     name: str = ""
     uri: str = ""
+    collaborative: bool = false
     description: Option<str> = Option.None
     followers: Option<PlaylistFollowers> = Option.None
     images: Vec<ApiImage> = []
@@ -574,7 +580,7 @@ pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails 
             let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
             let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
             let image_url = playlist_image_url(p.images)
-            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url })
+            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
         }
         if count < 50u64 { return out }
         offset += 50u64
@@ -613,7 +619,7 @@ pub fn search_playlists(token: str, query: str) -> Vec<Playlist> needs { http.Cl
                 if p.id.len() > 0 {
                     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
                     let image_url = playlist_image_url(p.images)
-                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url })
+                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
                 }
             }
             .None => {}
@@ -804,7 +810,7 @@ pub fn fetch_playlist_details(token: str, playlist_id: str) -> Playlist needs { 
     let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
     let image_url = playlist_image_url(p.images)
-    Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url }
+    Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative }
 }
 
 @derive(std.Json)
@@ -921,6 +927,24 @@ priv struct LikedPage {
     total: u64 = 0
 }
 
+@derive(std.Json)
+priv struct MeBody {
+    id: str = ""
+}
+
+/// The signed-in user's Spotify user id (`GET /v1/me`).
+pub fn fetch_me_id(token: str) -> str needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.get("https://api.spotify.com/v1/me")
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let body: MeBody = std.json.decode_bytes<MeBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    body.id
+}
+
 /// The number of Liked Songs in `/v1/me/tracks` (needs the `user-library-read` scope).
 pub fn fetch_liked_total(token: str) -> u64 needs { http.Client } fails { Error } {
     let req = http.ClientRequest.get("https://api.spotify.com/v1/me/tracks?limit=1&offset=0")
@@ -934,13 +958,15 @@ pub fn fetch_liked_total(token: str) -> u64 needs { http.Client } fails { Error 
     page.total
 }
 
-/// Adds one track to the signed-in user's Liked Songs (`PUT /me/tracks`).
+/// Adds one track to the signed-in user's Liked Songs (`PUT /me/library?uris=...`, the
+/// February 2026 replacement for the retired `PUT /me/tracks` endpoint).
 pub fn add_track_to_liked(token: str, track_id: str) -> () needs { http.Client } fails { Error } {
-    let req = http.ClientRequest.put("https://api.spotify.com/v1/me/tracks")
+    let uri = if track_id.starts_with("spotify:") { track_id.clone() } else { "spotify:track:${track_id}" }
+    let url: str = "https://api.spotify.com/v1/me/library?uris="
+    std.url.encode_component(mut url, uri)
+    let req = http.ClientRequest.put(url)
     req = req.with_bearer(token) ?? fail Error.Request
     req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_header("Content-Type", "application/json") ?? fail Error.Request
-    req = req.with_text_body("{\"ids\":[\"${track_id}\"]}")
     req = req.with_timeout(timeout())
     req = req.with_max_response_bytes(MAX_BODY_BYTES)
     let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }

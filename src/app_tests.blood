@@ -1183,9 +1183,12 @@ test "song context menu renders actions and the user's playlists" {
     let rec = new_recorder()
     let st = ready_state()
     st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+    st.user_id = "me"
     st.playlists = [
         spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: 1, owner: "You" }
-        spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You" }
+        spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You", owner_id: "me" }
+        spotify.Playlist { id: "p2", name: "Followed", uri: "spotify:playlist:p2", track_count: 5, owner: "Other", owner_id: "other" }
+        spotify.Playlist { id: "p3", name: "Shared", uri: "spotify:playlist:p3", track_count: 5, owner: "Other", owner_id: "other", collaborative: true }
     ]
     st.track_menu_open = true
     st.track_menu_has_pos = true
@@ -1219,6 +1222,8 @@ test "song context menu renders actions and the user's playlists" {
         assert w.slab.v.decl.find(card.child("back")) is .Some(_)
         let pllist = card.child("tmenuplaylists")
         assert w.slab.v.decl.find(pllist.child("pl1")) is .Some(_)
+        assert w.slab.v.decl.find(pllist.child("pl2")) is .None
+        assert w.slab.v.decl.find(pllist.child("pl3")) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

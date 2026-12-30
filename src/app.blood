@@ -416,6 +416,8 @@ pub struct State {
     pub tab: Tab = .Search
     /// User OAuth token (Playlists tab) and the library loaded with it.
     pub user_token: Option<spotify.UserToken> = .None
+    /// Signed-in user's Spotify id (from `/v1/me`), used to show only editable playlists.
+    pub user_id: str = ""
     pub playlists: Vec<spotify.Playlist> = []
     pub playlists_loading: bool = false
     pub playlists_error: str = ""
@@ -2558,9 +2560,10 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         // synthetic first entry whose tracks come from /v1/me/tracks.
                         let list: Vec<spotify.Playlist> = [spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: outcome.liked_total, owner: "You", description: "Your saved tracks" }]
                         for p in outcome.playlists {
-                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone() })
+                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative })
                         }
                         s.playlists = move list
+                        if outcome.user_id.len() > 0u64 { s.user_id = outcome.user_id.clone() }
                     }
                 }
                 if outcome.kind == 4u64 {
@@ -3684,6 +3687,14 @@ pub fn notice_wants_connect(notice: str) -> bool {
     notice.contains("Reconnect Spotify") || notice.contains("Connect Spotify")
 }
 
+/// True when the signed-in user can add songs to this playlist (owned or collaborative).
+pub fn playlist_can_edit(p: spotify.Playlist, user_id: str) -> bool {
+    if p.id == spotify.LIKED_PLAYLIST_ID { return false }
+    if p.collaborative { return true }
+    if user_id.len() == 0u64 || p.owner_id.len() == 0u64 { return true }
+    p.owner_id == user_id
+}
+
 /// Friendly write-permission error text (prompts reconnecting when scopes are missing).
 priv fn mutation_error_message(err: spotify.Error) -> str {
     match err {
@@ -4238,7 +4249,7 @@ priv fn refresh_tab_search_hits(mut s: State, tab_idx: u64) {
 priv fn clone_playlists(list: Vec<spotify.Playlist>) -> Vec<spotify.Playlist> {
     let out: Vec<spotify.Playlist> = []
     for p in list {
-        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone() })
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative })
     }
     out
 }
@@ -7273,6 +7284,8 @@ priv fn track_menu_add_playlist(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>
     close_track_menu(mut s)
     if pl_id == spotify.LIKED_PLAYLIST_ID {
         s.notice = "Use Add to Liked songs for Liked Songs."
+    } else if !playlist_can_edit(s.playlists[index], s.user_id) {
+        s.notice = "You can only add songs to your own playlists."
     } else if s.user_token is .None {
         s.notice = "Connect Spotify in Settings to add songs to playlists."
     } else {
@@ -7322,7 +7335,7 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
     let tr = s.track_menu_track
     let pl_count: u64 = 0u64
     for i in 0..s.playlists.len() {
-        if s.playlists[i].id != spotify.LIKED_PLAYLIST_ID { pl_count += 1u64 }
+        if playlist_can_edit(s.playlists[i], s.user_id) { pl_count += 1u64 }
     }
     let raw_h = pl_count.to_f32() * 35.0
     let list_h = if raw_h > 330.0 { 330.0 } else if raw_h < 35.0 { 35.0 } else { raw_h }
@@ -7379,7 +7392,7 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.scroll("tmenuplaylists", ui.Box { w: .Fill, h: .Fixed(list_h), gap: 1.0 }) { mut v =>
                             for i in 0..s.playlists.len() {
                                 let pl = s.playlists[i]
-                                if pl.id != spotify.LIKED_PLAYLIST_ID {
+                                if playlist_can_edit(pl, s.user_id) {
                                     let hint = if pl.track_count > 0u64 { "${pl.track_count} tracks" } else { "" }
                                     draw_track_menu_row(p, "pl${i}", pl.name, hint, 6u64, i, mut v)
                                 }
