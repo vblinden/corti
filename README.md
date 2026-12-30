@@ -3,7 +3,7 @@
   Corti
 </h1>
 
-Corti is a lightweight, fast native Spotify client for macOS, designed to stay out of your way and use very little memory and CPU.
+Corti is a lightweight, fast native Spotify client for macOS, designed to stay out of your way and use very little memory and CPU — it typically idles around **80–100 MB of RAM**, a fraction of the official desktop app's usage.
 
 ## Features
 
