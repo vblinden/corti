@@ -5717,7 +5717,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let sec_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
-    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(9.0, 7.0) })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
     let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
@@ -5776,7 +5776,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
                     let label = if al.album_type == "compilation" { "Compilation" } else { "Album" }
                     v.row("alb${k}", ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabAlbum(tab_idx, k))
-                        cover_art("art", akey, al.id, 42.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        cover_art("art", akey, al.id, 46.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), title_st)
                             v.text_box("meta", truncate(ameta, 120), .Fill, .Fixed(17.0), row_meta_st)
@@ -5800,7 +5800,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
                     let label = if al.track_count > 3u64 { "EP" } else { "Single" }
                     v.row("sng${k}", ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabAlbum(tab_idx, k))
-                        cover_art("art", akey, al.id, 42.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        cover_art("art", akey, al.id, 46.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), title_st)
                             v.text_box("meta", truncate(ameta, 120), .Fill, .Fixed(17.0), row_meta_st)
@@ -5847,8 +5847,8 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         let track_n = if t.track_count > 0 { t.track_count } else { t.tracks.len() }
         let track_label = if track_n == 1u64 { "1 track" } else { "${track_n} tracks" }
         let stats = if t.followers > 0 { "${track_label} - ${t.followers} followers" } else { track_label }
-        v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 14.0, bottom: 10.0 } }) { mut v =>
-            playlist_badge(p, 50.0, true, "plcover", mut v)
+        v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+            playlist_badge(p, 46.0, true, "plcover", mut v)
             v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 let desc = clean_playlist_description(t.description).replace("\n", " ").trim()
                 if desc.len() > 0 {
@@ -5896,11 +5896,11 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let sort_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
     let filter_box_st = v.style(ui.Style { bg: .Some(p.inset), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.xy(9.0, 1.0) })
     let filter_tx_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 6.0 } })
-    let pl_row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(9.0, 7.0) })
+    let pl_row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
     let pl_title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let pl_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let pl_type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
-    v.row("tabhead", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 8.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+    v.row("tabhead", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
         v.text("label", head_label, lab_st)
         v.row("headright", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             if t.kind == 0u8 && s.searching && t.key == s.pending_query {
@@ -5984,7 +5984,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
                     v.row_ix(1000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabPlaylist(tab_idx, hit.index))
-                        draw_playlist_tile(s, p, pl, "ic", 42.0, false, mut v)
+                        draw_playlist_tile(s, p, pl, "ic", 46.0, false, mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), pl_title_st)
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
@@ -5997,7 +5997,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     let meta = if al.artists.len() > 0u64 { "${al.artists} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
                     v.row_ix(2000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabAlbum(tab_idx, hit.index))
-                        cover_art("art", akey, al.id, 42.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        cover_art("art", akey, al.id, 46.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), pl_title_st)
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
@@ -6009,7 +6009,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     let rkey = artist_art_key(ar)
                     v.row_ix(3000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(move Msg.OpenTabArtist(tab_idx, hit.index))
-                        cover_art("art", rkey, ar.id, 42.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
+                        cover_art("art", rkey, ar.id, 46.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(ar.name, 90), .Fill, .Fixed(21.0), pl_title_st)
                             v.text_box("meta", "Artist", .Fill, .Fixed(17.0), pl_meta_st)
@@ -7202,7 +7202,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
         // Main content pane
         v.scroll("settingsscroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 14.0, pad: ui.Insets { left: 26.0, right: 30.0, top: 28.0, bottom: 24.0 } }) { mut v =>
+            v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 14.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 26.0, bottom: 24.0 } }) { mut v =>
                 let is_ai = s.settings_tab == 1u64
                 v.col("settingsheader", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("title", if is_ai { "AI" } else { "Settings" }, title_st)
@@ -7437,7 +7437,7 @@ priv fn draw_results(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.row("resultshead", ui.Box {
         w: .Fill
         h: .Hug
-        pad: ui.Insets { left: 26.0, right: 26.0, top: 0.0, bottom: 8.0 }
+        pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 }
         align: .Center
         justify: .SpaceBetween
     }) { mut v =>
@@ -7462,7 +7462,7 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
             pressed_bg: .Some(p.pressed)
             corners: .Rounded
             radius: 8.0
-            pad: ui.Insets.xy(9.0, 7.0)
+            pad: ui.Insets.xy(10.0, 7.0)
         })
     } else if selected {
         v.style(ui.Style {
@@ -7471,7 +7471,7 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
             pressed_bg: .Some(p.pressed)
             corners: .Rounded
             radius: 8.0
-            pad: ui.Insets.xy(9.0, 7.0)
+            pad: ui.Insets.xy(10.0, 7.0)
         })
     } else {
         v.style(ui.Style {
@@ -7480,7 +7480,7 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
             pressed_bg: .Some(p.pressed)
             corners: .Rounded
             radius: 8.0
-            pad: ui.Insets.xy(9.0, 7.0)
+            pad: ui.Insets.xy(10.0, 7.0)
         })
     }
     let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(if current { p.accent } else { p.text }) })
@@ -7494,7 +7494,7 @@ priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool,
         v.stack("hit", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.row("content", ui.Box { style: row_st, w: .Fill, h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
                 v.on_click(move msg)
-                cover_art("art", tr.uri, tr.id, 42.0, art, art_loading, mut v)
+                cover_art("art", tr.uri, tr.id, 46.0, art, art_loading, mut v)
                 v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                     v.text_box("title", truncate(tr.name, 120), .Fill, .Fixed(21.0), title_st)
                     v.text_box("meta", truncate(meta, 160), .Fill, .Fixed(17.0), meta_st)
@@ -7869,7 +7869,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         let err_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger) })
         let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
         let label = if s.oauth_pending { "Waiting for browser…" } else { "Connect Spotify" }
-        v.col("plconnect", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 12.0, bottom: 24.0 } }) { mut v =>
+        v.col("plconnect", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 26.0, right: 26.0, top: 12.0, bottom: 24.0 } }) { mut v =>
             v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 600.0, gap: 14.0 }) { mut v =>
                 v.text("h", "Connect your playlists", h_st)
                 v.text_box("lead", "Corti can list your Spotify playlists and play their tracks. One browser approval is needed; add this Redirect URI to your Spotify app (dashboard → your app → Edit settings → Redirect URIs):", .Fill, .Hug, b_st)
@@ -7905,11 +7905,11 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         pressed_bg: .Some(p.pressed)
         corners: .Rounded
         radius: 8.0
-        pad: ui.Insets.xy(10.0, 6.0)
+        pad: ui.Insets.xy(10.0, 7.0)
     })
     let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
-    v.col("libhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 26.0, right: 24.0, top: 8.0, bottom: 10.0 } }) { mut v =>
+    v.col("libhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 } }) { mut v =>
         v.row("libtop", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("title", "Your Library", title_st)
             if s.library_tab == 1u64 {
@@ -7923,7 +7923,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     if s.library_tab == 0u64 {
         v.scroll("plists", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-            v.row("plsection", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 6.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+            v.row("plsection", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
                 v.text("label", "PLAYLISTS", lab_st)
                 if s.playlists_loading {
                     v.row("plspin", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
@@ -7966,7 +7966,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                     } else {
                         "${pl.track_count} tracks - ${pl.owner}"
                     }
-                    v.row_ix(i, ui.Box { style: row_st, h: .Fixed(60.0), align: .Center, gap: 12.0 }) { mut v =>
+                    v.row_ix(i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(.OpenPlaylist(i))
                         draw_playlist_tile(s, p, pl, "pic", 46.0, false, mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -7979,7 +7979,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
     } else {
         v.scroll("foryouscroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-            v.row("foryouhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 6.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+            v.row("foryouhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
                 v.text("label", "MADE FOR YOU", lab_st)
                 if s.for_you_ai_loading {
                     v.row("aistatus", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -8013,9 +8013,9 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                 for i in 0..s.for_you.len() {
                     let mix = s.for_you[i]
                     let meta = "${mix.tracks.len()} tracks - ${mix.description}"
-                    v.row_ix(2000u64 + i, ui.Box { style: row_st, h: .Fixed(60.0), align: .Center, gap: 12.0 }) { mut v =>
+                    v.row_ix(2000u64 + i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(.OpenForYou(i))
-                        for_you_badge(p, 42.0, mix.ai, "pic", mut v)
+                        for_you_badge(p, 46.0, mix.ai, "pic", mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(mix.name, 90), .Fill, .Fixed(21.0), name_st)
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
@@ -8042,7 +8042,7 @@ priv fn draw_history_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
     let playing = s.now.state is .Playing
-    v.row("histhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 26.0, right: 26.0, top: 4.0, bottom: 10.0 } }) { mut v =>
+    v.row("histhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 } }) { mut v =>
         v.text("label", "RECENTLY PLAYED", lab_st)
         v.text("count", "${s.history.len()} tracks", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) }))
     }
