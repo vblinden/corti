@@ -9,11 +9,12 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  macos:
+    name: macOS release
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Blood
         env:
@@ -69,6 +70,16 @@ jobs:
           codesign --force --deep --sign - dist/Corti.app
           ditto -c -k --sequesterRsrc --keepParent dist/Corti.app dist/Corti.app.zip
 
+      - name: Create Corti.dmg
+        run: |
+          set -euo pipefail
+          rm -rf dist/dmg
+          mkdir -p dist/dmg
+          ditto dist/Corti.app dist/dmg/Corti.app
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Corti" -srcfolder dist/dmg -ov -format UDZO dist/Corti.dmg
+          ls -lh dist/Corti.dmg
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -76,27 +87,53 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/Corti.app.zip --clobber
+            gh release upload "$TAG" dist/Corti.app.zip dist/Corti.dmg --clobber
           else
-            gh release create "$TAG" dist/Corti.app.zip --title "Corti $TAG" --generate-notes
+            gh release create "$TAG" dist/Corti.app.zip dist/Corti.dmg --title "Corti $TAG" --generate-notes
           fi
 
-  release-windows:
-    name: Build Windows x64 zip
+  windows:
+    name: Windows release
     runs-on: windows-2025
-    needs: release
+    needs: macos
     timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "No Visual Studio installation with VC.Tools.x86.x64 found."
+          }
+          $devShellDll = Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Import-Module $devShellDll
+          $beforePath = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64" | Out-Null
+          $afterPath = $env:PATH -split ';'
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in $beforePath) { if ($p) { [void]$beforeSet.Add($p) } }
+          foreach ($p in $afterPath) {
+            if ($p -and -not $beforeSet.Contains($p)) {
+              $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir", "UniversalCRTSdkDir", "UCRTVersion")) {
+            $val = [System.Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          Write-Host "MSVC environment ready: $vsPath"
 
       - name: Ensure LLVM (clang + lld-link)
         run: |
