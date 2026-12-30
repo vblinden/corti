@@ -24,10 +24,11 @@ test "update picker prefers the packaged Corti.app.zip asset" {
             UpdateAsset { name: "Corti.app.zip", browser_download_url: "https://example.test/Corti.app.zip" }
         ]
     }
-    assert pick_update_asset(rel) == "https://example.test/Corti.app.zip"
+    assert pick_update_asset_named(rel, UPDATE_ASSET_MACOS) == "https://example.test/Corti.app.zip"
     let fallback = UpdateRelease {
         assets: [UpdateAsset { name: "Corti-macos.zip", browser_download_url: "https://example.test/fallback.zip" }]
     }
+    assert pick_update_asset_named(fallback, UPDATE_ASSET_MACOS) == "https://example.test/fallback.zip"
     assert pick_update_asset(fallback) == "https://example.test/fallback.zip"
 }
 
@@ -66,12 +67,14 @@ test "missing release reports a friendly state instead of raw 404" {
 
 test "GitHub latest release fetches the tag and zip asset" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/repos/vblinden/corti/releases/latest", 200u16, r#"{"tag_name":"v0.3.0","html_url":"https://github.com/vblinden/corti/releases/tag/v0.3.0","assets":[{"name":"Corti.app.zip","browser_download_url":"https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"}]}"#)
+        http.ClientStubCtrl.on_get("/repos/vblinden/corti/releases/latest", 200u16, r#"{"tag_name":"v0.3.0","html_url":"https://github.com/vblinden/corti/releases/tag/v0.3.0","assets":[{"name":"Corti.app.zip","browser_download_url":"https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"},{"name":"Corti-windows-x64.zip","browser_download_url":"https://github.com/vblinden/corti/releases/download/v0.3.0/Corti-windows-x64.zip"}]}"#)
         let res = fetch_latest_release()
         match res {
             .Ok(rel) => {
                 assert rel.tag_name == "v0.3.0"
-                assert pick_update_asset(rel) == "https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"
+                let want = if std.os.target_os() == 2u8 { "https://github.com/vblinden/corti/releases/download/v0.3.0/Corti-windows-x64.zip" } else { "https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip" }
+                assert pick_update_asset(rel) == want
+                assert pick_update_asset_named(rel, UPDATE_ASSET_MACOS) == "https://github.com/vblinden/corti/releases/download/v0.3.0/Corti.app.zip"
             }
             .Err(_) => assert false,
         }

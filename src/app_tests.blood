@@ -2006,8 +2006,8 @@ test "titlebar tabs shrink and truncate titles to fit the window width" {
             OpenTab { kind: 0, key: "d", title: "Long playlist tab four" }
         ]
         let cmds = ui.Cmds.new<Msg>()
-        update(mut st, move Msg.WindowResized(520.0, 700.0), mut cmds)
-        assert std.f32.abs(st.window_w - 520.0) < 0.01
+        update(mut st, move Msg.WindowResized(620.0, 700.0), mut cmds)
+        assert std.f32.abs(st.window_w - 620.0) < 0.01
         assert std.f32.abs(st.window_h - 700.0) < 0.01
         assert st.window_sized
         let widths = tab_widths(st)
