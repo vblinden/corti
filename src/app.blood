@@ -39,6 +39,8 @@ pub struct CachedAiMix {
     pub name: str = ""
     pub description: str = ""
     pub ai: bool = true
+    pub colors: Vec<str> = []
+    pub icon: str = ""
     pub tracks: Vec<SessionTrack> = []
 }
 
@@ -237,6 +239,8 @@ pub struct ForYouMix {
     pub description: str = ""
     pub tracks: Vec<spotify.Track> = []
     pub ai: bool = false
+    pub colors: Vec<str> = []
+    pub icon: str = ""
 }
 
 /// Cached first tracks (for a 2x2 cover collage) of a playlist with no cover image.
@@ -3660,7 +3664,9 @@ priv fn ai_mix_cache_save(s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clo
     let cfg = ai.Config.normalized(s.config.to_ai_config())
     let mixes: Vec<CachedAiMix> = []
     for m in s.for_you_ai {
-        mixes.push(CachedAiMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), ai: m.ai, tracks: session_tracks(m.tracks) })
+        let mut_colors: Vec<str> = []
+        for c in m.colors { mut_colors.push(c.clone()) }
+        mixes.push(CachedAiMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), ai: m.ai, colors: mut_colors, icon: m.icon.clone(), tracks: session_tracks(m.tracks) })
     }
     let cache = AiMixCache { saved_ns: std.time.wall_ns(), provider: ai.PROVIDER_OPENCODE.clone(), model: cfg.model, base_url: cfg.base_url, mixes: move mixes }
     let path = ai_mixes_cache_path()
@@ -3693,7 +3699,9 @@ pub fn apply_ai_cache(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     let mixes: Vec<ForYouMix> = []
     for m in cache.mixes {
         if m.ai {
-            mixes.push(ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: from_session_tracks(m.tracks), ai: true })
+            let saved_colors: Vec<str> = []
+            for c in m.colors { saved_colors.push(c.clone()) }
+            mixes.push(ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: from_session_tracks(m.tracks), ai: true, colors: saved_colors, icon: m.icon.clone() })
         }
     }
     if mixes.len() == 0u64 { return }
@@ -4064,7 +4072,9 @@ priv fn backfill_history_art(mut s: State) {
 }
 
 priv fn clone_for_you_mix(m: ForYouMix) -> ForYouMix {
-    ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: clone_tracks(m.tracks), ai: m.ai }
+    let cols: Vec<str> = []
+    for c in m.colors { cols.push(c.clone()) }
+    ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: clone_tracks(m.tracks), ai: m.ai, colors: cols, icon: m.icon.clone() }
 }
 
 priv fn build_for_you_candidates(short: Vec<spotify.Track>, medium: Vec<spotify.Track>, long: Vec<spotify.Track>, recent: Vec<spotify.Track>, history: Vec<spotify.Track>) -> Vec<spotify.Track> {
@@ -4082,25 +4092,105 @@ pub fn build_for_you_mixes(history: Vec<spotify.Track>, short: Vec<spotify.Track
     let out: Vec<ForYouMix> = []
     let short_u = unique_tracks(short, 30u64)
     if short_u.len() > 0u64 {
-        out.push(ForYouMix { key: "for-you:on-repeat", name: "On Repeat", description: "Your top tracks from the last 4 weeks.", tracks: short_u, ai: false })
+        out.push(ForYouMix { key: "for-you:on-repeat", name: "On Repeat", description: "Your top tracks from the last 4 weeks.", tracks: short_u, ai: false, colors: normalize_mix_colors([], 0u64), icon: "history" })
     }
     let med_u = unique_tracks(medium, 50u64)
     if med_u.len() > 0u64 {
-        out.push(ForYouMix { key: "for-you:top-songs", name: "Your Top Songs", description: "Your top tracks from the last 6 months.", tracks: med_u, ai: false })
+        out.push(ForYouMix { key: "for-you:top-songs", name: "Your Top Songs", description: "Your top tracks from the last 6 months.", tracks: med_u, ai: false, colors: normalize_mix_colors([], 1u64), icon: "star" })
     }
     let long_u = unique_tracks(long, 50u64)
     if long_u.len() > 0u64 {
-        out.push(ForYouMix { key: "for-you:all-time", name: "All-Time Favorites", description: "Your top tracks from the past year.", tracks: long_u, ai: false })
+        out.push(ForYouMix { key: "for-you:all-time", name: "All-Time Favorites", description: "Your top tracks from the past year.", tracks: long_u, ai: false, colors: normalize_mix_colors([], 2u64), icon: "heart" })
     }
     let recent_u = unique_tracks(recent, 50u64)
     if recent_u.len() > 0u64 {
-        out.push(ForYouMix { key: "for-you:recent", name: "Recently Played", description: "Tracks you played recently on Spotify.", tracks: recent_u, ai: false })
+        out.push(ForYouMix { key: "for-you:recent", name: "Recently Played", description: "Tracks you played recently on Spotify.", tracks: recent_u, ai: false, colors: normalize_mix_colors([], 3u64), icon: "play" })
     }
     let hist_u = unique_tracks(history, 50u64)
     if hist_u.len() > 0u64 {
-        out.push(ForYouMix { key: "for-you:history", name: "Corti History", description: "Tracks you played recently in Corti.", tracks: hist_u, ai: false })
+        out.push(ForYouMix { key: "for-you:history", name: "Corti History", description: "Tracks you played recently in Corti.", tracks: hist_u, ai: false, colors: normalize_mix_colors([], 4u64), icon: "sparkles" })
     }
     out
+}
+
+/// Normalizes a `#rrggbb` color string; returns "" when invalid.
+pub fn normalize_hex_color(raw: str) -> str {
+    let t = raw.trim()
+    let hex = if t.starts_with("#") { t[1..].clone() } else { t.clone() }
+    if hex.len() != 6u64 { return "" }
+    for i in 0..6u64 {
+        let b = hex.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return "" }
+    }
+    "#${std.text.lower(hex)}"
+}
+
+/// Fallback three-color palettes for For You mix covers: (top, bottom, accent).
+pub fn fallback_mix_colors(index: u64) -> (str, str, str) {
+    let i = index % 5u64
+    if i == 0u64 { return ("#4b3dd6", "#a7a8f2", "#b8ecdf") }
+    if i == 1u64 { return ("#0f6f7a", "#5fd0bd", "#e2ffd0") }
+    if i == 2u64 { return ("#7b2d6b", "#e38bb8", "#ffe1c4") }
+    if i == 3u64 { return ("#1c4b94", "#78aaf5", "#d8ecff") }
+    ("#8a4a1f", "#e9a76d", "#ffecb8")
+}
+
+/// Validates up to three AI colors, filling missing/invalid slots from the fallback palette.
+pub fn normalize_mix_colors(raw: Vec<str>, fallback_index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in raw {
+        if out.len() >= 3u64 { break }
+        let h = normalize_hex_color(c)
+        if h.len() > 0u64 { out.push(h) }
+    }
+    let (f0, f1, f2) = fallback_mix_colors(fallback_index)
+    if out.len() == 0u64 {
+        out.push(f0)
+        out.push(f1)
+        out.push(f2)
+    } else if out.len() == 1u64 {
+        out.push(f1)
+        out.push(f2)
+    } else if out.len() == 2u64 {
+        out.push(f2)
+    }
+    out
+}
+
+/// Lowercases and validates a mix cover icon name, falling back when unsupported.
+pub fn normalize_mix_icon(raw: str, fallback: str) -> str {
+    let icon = std.text.lower(raw.trim())
+    if icon == "heart" || icon == "sparkles" || icon == "music" || icon == "playlist" || icon == "history" || icon == "play" || icon == "user" || icon == "speaker" || icon == "sliders" || icon == "search" || icon == "star" || icon == "sun" || icon == "zap" || icon == "waves" {
+        icon
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Parses a normalized `#rrggbb` string into a ui.Color with the given alpha.
+pub fn color_from_hex(hex: str, alpha: f32) -> ui.Color {
+    let h = normalize_hex_color(hex)
+    if h.len() != 7u64 { return ui.Color.clear() }
+    let r = hex_digit(h.byte(1)) * 16u32 + hex_digit(h.byte(2))
+    let g = hex_digit(h.byte(3)) * 16u32 + hex_digit(h.byte(4))
+    let b = hex_digit(h.byte(5)) * 16u32 + hex_digit(h.byte(6))
+    ui.Color.from_rgb((r << 16u32) | (g << 8u32) | b, alpha)
+}
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_u32() + 10u32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_u32() + 10u32 }
+    0u32
+}
+
+/// Returns the three cover colors for a mix (validating stored values, hashing the key for
+/// deterministic fallbacks when older cached mixes have none).
+pub fn mix_cover_colors(mix: ForYouMix) -> (str, str, str) {
+    let idx = hash_text(mix.key) % 5u64
+    let cols = normalize_mix_colors(mix.colors, idx)
+    (cols[0].clone(), cols[1].clone(), cols[2].clone())
 }
 
 /// Maps the AI's chosen track ids onto the candidate tracks and makes displayable mixes.
@@ -4126,7 +4216,10 @@ pub fn build_ai_mixes(raw: Vec<ai.Mix>, candidates: Vec<spotify.Track>) -> Vec<F
         let name = truncate(m.name.trim(), 40u64)
         let desc_raw = m.description.trim()
         let desc = if desc_raw.len() > 0u64 { truncate(desc_raw, 100u64) } else { "Curated by AI from your listening." }
-        out.push(ForYouMix { key: "for-you:ai-${out.len()}", name, description: desc, tracks: picked, ai: true })
+        let idx = out.len()
+        let colors = normalize_mix_colors(m.colors, idx)
+        let icon = normalize_mix_icon(m.icon, "sparkles")
+        out.push(ForYouMix { key: "for-you:ai-${idx}", name, description: desc, tracks: picked, ai: true, colors, icon })
     }
     out
 }
@@ -5900,6 +5993,11 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 10.0 } }) { mut v =>
             if t.key == spotify.LIKED_PLAYLIST_ID {
                 liked_songs_cover(p, "plcover", 46.0, mut v)
+            } else if t.key.starts_with("for-you:") {
+                match find_for_you_mix(s, t.key) {
+                    .Some(mix) => for_you_cover(mix, "plcover", 46.0, mut v),
+                    .None => playlist_badge(p, 46.0, true, "plcover", mut v),
+                }
             } else {
                 playlist_badge(p, 46.0, true, "plcover", mut v)
             }
@@ -6639,23 +6737,115 @@ priv fn playlist_badge(p: Palette, side: f32, active: bool, key: str, mut v: ui.
     }
 }
 
-/// Square badge for a For You mix: accent sparkle for AI-curated, muted note for local mixes.
-priv fn for_you_badge(p: Palette, side: f32, is_ai: bool, key: str, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style {
-        bg: .Some(if is_ai { p.accent_soft } else { p.surface })
-        border_w: 1.0
-        border: .Some(if is_ai { p.accent } else { p.line })
-        corners: .Rounded
-        radius: side * 0.24
+/// Lucide `star` icon: 5-point outline.
+priv fn lucide_star(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        let step = 6.2831853 / 10.0
+        for i in 0..10u64 {
+            let a0 = -1.5707963 + i.to_f32() * step
+            let a1 = -1.5707963 + (i + 1u64).to_f32() * step
+            let r0 = if i % 2u64 == 0u64 { 9.0 } else { 4.2 }
+            let r1 = if (i + 1u64) % 2u64 == 0u64 { 9.0 } else { 4.2 }
+            let p0 = icon_pt(12.0 + std.f32.cos(a0) * r0, 12.0 + std.f32.sin(a0) * r0, s)
+            let p1 = icon_pt(12.0 + std.f32.cos(a1) * r1, 12.0 + std.f32.sin(a1) * r1, s)
+            c.line(p0, p1, st)
+        }
     })
-    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v =>
-        v.decorative()
-        if is_ai {
-            lucide_sparkles(p.accent, side * 0.62, "i", mut v)
-        } else {
-            lucide_music(p.muted, side * 0.62, "i", mut v)
+}
+
+/// Lucide `sun` icon: circle plus eight rays.
+priv fn lucide_sun(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.arc(icon_pt(12.0, 12.0, s), 4.2 * s, 0.0, 6.2831853, st)
+        for i in 0..8u64 {
+            let a = i.to_f32() * (6.2831853 / 8.0)
+            let p0 = icon_pt(12.0 + std.f32.cos(a) * 7.0, 12.0 + std.f32.sin(a) * 7.0, s)
+            let p1 = icon_pt(12.0 + std.f32.cos(a) * 10.0, 12.0 + std.f32.sin(a) * 10.0, s)
+            c.line(p0, p1, st)
+        }
+    })
+}
+
+/// Lucide `zap` icon: lightning bolt.
+priv fn lucide_zap(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(13.0, 2.0, s), icon_pt(3.0, 14.0, s), st)
+        c.line(icon_pt(3.0, 14.0, s), icon_pt(12.0, 14.0, s), st)
+        c.line(icon_pt(12.0, 14.0, s), icon_pt(11.0, 22.0, s), st)
+        c.line(icon_pt(11.0, 22.0, s), icon_pt(21.0, 10.0, s), st)
+        c.line(icon_pt(21.0, 10.0, s), icon_pt(12.0, 10.0, s), st)
+        c.line(icon_pt(12.0, 10.0, s), icon_pt(13.0, 2.0, s), st)
+    })
+}
+
+/// Lucide `waves` icon: three wavy lines.
+priv fn lucide_waves(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        for row in 0..3u64 {
+            let y = 7.0 + row.to_f32() * 4.5
+            c.cubic_bezier(icon_pt(2.0, y, s), icon_pt(5.0, y - 2.6, s), icon_pt(7.5, y + 2.6, s), icon_pt(10.5, y, s), st)
+            c.cubic_bezier(icon_pt(10.5, y, s), icon_pt(13.5, y - 2.6, s), icon_pt(16.0, y + 2.6, s), icon_pt(19.0, y, s), st)
+            c.cubic_bezier(icon_pt(19.0, y, s), icon_pt(20.5, y - 1.5, s), icon_pt(21.5, y + 0.8, s), icon_pt(22.0, y, s), st)
+        }
+    })
+}
+
+/// Draws the Lucide icon chosen for a For You mix.
+priv fn draw_mix_icon(name: str, tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    let icon = normalize_mix_icon(name, "sparkles")
+    if icon == "heart" { lucide_heart(tint, size, key, mut v) }
+    else if icon == "music" { lucide_music(tint, size, key, mut v) }
+    else if icon == "playlist" { lucide_playlist(tint, size, key, mut v) }
+    else if icon == "history" { lucide_history(tint, size, key, mut v) }
+    else if icon == "play" { lucide_play(tint, size, key, mut v) }
+    else if icon == "user" { lucide_user(tint, size, key, mut v) }
+    else if icon == "speaker" { lucide_speaker(tint, size, key, mut v) }
+    else if icon == "sliders" { lucide_sliders(tint, size, key, mut v) }
+    else if icon == "search" { lucide_search(tint, size, key, mut v) }
+    else if icon == "star" { lucide_star(tint, size, key, mut v) }
+    else if icon == "sun" { lucide_sun(tint, size, key, mut v) }
+    else if icon == "zap" { lucide_zap(tint, size, key, mut v) }
+    else if icon == "waves" { lucide_waves(tint, size, key, mut v) }
+    else { lucide_sparkles(tint, size, key, mut v) }
+}
+
+/// For You mix cover: three-color layered gradient (chosen by AI for curated mixes) with the
+/// chosen icon on top.
+priv fn for_you_cover(mix: ForYouMix, key: str, side: f32, mut v: ui.View<Msg>) {
+    let (top, bottom, accent) = mix_cover_colors(mix)
+    let c0 = color_from_hex(top, 1.0)
+    let c1 = color_from_hex(bottom, 1.0)
+    let c2_clear = color_from_hex(accent, 0.0)
+    let box_st = v.style(ui.Style { corners: .Rounded, radius: side * 0.24, clip_children: true })
+    let base_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: c0, to: c1, vertical: true, rim_alpha: 0.0 }) })
+    let accent_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: c2_clear, to: color_from_hex(accent, 0.78), vertical: false, rim_alpha: 0.0 }) })
+    let shade_st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(0x000000u32, 0.22), to: ui.Color.from_rgb(0x000000u32, 0.0), vertical: true, rim_alpha: 0.0 }) })
+    let icon = normalize_mix_icon(mix.icon, "sparkles")
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side), style: box_st }) { mut v =>
+        v.rect("base", ui.Box { w: .Fill, h: .Fill, style: base_st })
+        v.rect("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st })
+        v.rect("shade", ui.Box { w: .Fill, h: .Fill, style: shade_st })
+        v.row("iconrow", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            draw_mix_icon(icon, ui.Color.from_rgb(0xffffffu32, 0.97), side * 0.52, "ic", mut v)
         }
     }
+}
+
+/// Finds a For You mix by its tab key (used for its header and titlebar tab cover).
+priv fn find_for_you_mix(s: State, key: str) -> Option<ForYouMix> {
+    for m in s.for_you {
+        if m.key == key { return .Some(clone_for_you_mix(m)) }
+    }
+    .None
 }
 
 /// Muted icon in an inactive tab: search for result tabs, list-music for playlist tabs.
@@ -6846,6 +7036,11 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>)
                 if tb.kind == 1u8 {
                     if tb.key == spotify.LIKED_PLAYLIST_ID {
                         liked_songs_cover(p, "pland", 18.0, mut v)
+                    } else if tb.key.starts_with("for-you:") {
+                        match find_for_you_mix(s, tb.key) {
+                            .Some(mix) => for_you_cover(mix, "pland", 18.0, mut v),
+                            .None => playlist_badge(p, 18.0, active, "pland", mut v),
+                        }
                     } else {
                         playlist_badge(p, 18.0, active, "pland", mut v)
                     }
@@ -8074,7 +8269,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                     let meta = "${mix.tracks.len()} tracks - ${mix.description}"
                     v.row_ix(2000u64 + i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
                         v.on_click(.OpenForYou(i))
-                        for_you_badge(p, 46.0, mix.ai, "pic", mut v)
+                        for_you_cover(mix, "pic", 46.0, mut v)
                         v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             v.text_box("name", truncate(mix.name, 90), .Fill, .Fixed(21.0), name_st)
                             v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)

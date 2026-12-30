@@ -18,6 +18,10 @@ pub struct Mix {
     pub name: str = ""
     pub description: str = ""
     pub track_ids: Vec<str> = []
+    /// Three AI-chosen hex colors for the mix cover (top, bottom, accent).
+    pub colors: Vec<str> = []
+    /// AI-chosen cover icon name (one of the supported Lucide names).
+    pub icon: str = ""
 }
 
 /// Result of one curation call, including token usage and cost when reported.
@@ -120,6 +124,8 @@ priv struct RawMix {
     name: str = ""
     description: str = ""
     track_ids: Vec<str> = []
+    colors: Vec<str> = []
+    icon: str = ""
 }
 
 @derive(std.Json)
@@ -127,7 +133,7 @@ priv struct RawMixList {
     mixes: Vec<RawMix> = []
 }
 
-const SYSTEM_PROMPT: str = "You are Corti's music curator. Create personalized playlist mixes from the listener's Spotify top tracks, recently played tracks and recent Corti play history. Return ONLY valid JSON with this exact shape: {\"mixes\":[{\"name\":\"...\",\"description\":\"...\",\"track_ids\":[\"...\"]}]}. Use only track ids from the candidate list. Create up to 4 distinct mixes of 10-25 tracks each. Names should be 1-4 words; descriptions at most 70 characters. Prefer themed mixes (mood, energy, era, focus, rediscovery) and avoid duplicate tracks within a mix."
+const SYSTEM_PROMPT: str = "You are Corti's music curator. Create personalized playlist mixes from the listener's Spotify top tracks, recently played tracks and recent Corti play history. Return ONLY valid JSON with this exact shape: {\"mixes\":[{\"name\":\"...\",\"description\":\"...\",\"colors\":[\"#rrggbb\",\"#rrggbb\",\"#rrggbb\"],\"icon\":\"sparkles\",\"track_ids\":[\"...\"]}]}. Use only track ids from the candidate list. Create up to 4 distinct mixes of 10-25 tracks each. Names should be 1-4 words; descriptions at most 70 characters. Prefer themed mixes (mood, energy, era, focus, rediscovery) and avoid duplicate tracks within a mix. For each mix choose three harmonious hex colors (top color, bottom color, accent) that fit its mood, and one icon name from this exact list: heart, sparkles, music, playlist, history, play, user, speaker, sliders, search, star, sun, zap, waves."
 
 pub fn Config.normalized(c: Config) -> Config {
     let key = c.api_key.trim().clone()
@@ -289,7 +295,10 @@ pub fn curate(cfg_in: Config, prompt: str) -> Curation needs { http.Client, std.
         if ids.len() == 0u64 { continue }
         let desc_raw = m.description.trim()
         let desc = if desc_raw.len() > 0u64 { desc_raw } else { "Curated by AI from your listening." }
-        out.push(Mix { name: name.clone(), description: desc.clone(), track_ids: ids })
+        let colors: Vec<str> = []
+        for c in m.colors { colors.push(c.trim().clone()) }
+        let icon = m.icon.trim().clone()
+        out.push(Mix { name: name.clone(), description: desc.clone(), track_ids: ids, colors, icon })
     }
     if out.len() == 0u64 { fail .Empty }
     Curation { mixes: out, prompt_tokens, completion_tokens, total_tokens, cost_available, cost_usd, cost_estimated, billing_source, list_cost_available, list_cost_usd, allowance_available, allowance_usd }

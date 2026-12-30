@@ -1471,6 +1471,24 @@ test "song context menu likes, adds to playlists, and navigates to artist and al
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
+test "For You mix cover colors and icons are validated with fallbacks" {
+    assert normalize_hex_color("#AbCdEf") == "#abcdef"
+    assert normalize_hex_color("123456") == "#123456"
+    assert normalize_hex_color("no") == ""
+    let cols = normalize_mix_colors(["#111111", "nope"], 2u64)
+    assert cols.len() == 3u64 && cols[0] == "#111111"
+    let (_, f1, f2) = fallback_mix_colors(2u64)
+    assert cols[1] == f1 && cols[2] == f2
+    assert normalize_mix_icon(" HEART ", "sparkles") == "heart"
+    assert normalize_mix_icon("not-an-icon", "sparkles") == "sparkles"
+    let candidates: Vec<spotify.Track> = [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }]
+    let raw: Vec<ai.Mix> = [ai.Mix { name: "Bad Style", description: "Desc", track_ids: ["t1"], colors: ["nope"], icon: "dragon" }]
+    let mixes = build_ai_mixes(raw, candidates)
+    assert mixes.len() == 1u64
+    assert mixes[0].colors.len() == 3u64
+    assert mixes[0].icon == "sparkles"
+}
+
 test "artist counts and release years format cleanly" {
     assert format_count(0u64) == "0"
     assert format_count(999u64) == "999"
@@ -2827,6 +2845,7 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         assert st.for_you.len() == 5u64
         assert !st.for_you[0].ai
         assert st.for_you[0].name == "On Repeat"
+        assert st.for_you[0].colors.len() == 3u64 && st.for_you[0].icon == "history"
         assert st.for_you[4].key == "for-you:history"
         assert st.for_you_candidates.len() == 5u64
         assert recorded(rec).ai_curations == 0u64
@@ -2855,7 +2874,10 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         let _ = w2.step_with(st, mut sh2, text2, draw)
         let fylist = ui.key("root").child("shellwrap").child("shell").child("foryouscroll")
         assert w2.slab.v.decl.find(fylist) is .Some(_)
-        assert w2.slab.v.decl.find(fylist.index(2000u64)) is .Some(_)
+        let mixrow = fylist.index(2000u64)
+        assert w2.slab.v.decl.find(mixrow) is .Some(_)
+        assert w2.slab.v.decl.find(mixrow.child("pic").child("base")) is .Some(_)
+        assert w2.slab.v.decl.find(mixrow.child("pic").child("iconrow")) is .Some(_)
         assert w2.slab.v.decl.find(ui.key("root").child("shellwrap").child("shell").child("libhead").child("libtop").child("refresh")) is .Some(_)
         update(mut st, move Msg.OpenForYou(0u64), mut cmds)
         assert st.tabs.len() == 1u64
@@ -2913,7 +2935,7 @@ test "OpenCode AI curator uses config, Corti history and keeps local fallback" {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.one_outcome = .Some(SearchOutcome {
                 kind: 10
-                ai_mixes: [ai.Mix { name: "Night Drive", description: "Late-night picks", track_ids: ["t1", "missing", "t2"] }]
+                ai_mixes: [ai.Mix { name: "Night Drive", description: "Late-night picks", track_ids: ["t1", "missing", "t2"], colors: ["#112233", "#445566", "#778899"], icon: "star" }]
                 ai_provider: "opencode"
                 ai_model: "gpt-6-luna"
                 ai_prompt_tokens: 120u64
@@ -2931,6 +2953,8 @@ test "OpenCode AI curator uses config, Corti history and keeps local fallback" {
         assert st.for_you[0].ai
         assert st.for_you[0].name == "Night Drive"
         assert st.for_you[0].tracks.len() == 2u64
+        assert st.for_you[0].colors.len() == 3u64 && st.for_you[0].colors[0] == "#112233"
+        assert st.for_you[0].icon == "star"
         assert !st.for_you[1].ai
         assert st.ai_history.len() == 1u64
         assert st.ai_history[0].ok

@@ -3,12 +3,14 @@ namespace corti
 
 test "OpenCode API curate posts chat completions and parses mixes, usage and cost" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
-        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Late Night\",\"description\":\"Low-key tracks\",\"track_ids\":[\"t1\",\"t2\",\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"cost":0.00412,"opencode":{"billing_source":"balance","list_cost":0.00412}}}"#)
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"mixes\":[{\"name\":\"Late Night\",\"description\":\"Low-key tracks\",\"colors\":[\"\\u0023112233\",\"\\u0023AABBCC\",\"\\u0023DDEEFF\"],\"icon\":\"star\",\"track_ids\":[\"t1\",\"t2\",\"t1\"]}]}"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"cost":0.00412,"opencode":{"billing_source":"balance","list_cost":0.00412}}}"#)
         let cur = ai.curate(ai.Config { api_key: "oc_sk_test" }, "Top tracks:\n- t1 | One | Daft Punk")?
         assert cur.mixes.len() == 1u64
         assert cur.mixes[0].name == "Late Night"
         assert cur.mixes[0].description == "Low-key tracks"
         assert cur.mixes[0].track_ids.len() == 2u64
+        assert cur.mixes[0].colors.len() == 3u64 && cur.mixes[0].colors[0] == "#112233"
+        assert cur.mixes[0].icon == "star"
         assert cur.prompt_tokens == 120u64
         assert cur.completion_tokens == 30u64
         assert cur.total_tokens == 150u64
