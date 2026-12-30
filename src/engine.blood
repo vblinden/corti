@@ -656,10 +656,20 @@ priv fn abort_child(move child: std.sys.IoChild) needs { std.sys.Process } {
     std.sys.IoChild.abort(move child)
 }
 
-priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
     let pid = std.sys.IoChild.pid(child)
     std.sys.Process.kill(pid.to_u64(), 15i32) catch { err => { let _ = err } }
-    std.time.sleep(std.time.millis(80))
+    // Wait for Soloist to actually exit so it releases its data-directory lock before the
+    // next session (reconfigure/update relaunch) runs `setup-api-key` or spawns a new one.
+    let exited: Option<std.sys.Exit> = std.sys.IoChild.wait_within(mut child, 2_500_000_000u64) catch { err => { let _ = err; Option.None } }
+    match exited {
+        .Some(_) => {}
+        .None => {
+            std.sys.Process.kill(pid.to_u64(), 9i32) catch { err => { let _ = err } }
+            let forced: Option<std.sys.Exit> = std.sys.IoChild.wait_within(mut child, 500_000_000u64) catch { err => { let _ = err; Option.None } }
+            let _ = forced
+        }
+    }
     std.sys.IoChild.abort(move child)
 }
 
@@ -1212,6 +1222,52 @@ pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shar
     }
 }
 
+/// Saves the Soloist API key into the Soloist data directory. Retries while the data
+/// directory is briefly locked by a previous Soloist build that is still exiting (for
+/// example right after an in-app update relaunch or engine reconfigure).
+priv fn write_soloist_api_key(soloist_path: str, api_key: str, data_dir: str) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let attempts = 0u64
+    while attempts < 12u64 {
+        let kcmd = std.sys.command(soloist_path)
+        kcmd.args.push("setup-api-key")
+        kcmd.args.push("--data-dir")
+        kcmd.args.push(data_dir.clone())
+        let kchild_res = try std.sys.spawn_stdin(kcmd)
+        let kchild = match kchild_res {
+            .Ok(c) => c
+            .Err(_) => return Result<(), str>.Err("could not run it"),
+        }
+        let key_text = "${api_key.trim()}\n"
+        let key_bytes = std.bytes.of_str(key_text)
+        let wrote = try kchild.write_all(key_bytes)
+        match wrote {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.PipeChild.abort(move kchild)
+                return Result<(), str>.Err("Could not send the key to Soloist.")
+            }
+        }
+        kchild.close_stdin()
+        let kout_res = try kchild.close()
+        let kout = match kout_res {
+            .Ok(o) => o
+            .Err(_) => return Result<(), str>.Err("Soloist closed before saving the key."),
+        }
+        if exit_ok(kout.status) { return Result<(), str>.Ok(()) }
+        let detail = kout.stderr.trim().clone()
+        let lower = std.text.lower(detail)
+        let locked = lower.contains("cannot lock data directory") || lower.contains("resource temporarily unavailable")
+        attempts += 1u64
+        if locked && attempts < 12u64 {
+            std.time.sleep(std.time.millis(300))
+            continue
+        }
+        if detail.len() > 0u64 { return Result<(), str>.Err(detail) }
+        return Result<(), str>.Err("soloist setup-api-key failed")
+    }
+    Result<(), str>.Err("Soloist's data directory is still locked by another Soloist process.")
+}
+
 priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, state: std.sync.Shared<std.sync.Mutex<EngineShared>>) -> SessionEnd needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let cfg = cfg_of(cfg_cell)
     reset_session(state, cfg)
@@ -1256,47 +1312,16 @@ priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<s
     }
 
     if cfg.soloist_api_key.trim().len() > 0 {
-        let kcmd = std.sys.command(cfg.soloist_path)
-        kcmd.args.push("setup-api-key")
-        kcmd.args.push("--data-dir")
-        kcmd.args.push(data_dir.clone())
-        let kchild_res = try std.sys.spawn_stdin(kcmd)
-        let kchild = match kchild_res {
-            .Ok(c) => c
-            .Err(err) => {
-                let _ = err
-                set_fatal(state, missing_msg(cfg.soloist_path, "could not run it"))
+        match write_soloist_api_key(cfg.soloist_path, cfg.soloist_api_key, data_dir) {
+            .Ok(_) => {
+                std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.soloist_key_saved = true })
+            }
+            .Err(msg) => {
+                let text = if msg == "could not run it" { missing_msg(cfg.soloist_path, msg) } else { "Could not save the Soloist API key: ${msg}" }
+                set_fatal(state, text)
                 return SessionEnd.Lost
             }
         }
-        let key_text = "${cfg.soloist_api_key.trim()}\n"
-        let key_bytes = std.bytes.of_str(key_text)
-        let wrote = try kchild.write_all(key_bytes)
-        match wrote {
-            .Ok(_) => {}
-            .Err(_) => {
-                std.sys.PipeChild.abort(move kchild)
-                set_fatal(state, "Could not save the Soloist API key.")
-                return SessionEnd.Lost
-            }
-        }
-        kchild.close_stdin()
-        let kout_res = try kchild.close()
-        let kout = match kout_res {
-            .Ok(o) => o
-            .Err(err) => {
-                let _ = err
-                set_fatal(state, "Could not save the Soloist API key.")
-                return SessionEnd.Lost
-            }
-        }
-        if !exit_ok(kout.status) {
-            let detail = kout.stderr.trim()
-            let msg = if detail.len() > 0 { detail.clone() } else { "soloist setup-api-key failed" }
-            set_fatal(state, "Could not save the Soloist API key: ${msg}")
-            return SessionEnd.Lost
-        }
-        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.soloist_key_saved = true })
     }
 
     let ws_addr_file = std.path.join(data_dir, "ws.addr")

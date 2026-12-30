@@ -53,6 +53,8 @@ priv struct Recorder {
     pub playlist_track_offsets: Vec<u64> = []
     pub playlist_meta_fetches: u64 = 0
     pub update_checks: u64 = 0
+    pub update_installs: u64 = 0
+    pub update_install_url: str = ""
     pub auth_sets: u64 = 0
     pub auth_refresh: str = ""
     pub device_fetches: u64 = 0
@@ -232,6 +234,14 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
 
     fn check_update() -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.update_checks += 1 })
+    }
+
+    fn install_update(url: str, root: str) -> () {
+        let _ = root
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.update_installs += 1
+            r.update_install_url = url.clone()
+        })
     }
 
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> () {
@@ -579,12 +589,12 @@ test "the sign-in card starts login and becomes ready when the account connects"
         let st = sample_state("signin")
         // This fixture drives the real refresh path through the recording player.
         st.demo = false
-        let w = ui.Scene.open<Msg>(512u64, 800.0, 600.0)
+        let w = ui.Scene.open<Msg>(512u64, 800.0, 900.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
-        let login_id = ui.key("root").child("shellwrap").child("shell").child("signin").child("scroll").child("center").child("card").child("actions").child("login").child("hit")
+        let login_id = ui.key("root").child("shellwrap").child("shell").child("signin").child("scroll").child("center").child("card").child("actionsblock").child("actions").child("login").child("hit")
         w.input_with(mut st, ui.Input.Activate { id: login_id }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.phase is Phase.SignIn
         assert st.account is player.AccountState.SigningIn
@@ -2643,6 +2653,40 @@ test "update check outcome surfaces a newer release and palette actions" {
         update(mut st, move Msg.SearchPoll, mut cmds)
         assert st.update_version == ""
         assert st.notice.contains("up to date")
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "clicking update starts a background install and reports the result" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.update_version = "v9.9.9"
+        st.update_url = "https://github.com/vblinden/corti/releases/download/v9.9.9/Corti.app.zip"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.InstallUpdate, mut cmds)
+        assert st.update_installing
+        assert st.notice == "Downloading update…"
+        let r = recorded(rec)
+        assert r.update_installs == 1u64
+        assert r.update_install_url == st.update_url
+        // Failure outcome clears the installing state and surfaces the error.
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 18, update_error: "Update download failed." })
+        })
+        let fail_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut fail_cmds)
+        assert !st.update_installing
+        assert st.notice == "Update download failed."
+        // Success outcome moves to the restart notice.
+        update(mut st, move Msg.InstallUpdate, mut cmds)
+        assert st.update_installing
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 18 })
+        })
+        let ok_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut ok_cmds)
+        assert st.notice == "Installing update and restarting…"
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

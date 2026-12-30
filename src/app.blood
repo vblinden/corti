@@ -1227,7 +1227,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             refresh_from_player(mut s)
             maybe_restore_session(mut s)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.update_installing || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
             if s.notice.len() == 0u64 {
@@ -2257,12 +2257,11 @@ priv fn spawn_detached_checked(program: str, move args: Vec<str>) -> bool needs 
 
 /// macOS update: downloads `Corti.app.zip`, unpacks it and launches a detached helper that
 /// waits for this process to exit, swaps the bundle, and reopens the new version.
-priv fn run_update_install_macos(url: str, exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn run_update_install_macos(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let bundle = match update_bundle_path(exe) {
         .Some(b) => b,
         .None => return Result<str, str>.Err("Updates can only be installed from the packaged Corti.app."),
     }
-    let root = update_dir()
     let zip = std.path.join(root, "Corti.app.zip")
     let extract = std.path.join(root, "extract")
     let fresh = std.path.join(extract, "Corti.app")
@@ -2293,8 +2292,7 @@ priv fn run_update_install_macos(url: str, exe: str) -> Result<str, str> needs {
 
 /// Windows update: downloads `Corti-windows-x64.zip`, unpacks `corti.exe` and launches a
 /// detached PowerShell helper that waits for this process to exit, swaps the exe, and starts it.
-priv fn run_update_install_windows(url: str, exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let root = update_dir()
+priv fn run_update_install_windows(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let pid = std.sys.Process.pid()
     let zip = std.path.join(root, "Corti-windows-x64.zip")
     let extract = std.path.join(root, "extract-${pid}")
@@ -2319,33 +2317,30 @@ priv fn run_update_install_windows(url: str, exe: str) -> Result<str, str> needs
     Result<str, str>.Ok("restarting")
 }
 
-/// Downloads the release archive for this platform, unpacks it and starts the restart helper.
-pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Downloads the release archive for this platform into `root`, unpacks it and starts the
+/// restart helper. Worker-safe (no `std.sys.Env`); callers on the UI thread pass `update_dir()`.
+pub fn run_update_install_in(url: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if url.len() == 0u64 { return Result<str, str>.Err("No update download URL.") }
     let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
     if on_windows() {
-        run_update_install_windows(url, exe)
+        run_update_install_windows(url, exe, root)
     } else {
-        run_update_install_macos(url, exe)
+        run_update_install_macos(url, exe, root)
     }
 }
-priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+
+/// Downloads the release archive for this platform, unpacks it and starts the restart helper.
+pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_update_install_in(url, update_dir())
+}
+priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env } {
     if s.demo || s.update_installing { return }
     if s.update_url.len() == 0u64 { s.notice = "No update download is available yet."; return }
     s.update_installing = true
+    s.update_error = ""
     s.notice = "Downloading update…"
-    match run_update_install(s.update_url) {
-        .Ok(_) => {
-            s.notice = "Installing update and restarting…"
-            session_save(s)
-            cmds.quit()
-        }
-        .Err(msg) => {
-            s.update_installing = false
-            s.update_error = msg.clone()
-            s.notice = msg
-        }
-    }
+    SearchWorker.install_update(s.update_url, update_dir())
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
 }
 
 /// Which onboarding steps are done, from config + last engine snapshot.
@@ -2510,7 +2505,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
         }
     }
     if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
-    if s.update_checking { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+    if s.update_checking || s.update_installing { cmds.after(std.time.millis(150), Msg.SearchPoll) }
     if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
     if s.for_you_loading || s.for_you_ai_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
 }
@@ -2702,6 +2697,18 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     s.update_url = ""
                     s.update_page_url = ""
                     if manual && !(s.tab is .Settings) { s.notice = "Corti ${APP_VERSION} is up to date." }
+                }
+                return true
+            }
+            if outcome.kind == 18u64 {
+                if outcome.update_error.len() > 0u64 {
+                    s.update_installing = false
+                    s.update_error = outcome.update_error.clone()
+                    s.notice = outcome.update_error.clone()
+                } else {
+                    s.notice = "Installing update and restarting…"
+                    session_save(s)
+                    cmds.quit()
                 }
                 return true
             }
@@ -7361,34 +7368,49 @@ priv fn card_style(p: Palette, mut v: ui.View<Msg>) -> ui.StyleId {
     })
 }
 
-/// One onboarding step row: status icon, title + detail, and an optional action button.
+/// One onboarding step row: inset panel with status icon, title + detail, and an optional
+/// action button.
 priv fn wizard_step_row(key: str, done: bool, current: bool, title: str, detail: str, detail_danger: bool, button_label: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
-    let tint = if done || current { p.accent } else { p.muted }
-    let bubble_st = v.style(ui.Style { bg: .Some(if done { p.accent_soft } else { p.surface }), border_w: 1.0, border: .Some(p.line), corners: .Capsule, radius: 13.0 })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(if done || current { p.text } else { p.muted }) })
-    let detail_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(if detail_danger { p.danger } else { p.muted }) })
-    let btn_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.line), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 8.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
-    let btn_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 11.0, align: .Start }) { mut v =>
-        v.stack("badge", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+    let tint = if done || current { p.accent } else { p.subtle }
+    let row_st = v.style(ui.Style {
+        bg: .Some(if current { p.bg } else { p.bg.with_alpha(0.58) })
+        border_w: 1.0
+        border: .Some(if current { p.accent.with_alpha(0.45) } else { p.line.with_alpha(0.72) })
+        corners: .Rounded
+        radius: 12.0
+        pad: ui.Insets { left: 14.0, right: 14.0, top: 12.0, bottom: 12.0 }
+    })
+    let bubble_st = v.style(ui.Style {
+        bg: .Some(if done { p.accent_soft } else if current { p.accent.with_alpha(0.14) } else { p.surface })
+        border_w: 1.0
+        border: .Some(if done || current { p.accent.with_alpha(0.45) } else { p.line.with_alpha(0.7) })
+        corners: .Capsule
+        radius: 15.0
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(if done || current { p.text } else { p.muted }) })
+    let detail_st = v.style(ui.Style { font: ui.Font.sized(12.8, ui.FACE_REGULAR), color: .Some(if detail_danger { p.danger } else if done || current { p.muted } else { p.subtle }) })
+    let btn_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.line), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 9.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let btn_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, style: row_st }) { mut v =>
+        v.stack("badge", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
             v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: bubble_st })
             v.row("icrow", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.decorative()
                 if done {
-                    lucide_circle_check(tint, 15.0, "i", mut v)
+                    lucide_circle_check(tint, 17.0, "i", mut v)
                 } else if current {
-                    lucide_circle_dot(tint, 15.0, "i", mut v)
+                    lucide_circle_dot(tint, 17.0, "i", mut v)
                 } else {
-                    lucide_circle(tint, 15.0, "i", mut v)
+                    lucide_circle(tint, 17.0, "i", mut v)
                 }
             }
         }
-        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             v.text("title", title, title_st)
             v.text_box("detail", detail, .Fill, .Hug, detail_st)
         }
-        if button_label.len() > 0 {
-            v.stack("btn", ui.Box { w: .Fixed(150.0), h: .Fixed(34.0) }) { mut v =>
+        if button_label.len() > 0u64 {
+            v.stack("btn", ui.Box { w: .Fixed(164.0), h: .Fixed(36.0) }) { mut v =>
                 v.button_box("hit", button_label, .Fill, .Fill, btn_st, move msg)
                 v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     v.decorative()
@@ -7403,7 +7425,6 @@ priv fn wizard_step_row(key: str, done: bool, current: bool, title: str, detail:
 /// app credentials, Soloist key, Soloist player, Spotify pairing — advancing as the user
 /// fixes things in Corti or in `~/.config/corti/config` (re-read on every tick).
 priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let card_st = card_style(p, mut v)
     let steps = wizard_steps(s)
     let welcome = s.phase is .Welcome
     let page = if welcome { "welcome" } else { "signin" }
@@ -7458,83 +7479,127 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     let show_creds_fields = !steps.creds_done || unsaved
     let show_key_field = (s.config.soloist_api_key.len() == 0 && !s.soloist_key_saved) || s.config.soloist_api_key != s.file_config.soloist_api_key
     let show_save = show_creds_fields || show_key_field
-    let h_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let done_count = (if steps.creds_done { 1u64 } else { 0u64 }) + (if steps.key_done { 1u64 } else { 0u64 }) + (if steps.binary_done { 1u64 } else { 0u64 }) + (if steps.pair_done { 1u64 } else { 0u64 })
+    let progress_label = if done_count >= 4u64 { "All set" } else { "${done_count} of 4 done" }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.line.with_alpha(0.9))
+        corners: .Rounded
+        radius: 16.0
+        pad: ui.Insets.all(26.0)
+    })
+    let h_st = v.style(ui.Style { font: ui.Font.sized(23.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let badge_st = v.style(ui.Style { bg: .Some(p.accent_soft), corners: .Capsule })
+    let pill_st = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line.with_alpha(0.75)), corners: .Capsule, pad: ui.Insets.xy(12.0, 6.0) })
+    let pill_tx = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(if done_count >= 4u64 { p.accent } else { p.muted }) })
+    let leadbox_st = v.style(ui.Style {
+        bg: .Some(p.bg.with_alpha(0.72))
+        border_w: 1.0
+        border: .Some(p.line.with_alpha(0.65))
+        corners: .Rounded
+        radius: 12.0
+        pad: ui.Insets { left: 14.0, right: 14.0, top: 11.0, bottom: 11.0 }
+    })
+    let lead_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     let btn_st = v.style(ui.Style {
         bg: .Some(if signing_in { p.inset } else { p.accent })
         hover_bg: .Some(if signing_in { p.inset } else { p.accent_hover })
         pressed_bg: .Some(if signing_in { p.inset } else { p.accent_pressed })
         color: .Some(if signing_in { p.muted } else { p.on_accent })
         corners: .Rounded
-        radius: 8.0
+        radius: 10.0
         pad: ui.Insets.zero()
         font: ui.Font.sized(0.0, 0u8)
     })
     let btn_tx = v.style(ui.Style {
-        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
         color: .Some(if signing_in { p.muted } else { p.on_accent })
     })
-    let save_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.line), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 8.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let save_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.pressed), pressed_bg: .Some(p.line), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 10.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
     let save_tx = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.text) })
-    let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
-    let field_box_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 2.0) })
-    let field_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: 0.0, right: 0.0, top: 11.0, bottom: 11.0 } })
-    v.col(page, ui.Box { h: .Fill, w: .Fill, pad: ui.Insets { left: 24.0, right: 24.0, top: 12.0, bottom: 18.0 } }) { mut v =>
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let field_box_st = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line.with_alpha(0.75)), corners: .Rounded, radius: 9.0, pad: ui.Insets.xy(12.0, 2.0) })
+    let field_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(13.5, ui.FACE_REGULAR), pad: ui.Insets { left: 0.0, right: 0.0, top: 12.0, bottom: 12.0 } })
+    v.col(page, ui.Box { h: .Fill, w: .Fill, pad: ui.Insets { left: 28.0, right: 28.0, top: 16.0, bottom: 20.0 } }) { mut v =>
       v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("center", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: 16.0, bottom: 16.0 } }) { mut v =>
-        v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 640.0, gap: 14.0 }) { mut v =>
-            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                v.stack("badge", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0) }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { top: 8.0, bottom: 16.0 } }) { mut v =>
+          v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 720.0, gap: 16.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                v.stack("badge", ui.Box { w: .Fixed(48.0), h: .Fixed(48.0) }) { mut v =>
                     v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
                     v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         v.decorative()
-                        lucide_user(p.accent, 20.0, "i", mut v)
+                        lucide_user(p.accent, 22.0, "i", mut v)
                     }
                 }
-                v.col("headtxt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.col("headtxt", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     v.text("h", heading, h_st)
-                    v.text("sub", sub, b_st)
+                    v.text("sub", sub, sub_st)
+                }
+                v.row("progress", ui.Box { w: .Hug, h: .Hug, style: pill_st }) { mut v =>
+                    v.text("label", progress_label, pill_tx)
                 }
             }
-            v.text("lead", lead, b_st)
-            wizard_step_row("step_creds", steps.creds_done, !steps.creds_done, "Spotify app credentials", creds_detail, false, if steps.creds_done { "" } else { "Open dashboard" }, .OpenUrl("https://developer.spotify.com/dashboard"), p, mut v)
-            if show_creds_fields {
-                v.row("fid", ui.Box { w: .Fill, h: .Fixed(44.0), style: field_box_st }) { mut v =>
-                    v.field("client_id", "Client ID", s.config.client_id, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: field_st }, { move text => .ClientIdChanged(move text) })
+            v.row("leadbox", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 10.0, style: leadbox_st }) { mut v =>
+                v.stack("leadicon", ui.Box { w: .Fixed(18.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    lucide_sparkles(p.accent, 15.0, "li", mut v)
                 }
-                v.row("fsecret", ui.Box { w: .Fill, h: .Fixed(44.0), style: field_box_st }) { mut v =>
-                    v.field("client_secret", "Client Secret", s.config.client_secret, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: field_st }, { move text => .ClientSecretChanged(move text) })
-                }
+                v.text_box("lead", lead, .Fill, .Hug, lead_st)
             }
-            wizard_step_row("step_key", steps.key_done, steps.creds_done && !steps.key_done, "Soloist API key", key_detail, false, if steps.key_done { "" } else { "Get Soloist key" }, .OpenUrl("https://developer.spotify.com/dashboard/soloist"), p, mut v)
-            if show_key_field {
-                v.row("fkey", ui.Box { w: .Fill, h: .Fixed(44.0), style: field_box_st }) { mut v =>
-                    v.field("soloist_key", "Soloist API key (spak_…)", s.config.soloist_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: field_st }, { move text => .SoloistKeyChanged(move text) })
-                }
-            }
-            wizard_step_row("step_binary", steps.binary_done, steps.creds_done && steps.key_done && !steps.binary_done, "Soloist player", binary_detail, failed && !steps.binary_done && s.account_error.len() > 0, if steps.binary_done { "" } else { "Download Soloist" }, .DownloadSoloist, p, mut v)
-            wizard_step_row("step_pair", steps.pair_done, steps.binary_done && !steps.pair_done, "Pair in Spotify", pair_detail, pair_danger, if steps.pair_done { "" } else { "Open Spotify app" }, .OpenSpotifyApp, p, mut v)
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
-                v.stack("login", ui.Box { w: .Fixed(210.0), h: .Fixed(44.0) }) { mut v =>
-                    v.button_box("hit", label, .Fill, .Fill, btn_st, .Login)
-                    v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("steps", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.decorative()
+                wizard_step_row("step_creds", steps.creds_done, !steps.creds_done, "Spotify app credentials", creds_detail, false, if steps.creds_done { "" } else { "Open dashboard" }, .OpenUrl("https://developer.spotify.com/dashboard"), p, mut v)
+                if show_creds_fields {
+                    v.col("credfields", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 44.0, right: 0.0, top: 0.0, bottom: 2.0 } }) { mut v =>
                         v.decorative()
-                        v.text("label", label, btn_tx)
+                        v.row("fid", ui.Box { w: .Fill, h: .Fixed(48.0), style: field_box_st }) { mut v =>
+                            v.field("client_id", "Client ID", s.config.client_id, ui.FieldSpec { w: .Fill, h: .Fixed(44.0), style: field_st }, { move text => .ClientIdChanged(move text) })
+                        }
+                        v.row("fsecret", ui.Box { w: .Fill, h: .Fixed(48.0), style: field_box_st }) { mut v =>
+                            v.field("client_secret", "Client Secret", s.config.client_secret, ui.FieldSpec { w: .Fill, h: .Fixed(44.0), style: field_st }, { move text => .ClientSecretChanged(move text) })
+                        }
                     }
                 }
-                if show_save {
-                    v.stack("save", ui.Box { w: .Fixed(150.0), h: .Fixed(44.0) }) { mut v =>
-                        v.button_box("hit", "Save keys", .Fill, .Fill, save_st, .SaveCredentials)
+                wizard_step_row("step_key", steps.key_done, steps.creds_done && !steps.key_done, "Soloist API key", key_detail, false, if steps.key_done { "" } else { "Get Soloist key" }, .OpenUrl("https://developer.spotify.com/dashboard/soloist"), p, mut v)
+                if show_key_field {
+                    v.col("keyfield", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 44.0, right: 0.0, top: 0.0, bottom: 2.0 } }) { mut v =>
+                        v.decorative()
+                        v.row("fkey", ui.Box { w: .Fill, h: .Fixed(48.0), style: field_box_st }) { mut v =>
+                            v.field("soloist_key", "Soloist API key (spak_…)", s.config.soloist_api_key, ui.FieldSpec { w: .Fill, h: .Fixed(44.0), style: field_st }, { move text => .SoloistKeyChanged(move text) })
+                        }
+                    }
+                }
+                wizard_step_row("step_binary", steps.binary_done, steps.creds_done && steps.key_done && !steps.binary_done, "Soloist player", binary_detail, failed && !steps.binary_done && s.account_error.len() > 0, if steps.binary_done { "" } else { "Download Soloist" }, .DownloadSoloist, p, mut v)
+                wizard_step_row("step_pair", steps.pair_done, steps.binary_done && !steps.pair_done, "Pair in Spotify", pair_detail, pair_danger, if steps.pair_done { "" } else { "Open Spotify app" }, .OpenSpotifyApp, p, mut v)
+            }
+            v.col("actionsblock", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { top: 2.0, bottom: 0.0, left: 0.0, right: 0.0 } }) { mut v =>
+                v.decorative()
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    v.decorative()
+                    v.stack("login", ui.Box { w: .Fixed(220.0), h: .Fixed(46.0) }) { mut v =>
+                        v.button_box("hit", label, .Fill, .Fill, btn_st, .Login)
                         v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.decorative()
-                            v.text("label", "Save keys", save_tx)
+                            v.text("label", label, btn_tx)
+                        }
+                    }
+                    if show_save {
+                        v.stack("save", ui.Box { w: .Fixed(150.0), h: .Fixed(46.0) }) { mut v =>
+                            v.button_box("hit", "Save keys", .Fill, .Fill, save_st, .SaveCredentials)
+                            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.decorative()
+                                v.text("label", "Save keys", save_tx)
+                            }
                         }
                     }
                 }
                 v.text("hint", hint, hint_st)
             }
-        }
+          }
         }
       }
     }
