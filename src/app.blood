@@ -809,8 +809,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .PaletteSearch(seq) => {
             if s.palette_open && seq == s.palette_search_seq {
-                let q = s.palette_query.trim()
+                let q = s.palette_query.trim().clone()
                 if q.len() >= 2 && s.config.is_complete() && s.account is .Ready {
+                    record_recent_search(mut s, q)
                     let generation = SearchWorker.start(q, s.config.to_credentials())
                     s.search_generation = generation
                     s.searching = true
@@ -5391,12 +5392,15 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
     let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let sec_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 8.0, top: 6.0, bottom: 2.0 } })
     let foot_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let win_h = if s.window_h > 0.0 { s.window_h } else { 700.0 }
+    let avail_h = win_h - 170.0
+    let card_h = if avail_h < 320.0 { 320.0 } else if avail_h > 540.0 { 540.0 } else { avail_h }
     v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
         v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
         v.on_click(.PaletteClose)
         v.decorative()
         v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("card", ui.Box { w: .Fill, max_w: 640.0, h: .Hug, style: card_st, gap: 4.0 }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, max_w: 640.0, h: .Fixed(card_h), style: card_st, gap: 4.0 }) { mut v =>
             v.row("input", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v =>
                 v.decorative()
                 lucide_search(p.muted, 17.0, "find", mut v)
@@ -5418,9 +5422,14 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.text("label", "Searching Spotify…", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
                 }
             }
-            if entries.len() == 0 && !(has_query && s.palette_searching) {
-                v.text("empty", "No matching songs, playlists or commands", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 8.0, bottom: 8.0 } }))
-            } else {
+            v.stack("palettebody", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if entries.len() == 0 && !(has_query && s.palette_searching) {
+                    v.row("emptyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets { left: 10.0, right: 10.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                        v.text("empty", "No matching songs, playlists or commands", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
+                    }
+                } else {
+                let plist_key = "palettelist_${s.palette_search_seq}"
+                v.scroll(plist_key, ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
                 let last_sec = ""
                 for i in 0..entries.len() {
                     let e = entries[i]
@@ -5468,6 +5477,8 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                         }
                         v.text("hint", truncate(e.hint, 34), hint_st)
                     }
+                }
+                }
                 }
             }
             v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 2.0 } }) { mut v =>
