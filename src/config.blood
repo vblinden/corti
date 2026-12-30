@@ -29,10 +29,61 @@ pub fn Config.to_credentials(c: Config) -> spotify.Credentials {
     spotify.Credentials { client_id: c.client_id.clone(), client_secret: c.client_secret.clone() }
 }
 
+/// True on the Windows build (`std.os.target_os() == 2`).
+@budget(max_heap_allocs: 0)
+pub fn on_windows() -> bool {
+    std.os.target_os() == 2u8
+}
+
+/// System italic font file registered for the app's `FACE_ITALIC` slot.
+pub fn italic_font_path() -> str needs { std.sys.Env } {
+    if on_windows() {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        std.path.join(std.path.join(root, "Fonts"), "segoeuii.ttf")
+    } else {
+        "/System/Library/Fonts/SFNSItalic.ttf"
+    }
+}
+
+/// Human-readable OS name for settings and status text.
+pub fn platform_display_name() -> str {
+    if on_windows() { "Windows" } else if std.os.target_os() == 0u8 { "Linux" } else { "macOS" }
+}
+
+/// Modifier glyph used for shortcuts in UI copy (`⌘` on macOS, `Ctrl` on Windows/Linux).
+pub fn mod_key_label() -> str {
+    if on_windows() { "Ctrl" } else { "⌘" }
+}
+
+/// User home directory: `$HOME`, falling back to `%USERPROFILE%` on Windows where `HOME`
+/// is often unset outside Git Bash/WSL.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() > 0u64 { return home }
+    let profile = std.sys.Env.var("USERPROFILE") ?? ""
+    if profile.len() > 0u64 { return profile }
+    "."
+}
+
+/// Corti's user data cache root (`~/.cache/corti` on macOS/Linux, `%USERPROFILE%\.cache\corti`
+/// on Windows when `HOME` is unset).
+pub fn corti_cache_dir() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".cache/corti")
+}
+
+/// Joins a path under Corti's cache root.
+pub fn corti_cache_path(parts: str) -> str needs { std.sys.Env } {
+    std.path.join(corti_cache_dir(), parts)
+}
+
+/// Path under Corti's config directory.
+pub fn corti_config_path(parts: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(home_dir(), ".config/corti"), parts)
+}
+
 /// `$HOME/.config/corti/config`
 pub fn config_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(home, ".config/corti/config")
+    corti_config_path("config")
 }
 
 /// Parses `key = value` lines. Blank lines and `#` comments are skipped; unknown keys are ignored.
@@ -132,8 +183,7 @@ pub fn Config.to_ai_config(c: Config) -> ai.Config {
 /// Built-in player settings: paths under `~/.cache/corti`, the Soloist player settings, and an
 /// optional `CORTI_SOLOIST` override for the Soloist binary.
 pub fn engine_config(c: Config) -> engine.Config needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    let root = std.path.join(home, ".cache/corti")
+    let root = corti_cache_dir()
     let soloist_path = std.sys.Env.var("CORTI_SOLOIST") ?? ""
     engine.Config {
         soloist_path: if soloist_path.len() > 0 { soloist_path } else { c.soloist_path.clone() }

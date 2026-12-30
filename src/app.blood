@@ -754,10 +754,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             cmds.after(std.time.millis(150), Msg.SearchPoll)
         }
         .OpenUrl(url) => {
-            if !s.demo { open_detached("/usr/bin/open", [move url]) }
+            if !s.demo { open_external_url(url) }
         }
         .OpenSpotifyApp => {
-            if !s.demo { open_detached("/usr/bin/open", ["-a", "Spotify"]) }
+            if !s.demo { open_spotify_app() }
         }
         .PlayTrack(i) => play_index(mut s, i, mut cmds)
         .TogglePlay => {
@@ -1975,12 +1975,45 @@ priv fn open_detached(program: str, move args: Vec<str>) needs { std.sys.Process
     }
 }
 
-const SOLOIST_DOWNLOAD_URL: str = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
+const SOLOIST_DOWNLOAD_URL_MAC: str = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
+const SOLOIST_DOWNLOAD_URL_WIN: str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"
+
+/// Official Soloist archive for this OS (Apple Silicon macOS tarball, Windows x64 zip).
+priv fn soloist_download_url() -> str {
+    if on_windows() { SOLOIST_DOWNLOAD_URL_WIN } else { SOLOIST_DOWNLOAD_URL_MAC }
+}
+
+/// Executable name inside the Soloist archive.
+priv fn soloist_binary_name() -> str {
+    if on_windows() { "soloist.exe" } else { "soloist" }
+}
+
+/// Opens a URL in the system default browser (macOS `open`, Windows Shell URL handler,
+/// Linux `xdg-open`).
+priv fn open_external_url(url: str) needs { std.sys.Process } {
+    if on_windows() {
+        open_detached("rundll32.exe", ["url.dll,FileProtocolHandler", url.clone()])
+    } else if std.os.target_os() == 0u8 {
+        open_detached("xdg-open", [url.clone()])
+    } else {
+        open_detached("/usr/bin/open", [url.clone()])
+    }
+}
+
+/// Opens the Spotify desktop app through its `spotify:` protocol handler.
+priv fn open_spotify_app() needs { std.sys.Process } {
+    if on_windows() {
+        open_detached("explorer.exe", ["spotify:"])
+    } else if std.os.target_os() == 0u8 {
+        open_detached("xdg-open", ["spotify:"])
+    } else {
+        open_detached("/usr/bin/open", ["-a", "Spotify"])
+    }
+}
 
 /// `~/.cache/corti/soloist-bin`: where the in-app download installs Soloist.
 priv fn soloist_install_dir() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "soloist-bin")
+    corti_cache_path("soloist-bin")
 }
 
 priv fn exit_ok(out: std.sys.Output) -> bool {
@@ -1992,33 +2025,36 @@ priv fn exit_ok(out: std.sys.Output) -> bool {
 /// Blocking, like search: the window waits a few seconds for the ~11 MB archive.
 priv fn run_soloist_download(dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     std.sys.Fs.make_dir_all(dest) catch { err => { let _ = err; return false } }
-    let tarball = std.path.join(dest, "soloist.tar.gz")
-    let curl = std.sys.command("/usr/bin/curl")
+    let win = on_windows()
+    let archive_name = if win { "soloist.zip" } else { "soloist.tar.gz" }
+    let archive = std.path.join(dest, archive_name)
+    let curl = std.sys.command(if win { "curl.exe" } else { "/usr/bin/curl" })
     curl.args.push("-fsSL")
     curl.args.push("--max-time")
     curl.args.push("180")
-    curl.args.push(SOLOIST_DOWNLOAD_URL.clone())
+    curl.args.push(soloist_download_url())
     curl.args.push("-o")
-    curl.args.push(tarball.clone())
+    curl.args.push(archive.clone())
     curl.timeout_ns = 200_000_000_000u64
     let got = std.sys.Process.run_status(curl) catch { err => { let _ = err; return false } }
     if !exit_ok(got) { return false }
-    let tar = std.sys.command("/usr/bin/tar")
-    tar.args.push("-xzf")
-    tar.args.push(tarball)
+    // Windows 10/11 ships bsdtar as tar.exe, which unpacks both `.zip` and `.tar.gz`.
+    let tar = std.sys.command(if win { "tar.exe" } else { "/usr/bin/tar" })
+    tar.args.push(if win { "-xf" } else { "-xzf" })
+    tar.args.push(archive)
     tar.args.push("-C")
     tar.args.push(dest.clone())
     tar.timeout_ns = 60_000_000_000u64
     let put = std.sys.Process.run_status(tar) catch { err => { let _ = err; return false } }
     if !exit_ok(put) { return false }
-    std.sys.Fs.exists(std.path.join(dest, "soloist")) ?? false
+    std.sys.Fs.exists(std.path.join(dest, soloist_binary_name())) ?? false
 }
 
 /// Wizard Download button: install Soloist if missing, point the config at it, respawn engine.
 priv fn download_soloist(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, player.Player } {
     if s.demo { return }
     let dest = soloist_install_dir()
-    let bin = std.path.join(dest, "soloist")
+    let bin = std.path.join(dest, soloist_binary_name())
     if run_soloist_download(dest) {
         s.config.soloist_path = bin
         s.soloist_found = true
@@ -2185,8 +2221,7 @@ pub fn update_bundle_path(exe: str) -> Option<str> {
 }
 
 priv fn update_dir() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "update")
+    corti_cache_path("update")
 }
 
 priv fn run_tool(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
@@ -2220,11 +2255,9 @@ priv fn spawn_detached_checked(program: str, move args: Vec<str>) -> bool needs 
     }
 }
 
-/// Downloads the release app zip, unpacks it and launches a detached helper that waits for
-/// this process to exit, swaps the bundle, and reopens the new version.
-pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if url.len() == 0u64 { return Result<str, str>.Err("No update download URL.") }
-    let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
+/// macOS update: downloads `Corti.app.zip`, unpacks it and launches a detached helper that
+/// waits for this process to exit, swaps the bundle, and reopens the new version.
+priv fn run_update_install_macos(url: str, exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let bundle = match update_bundle_path(exe) {
         .Some(b) => b,
         .None => return Result<str, str>.Err("Updates can only be installed from the packaged Corti.app."),
@@ -2258,6 +2291,44 @@ pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std
     Result<str, str>.Ok("restarting")
 }
 
+/// Windows update: downloads `Corti-windows-x64.zip`, unpacks `corti.exe` and launches a
+/// detached PowerShell helper that waits for this process to exit, swaps the exe, and starts it.
+priv fn run_update_install_windows(url: str, exe: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = update_dir()
+    let pid = std.sys.Process.pid()
+    let zip = std.path.join(root, "Corti-windows-x64.zip")
+    let extract = std.path.join(root, "extract-${pid}")
+    let fresh = std.path.join(extract, "corti.exe")
+    let script = std.path.join(root, "apply.ps1")
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("curl.exe", ["-fsSL", "--max-time", "180", "-o", zip.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("tar.exe", ["-xf", zip, "-C", extract], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    if !(std.sys.Fs.exists(fresh) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain corti.exe.")
+    }
+    let script_text = "param([int]$$TargetPid, [string]$$Exe, [string]$$NewExe)\n$$ErrorActionPreference = 'SilentlyContinue'\nwhile (Get-Process -Id $$TargetPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 150 }\n$$old = $$Exe + '.old'\nRemove-Item -LiteralPath $$old -Force -ErrorAction SilentlyContinue\nif (Test-Path -LiteralPath $$Exe) { Move-Item -LiteralPath $$Exe -Destination $$old -Force }\ntry {\n  Copy-Item -LiteralPath $$NewExe -Destination $$Exe -Force -ErrorAction Stop\n  Start-Process -FilePath $$Exe -WorkingDirectory (Split-Path -Parent $$Exe)\n  Remove-Item -LiteralPath $$old -Force -ErrorAction SilentlyContinue\n} catch {\n  if (Test-Path -LiteralPath $$old) { Move-Item -LiteralPath $$old -Destination $$Exe -Force -ErrorAction SilentlyContinue }\n  exit 1\n}\nexit 0\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.clone(), "-TargetPid", "${pid}", "-Exe", exe.clone(), "-NewExe", fresh.clone()]
+    if !spawn_detached_checked("powershell.exe", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
+/// Downloads the release archive for this platform, unpacks it and starts the restart helper.
+pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if url.len() == 0u64 { return Result<str, str>.Err("No update download URL.") }
+    let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
+    if on_windows() {
+        run_update_install_windows(url, exe)
+    } else {
+        run_update_install_macos(url, exe)
+    }
+}
 priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if s.demo || s.update_installing { return }
     if s.update_url.len() == 0u64 { s.notice = "No update download is available yet."; return }
@@ -3205,8 +3276,7 @@ pub fn redirect_port(uri: str) -> u64 {
 
 /// ~/.cache/corti/user_token.json
 pub fn user_token_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "user_token.json")
+    corti_cache_path("user_token.json")
 }
 
 priv fn user_token_load() -> Option<spotify.UserToken> needs { std.sys.Env, std.sys.Fs } {
@@ -3239,8 +3309,7 @@ priv fn adopt_user_token(mut s: State, tok: spotify.UserToken) needs { SearchWor
 
 /// ~/.cache/corti/session.json
 pub fn session_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "session.json")
+    corti_cache_path("session.json")
 }
 
 /// Copies a list of strings.
@@ -3588,8 +3657,7 @@ priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { play
 
 /// ~/.cache/corti/history.json
 pub fn history_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "history.json")
+    corti_cache_path("history.json")
 }
 
 fn history_load() -> Vec<HistoryEntry> needs { std.sys.Env, std.sys.Fs } {
@@ -3609,8 +3677,7 @@ priv fn history_save(s: State) needs { std.sys.Env, std.sys.Fs } {
 
 /// ~/.cache/corti/ai_history.json
 pub fn ai_history_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "ai_history.json")
+    corti_cache_path("ai_history.json")
 }
 
 priv fn ai_history_load() -> Vec<AiCall> needs { std.sys.Env, std.sys.Fs } {
@@ -3647,8 +3714,7 @@ priv fn clone_ai_call(c: AiCall) -> AiCall {
 
 /// ~/.cache/corti/ai_mixes.json
 pub fn ai_mixes_cache_path() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "ai_mixes.json")
+    corti_cache_path("ai_mixes.json")
 }
 
 priv fn ai_mix_cache_load() -> Option<AiMixCache> needs { std.sys.Env, std.sys.Fs } {
@@ -3840,7 +3906,7 @@ priv fn start_playlist_oauth(mut s: State) needs { std.sys.Process, std.sys.Rand
     s.oauth_pending = true
     s.oauth_error = ""
     let url = spotify.auth_url(s.config.client_id, s.config.redirect_uri, challenge)
-    open_detached("/usr/bin/open", [url])
+    open_external_url(url)
 }
 
 /// Tick while waiting for the OAuth redirect: once the engine captured the code, exchange it
@@ -5606,7 +5672,9 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                             } else {
                                 v.row("cmdicon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                                     v.decorative()
-                                    v.text("glyph", "⌘", v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }))
+                                    let mod_glyph = mod_key_label()
+                                    let mod_size = if on_windows() { 10.5 } else { 13.0 }
+                                    v.text("glyph", mod_glyph, v.style(ui.Style { font: ui.Font.sized(mod_size, ui.FACE_SEMIBOLD), color: .Some(p.muted) }))
                                 }
                             }
                             v.text_box("label", truncate(e.label, 48), .Fill, .Fixed(19.0), label_st)
@@ -6912,6 +6980,14 @@ priv fn title_plus_button(p: Palette, mut v: ui.View<Msg>) {
 priv const TAB_CHROME_W: f32 = 63.0
 priv const TAB_MIN_W: f32 = 56.0
 priv const TAB_GAP_W: f32 = 4.0
+/// Width reserved at the right of the custom top bar on Windows for the host-drawn
+/// minimize / maximize / close caption buttons (three 46pt buttons plus a gap).
+pub const WINDOWS_CAPTION_RESERVE: f32 = 150.0
+
+/// Right padding of the custom top bar: clear of the Windows caption buttons, compact on macOS.
+pub fn titlebar_right_reserve() -> f32 {
+    if on_windows() { WINDOWS_CAPTION_RESERVE } else { 14.0 }
+}
 
 /// Preferred width of a titlebar tab chip when there is room.
 priv fn tab_desired_width(raw_title: str) -> f32 {
@@ -6919,15 +6995,94 @@ priv fn tab_desired_width(raw_title: str) -> f32 {
     72.0 + title.len().to_f32() * 7.2
 }
 
+/// Leading padding in the custom top bar. macOS leaves room for the native traffic lights;
+/// Windows draws the standard window frame above the client area, so the strip starts flush.
+priv fn titlebar_leading_pad(ui_sc: f32) -> f32 {
+    if on_windows() { 14.0 / ui_sc } else { 94.0 / ui_sc }
+}
+
 /// Logical width available for the open tab chips in the titlebar.
 priv fn titlebar_tab_avail(s: State) -> f32 {
     let ui_sc = s.ui_scale.to_f32() / 1000.0
     let win_w = if s.window_w > 0.0 { s.window_w } else { 860.0 }
-    let left_pad = 94.0 / ui_sc
+    let left_pad = titlebar_leading_pad(ui_sc)
     // Three 28pt icon buttons, four 5pt gaps, the tab row's 10pt inset and the 28pt + button.
     let controls = 142.0
-    let avail = win_w - left_pad - 14.0 - controls
+    let update_reserve = if s.update_version.len() > 0u64 { 140.0 } else { 0.0 }
+    let avail = win_w - left_pad - titlebar_right_reserve() - update_reserve - controls
     if avail < 0.0 { 0.0 } else { avail }
+}
+
+/// Scene-space height of the custom 52pt top bar (compensated for UI zoom).
+pub fn win_titlebar_height(s: State) -> f32 {
+    52.0 / (s.ui_scale.to_f32() / 1000.0)
+}
+
+/// Horizontal extent of the interactive controls in the top bar's left group (scene units).
+priv fn titlebar_left_span(s: State) -> f32 {
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let left_pad = titlebar_leading_pad(ui_sc)
+    let widths = tab_widths(s)
+    let tabs_w = 0.0
+    for w in widths { tabs_w += w }
+    if widths.len() > 1u64 { tabs_w += (widths.len() - 1u64).to_f32() * TAB_GAP_W }
+    // Three 28pt icon buttons, four 5pt row gaps, the tab row's 10pt inset, tabs, 28pt + button.
+    left_pad + 3.0 * 28.0 + 4.0 * 5.0 + 10.0 + tabs_w + 28.0 + 6.0
+}
+
+/// Client (non-drag) rectangles inside the Windows unified titlebar, packed as
+/// `[x, y, w, h]` in scene points. Everything else in the bar drags the window.
+pub fn win_titlebar_client_rects(s: State) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let top_h = win_titlebar_height(s)
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 1000.0 }
+    let max_left = win_w - WINDOWS_CAPTION_RESERVE
+    let left_r = titlebar_left_span(s)
+    let clamped_left = if left_r > max_left { if max_left > 0.0 { max_left } else { 0.0 } } else { left_r }
+    out.push(0.0)
+    out.push(0.0)
+    out.push(clamped_left)
+    out.push(top_h)
+    if s.update_version.len() > 0u64 {
+        let chip_w = 200.0
+        let chip_x = win_w - WINDOWS_CAPTION_RESERVE - chip_w
+        let x = if chip_x > 0.0 { chip_x } else { 0.0 }
+        out.push(x)
+        out.push(0.0)
+        out.push(chip_w)
+        out.push(top_h)
+    }
+    out
+}
+
+/// Icon file for the Windows taskbar/window icon: `Corti.ico` beside the executable in the
+/// release zip, or `assets/AppIcon.ico` when running from a source checkout.
+pub fn windows_icon_path() -> str needs { std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() > 0u64 {
+        let dir = std.path.parent(exe) ?? ""
+        if dir.len() > 0u64 {
+            let beside = std.path.join(dir, "Corti.ico")
+            if std.sys.Fs.exists(beside) ?? false { return beside }
+        }
+    }
+    let asset = "assets/AppIcon.ico"
+    if std.sys.Fs.exists(asset) ?? false { return asset }
+    "Corti.ico"
+}
+
+/// Changes whenever the Windows titlebar rectangles or height need to be re-applied.
+@overflow(wrap)
+pub fn titlebar_chrome_key(s: State) -> u64 {
+    let key = std.f32.to_bits(s.window_w).to_u64()
+    let mixed = key ^ (s.ui_scale * 0x9E37_79B9_7F4A_7C15u64)
+    let tab_keys = 0u64
+    for t in s.tabs {
+        let bits = std.f32.to_bits(tab_desired_width(t.title)).to_u64()
+        tab_keys = tab_keys * 1_000_003u64 + bits + 17u64
+    }
+    let upd = if s.update_version.len() > 0u64 { 1u64 } else { 0u64 }
+    mixed ^ (tab_keys * 0xBF58_476D_1CE4_E5B9u64) ^ (upd << 63u64)
 }
 
 /// Computes the visible width of every open tab, shrinking them proportionally (down to a
@@ -7102,17 +7257,17 @@ priv fn update_chip(s: State, p: Palette, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
-    // Compensate for UI zoom so the custom titlebar keeps its physical 52 pt height and 94 pt
-    // leading inset; this keeps our icons centered on the native macOS traffic lights.
+    // Compensate for UI zoom so the custom titlebar keeps its physical 52 pt height and its
+    // macOS traffic-light leading inset.
     let ui_sc = s.ui_scale.to_f32() / 1000.0
     let top_h = 52.0 / ui_sc
-    let left_pad = 94.0 / ui_sc
+    let left_pad = titlebar_leading_pad(ui_sc)
     v.row("top", ui.Box {
         w: .Fill
         h: .Fixed(top_h)
         align: .Center
         justify: .SpaceBetween
-        pad: ui.Insets { left: left_pad, right: 14.0, top: 0.0, bottom: 0.0 }
+        pad: ui.Insets { left: left_pad, right: titlebar_right_reserve(), top: 0.0, bottom: 0.0 }
     }) { mut v =>
         v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
             title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
@@ -7273,7 +7428,7 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     } else if s.config.soloist_path.len() > 0 {
         binary_detail.push("Not found at ${s.config.soloist_path}. Download it below or fix the path.")
     } else {
-        binary_detail.push("Not installed. Corti can download the official build (11 MB) for you, or set soloist_path in the config.")
+        binary_detail.push("Not installed. Corti can download the official build for this computer, or set soloist_path in the config.")
     }
     let pair_danger = failed && s.account_error.len() > 0 && steps.binary_done
     let pair_detail: str = ""
@@ -7287,7 +7442,7 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     let heading = if welcome { "Set up Corti" } else { "Connect Corti to Spotify" }
     let sub = if welcome { "Four steps — several are one click." } else { "Work through the steps — this card tracks them live." }
     let lead = if !steps.binary_done {
-        "Corti plays through Spotify's own Soloist player on this Mac. Download it below, then pair it in Spotify's device list."
+        "Corti plays through Spotify's own Soloist player on this computer. Download it below, then pair it in Spotify's device list."
     } else if !steps.key_done {
         "Add your Soloist API key, then pick Corti in Spotify's device list. Keys are saved to ~/.config/corti/config."
     } else {
@@ -7559,7 +7714,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.row("versioncard", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Version", row_label_st)
-                                v.text_box("detail", "Native macOS Spotify client written in Blood, playing through Soloist.", .Fill, .Hug, row_desc_st)
+                                v.text_box("detail", "Native ${platform_display_name()} Spotify client written in Blood, playing through Soloist.", .Fill, .Hug, row_desc_st)
                             }
                             v.text("version", "Corti ${APP_VERSION}", value_st)
                         }
@@ -7646,10 +7801,11 @@ priv fn draw_ready(p: Palette, mut v: ui.View<Msg>) {
             }
         }
         v.text("hint", "You're in", h_st)
-        v.text("sub", "Open the command palette with ⌘K to search songs, artists, playlists and Liked Songs.", b_st)
+        let mod_k = mod_key_label()
+        v.text("sub", "Open the command palette with ${mod_k}K to search songs, artists, playlists and Liked Songs.", b_st)
         v.row("tips", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             v.row("tip1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
-                v.text("t", "⌘K  Search Spotify", chip_tx)
+                v.text("t", "${mod_k}K  Search Spotify", chip_tx)
             }
             v.row("tip2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
                 v.text("t", "Click a track to play", chip_tx)

@@ -67,15 +67,31 @@ pub fn is_newer_version(latest: str, current: str) -> bool {
     false
 }
 
-/// Picks the packaged macOS app zip from a GitHub release's assets.
-pub fn pick_update_asset(rel: UpdateRelease) -> str {
+/// Release asset names published for each platform.
+pub const UPDATE_ASSET_MACOS: str = "Corti.app.zip"
+pub const UPDATE_ASSET_WINDOWS: str = "Corti-windows-x64.zip"
+
+/// Packaged update archive for the OS this binary targets.
+pub fn update_asset_name() -> str {
+    if std.os.target_os() == 2u8 { UPDATE_ASSET_WINDOWS } else { UPDATE_ASSET_MACOS }
+}
+
+/// Picks the packaged update zip for `preferred` from a GitHub release's assets, falling back
+/// to any other `.zip` (but never the other platform's known archive).
+pub fn pick_update_asset_named(rel: UpdateRelease, preferred: str) -> str {
     for a in rel.assets {
-        if a.name == "Corti.app.zip" && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
+        if a.name == preferred && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
     }
+    let other = if preferred == UPDATE_ASSET_WINDOWS { UPDATE_ASSET_MACOS } else { UPDATE_ASSET_WINDOWS }
     for a in rel.assets {
-        if a.name.ends_with(".zip") && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
+        if a.name.ends_with(".zip") && a.name != other && a.browser_download_url.len() > 0u64 { return a.browser_download_url.clone() }
     }
     ""
+}
+
+/// Picks the packaged update archive for the current platform from a GitHub release.
+pub fn pick_update_asset(rel: UpdateRelease) -> str {
+    pick_update_asset_named(rel, update_asset_name())
 }
 
 /// Fetches the latest published GitHub release. Returns a short human-readable error on failure.

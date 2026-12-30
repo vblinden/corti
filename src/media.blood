@@ -39,3 +39,11 @@ pub layer MediaControl.Noop: MediaControl {
         0u64
     }
 }
+
+/// Native window chrome hooks that only the Windows host implements (no-ops elsewhere):
+/// configures the unified titlebar drag/client rectangles and sets the window icon from an
+/// `.ico` file so the taskbar and Alt+Tab show Corti's icon without an EXE resource.
+pub extern service WinChrome {
+    fn set_titlebar(host: u64, height_pt: f32, rects: [f32]) -> u64 = "corti_win_set_titlebar"
+    fn set_window_icon(host: u64, path: [u8]) -> u64 = "corti_win_set_window_icon"
+}

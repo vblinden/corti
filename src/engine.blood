@@ -567,7 +567,9 @@ priv fn exit_ok(status: std.sys.Exit) -> bool {
 }
 
 priv fn missing_msg(bin: str, detail: str) -> str {
-    "Soloist was not found at `${bin}` (${detail}). Download the Apple Silicon Mac build from ${SOLOIST_DOWNLOAD_URL} and either put `soloist` on your PATH or set soloist_path in ~/.config/corti/config."
+    let build = if std.os.target_os() == 2u8 { "Windows x64 build" } else { "Apple Silicon Mac build" }
+    let exe = if std.os.target_os() == 2u8 { "soloist.exe" } else { "soloist" }
+    "Soloist was not found at `${bin}` (${detail}). Download the ${build} from ${SOLOIST_DOWNLOAD_URL} and either put `${exe}` on your PATH or set soloist_path in ~/.config/corti/config."
 }
 
 priv fn key_hint(msg: str) -> str {
@@ -661,7 +663,7 @@ priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process, std.sys
     std.sys.IoChild.abort(move child)
 }
 
-priv fn ws_send(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn ws_send(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let deadline = std.sys.Clock.now() + 2_000_000_000u64
     let res: Result<(), http.WsConnError> = try {
         ws.send_text(text, deadline)?
@@ -675,12 +677,12 @@ priv fn ws_send(mut ws: http.WsConn, text: str) -> bool needs { std.sys.Net, std
     }
 }
 
-priv fn send_cmd_json(mut ws: http.WsConn, command: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn send_cmd_json(mut ws: http.WsConn, command: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let text = "{\"type\":\"command\",\"command\":\"${command}\"}"
     ws_send(mut ws, text)
 }
 
-priv fn send_deterministic(mut ws: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn send_deterministic(mut ws: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_shuffle\",\"enabled\":false}")
     let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_repeat_track\",\"enabled\":false}")
     let _ = ws_send(mut ws, "{\"type\":\"command\",\"command\":\"set_repeat_context\",\"enabled\":false}")
@@ -990,7 +992,7 @@ priv fn split_uris(payload: str) -> Vec<str> {
 }
 
 /// Handles one worker command while connected. Returns an end reason when the session must stop.
-priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.Shared<std.sync.Mutex<EngineShared>>, now: u64) -> Option<SessionEnd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.Shared<std.sync.Mutex<EngineShared>>, now: u64) -> Option<SessionEnd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     if cmd.kind == 0u8 {
         let uris = split_uris(cmd.payload)
         if uris.len() == 0 { return Option.None }
@@ -1144,7 +1146,7 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
     Option.None
 }
 
-priv fn connect_ws(ws_url: str) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn connect_ws(ws_url: str) -> Option<http.WsConn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let tries = 0u64
     while tries < 30u64 {
         let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
@@ -1165,7 +1167,7 @@ priv fn connect_ws(ws_url: str) -> Option<http.WsConn> needs { std.sys.Net, std.
     Option.None
 }
 
-pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, move inner: std.sync.Shared<EngineRuntime>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, move inner: std.sync.Shared<EngineRuntime>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let state = state_of(inner)
     let alive = true
     let immediate = false
@@ -1210,7 +1212,7 @@ pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shar
     }
 }
 
-priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, state: std.sync.Shared<std.sync.Mutex<EngineShared>>) -> SessionEnd needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, state: std.sync.Shared<std.sync.Mutex<EngineShared>>) -> SessionEnd needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let cfg = cfg_of(cfg_cell)
     reset_session(state, cfg)
     let data_dir = std.path.join(cfg.cache_dir, "soloist")

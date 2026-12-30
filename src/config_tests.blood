@@ -41,6 +41,22 @@ test "SOLOIST_API_KEY overrides the config file" {
     }
 }
 
+test "paths fall back to USERPROFILE when HOME is missing on Windows" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("HOME")
+        std.sys.Env.Test.set("USERPROFILE", "/Users/win")
+        assert home_dir() == "/Users/win"
+        assert config_path() == "/Users/win/.config/corti/config"
+        assert corti_cache_path("session.json") == "/Users/win/.cache/corti/session.json"
+    }
+}
+
+test "platform shortcut label follows the target OS" {
+    assert mod_key_label() == if on_windows() { "Ctrl" } else { "⌘" }
+    assert platform_display_name().len() > 0u64
+    provide { std.sys.Env.Test } { assert italic_font_path().ends_with(".ttf") }
+}
+
 test "config parses OpenCode AI settings" {
     let cfg = config_parse("ai_opencode_api_key=oc_sk_test\nai_opencode_base_url=https://opencode.ai/inference/go/openai/v1\nai_opencode_model=gpt-6-luna\n")
     assert cfg.ai_opencode_api_key == "oc_sk_test"

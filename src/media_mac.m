@@ -113,3 +113,20 @@ uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
         return 1u;
     }
 }
+
+// Stubs for the Windows-only window chrome hooks declared in src/media.blood; macOS uses the
+// native unified title bar and bundle icon instead.
+uint64_t corti_win_set_titlebar(uint64_t host, float height_pt, const float *rects, uint64_t rect_len) {
+    (void)host;
+    (void)height_pt;
+    (void)rects;
+    (void)rect_len;
+    return 0u;
+}
+
+uint64_t corti_win_set_window_icon(uint64_t host, const uint8_t *path, uint64_t path_len) {
+    (void)host;
+    (void)path;
+    (void)path_len;
+    return 0u;
+}

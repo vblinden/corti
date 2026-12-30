@@ -779,8 +779,7 @@ priv fn worker_catalog_tracks(creds: spotify.Credentials, playlist_id: str, offs
 /// The on-disk artwork cache directory (`~/.cache/corti/art`): encoded images keyed by
 /// track URI + URL hash, so repeat searches and relaunches skip the network entirely.
 pub fn art_cache_dir() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    std.path.join(std.path.join(home, ".cache/corti"), "art")
+    corti_cache_path("art")
 }
 
 /// FNV-1a hash of `uri|url` (wrapping), used to key cache files by artwork identity.

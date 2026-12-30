@@ -31,6 +31,23 @@ test "update picker prefers the packaged Corti.app.zip asset" {
     assert pick_update_asset(fallback) == "https://example.test/fallback.zip"
 }
 
+test "update picker selects the Windows archive separately from the macOS bundle" {
+    let rel = UpdateRelease {
+        tag_name: "v0.2.0"
+        assets: [
+            UpdateAsset { name: "Corti.app.zip", browser_download_url: "https://example.test/Corti.app.zip" }
+            UpdateAsset { name: "Corti-windows-x64.zip", browser_download_url: "https://example.test/Corti-windows-x64.zip" }
+        ]
+    }
+    assert pick_update_asset_named(rel, UPDATE_ASSET_WINDOWS) == "https://example.test/Corti-windows-x64.zip"
+    assert pick_update_asset_named(rel, UPDATE_ASSET_MACOS) == "https://example.test/Corti.app.zip"
+    let mac_only = UpdateRelease {
+        assets: [UpdateAsset { name: "Corti.app.zip", browser_download_url: "https://example.test/Corti.app.zip" }]
+    }
+    assert pick_update_asset_named(mac_only, UPDATE_ASSET_WINDOWS) == ""
+    assert update_asset_name() == if std.os.target_os() == 2u8 { UPDATE_ASSET_WINDOWS } else { UPDATE_ASSET_MACOS }
+}
+
 test "update bundle path recognizes packaged app executables" {
     let p = update_bundle_path("/Applications/Corti.app/Contents/MacOS/corti")
     assert p is .Some(b) && b == "/Applications/Corti.app"

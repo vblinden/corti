@@ -1,5 +1,5 @@
-/// Corti: a small native macOS client for Spotify. Search the catalogue through the Spotify
-/// Web API and play through Spotify's Soloist player running on this Mac.
+/// Corti: a small native desktop client for Spotify. Search the catalogue through the Spotify
+/// Web API and play through Spotify's Soloist player running on this computer.
 ///
 /// Built with Blood and its native UI package (`pkg/ui`). See README.md for setup.
 Package {
@@ -10,24 +10,29 @@ Package {
     // What the app itself touches: network (Spotify Web API), processes (osascript),
     // files + env (credentials), timers (now-playing refresh), and stdout/stderr.
     caps: [.Net, .Process, .Env, .Fs, .Clock, .Random, .Scheduler, .Stdio, .Tty]
-    // macOS Now Playing / media-key bridge (`src/media_mac.m`).
+    // Native media bridges: macOS Now Playing / media keys (`src/media_mac.m`), Windows stub
+    // (`src/media_win.c`).
     ffi: .Some { value: Ffi {
-        symbols: ["corti_media_*"]
+        symbols: ["corti_media_*", "corti_win_*"]
         macos: Link {
             c_sources: ["src/media_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["Cocoa", "MediaPlayer"]
+        }
+        windows: Link {
+            c_sources: ["src/media_win.c"]
+            c_flags: ["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror"]
         }
     } }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "image", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
