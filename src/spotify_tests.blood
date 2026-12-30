@@ -258,6 +258,15 @@ test "library and playlist writes use PUT/POST with expected payloads" {
         assert sent[0].headers.get("Authorization") == .Some("Bearer tok")
     }
     provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_delete("/v1/me/library", 200u16, "")
+        spotify.remove_track_from_liked("tok", "t1")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method == http.Method.Delete
+        assert sent[0].url.contains("/v1/me/library?uris=")
+        assert sent[0].url.contains("t1")
+    }
+    provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/v1/playlists/p1/items", 201u16, "")
         spotify.add_track_to_playlist("tok", "p1", "spotify:track:t1")?
         let sent = http.ClientStubCtrl.requests()

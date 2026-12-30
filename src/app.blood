@@ -212,6 +212,9 @@ pub struct OpenTab {
     pub sorted_cache: Vec<spotify.Track> = []
     pub sorted_sort: u64 = 0
     pub sorted_len: u64 = 0
+    /// True when a library/add write touched this playlist; refresh it in the background
+    /// the next time it is viewed.
+    pub needs_refresh: bool = false
     /// Playlist track filter query (case-insensitive; all words must match title/artist/album).
     pub filter: str = ""
     /// Visible rows after applying `filter` to the sorted track list.
@@ -508,10 +511,13 @@ pub struct State {
     /// Track context menu (right-click / row ... button) state.
     pub track_menu_open: bool = false
     pub track_menu_show_playlists: bool = false
+    pub track_menu_remove_liked: bool = false
     pub track_menu_has_pos: bool = false
     pub track_menu_x: f32 = 0.0
     pub track_menu_y: f32 = 0.0
     pub track_menu_track: spotify.Track = spotify.Track { id: "", name: "", artists: "", album: "", duration_ms: 0, uri: "" }
+    /// URI of a track currently being removed from Liked Songs (for local tab updates).
+    pub pending_liked_uri: str = ""
     /// Last Now Playing snapshot published to macOS (skip identical updates).
     pub media_published: str = ""
     /// GitHub release update state (checked in the background worker).
@@ -894,6 +900,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
+                if s.tabs[i].kind == 1u8 { refresh_dirty_playlist_tab(mut s, i) }
                 session_save(s)
             }
         }
@@ -903,6 +910,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             if i < s.tabs.len() {
                 s.active_tab = .Some(i)
                 s.tab = if s.tabs[i].kind == 1u8 { .Playlists } else { .Search }
+                if s.tabs[i].kind == 1u8 { refresh_dirty_playlist_tab(mut s, i) }
                 session_save(s)
             }
         }
@@ -1082,6 +1090,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .OpenTrackMenu(track) => {
             s.track_menu_open = true
             s.track_menu_show_playlists = false
+            s.track_menu_remove_liked = viewing_liked_songs(s)
             s.track_menu_has_pos = false
             s.track_menu_track = clone_track(track)
             s.sort_menu_open = false
@@ -1091,6 +1100,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         .OpenTrackMenuAt(track, x, y) => {
             s.track_menu_open = true
             s.track_menu_show_playlists = false
+            s.track_menu_remove_liked = viewing_liked_songs(s)
             s.track_menu_has_pos = true
             s.track_menu_x = x
             s.track_menu_y = y
@@ -2607,6 +2617,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         for i in 0..s.tabs.len() {
                             if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID { s.tabs[i].track_count += 1u64 }
                         }
+                        mark_playlist_tab_dirty(mut s, spotify.LIKED_PLAYLIST_ID)
                     }
                 }
                 return true
@@ -2626,11 +2637,37 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         for i in 0..s.tabs.len() {
                             if s.tabs[i].kind == 1u8 && s.tabs[i].key == pid { s.tabs[i].track_count += 1u64 }
                         }
+                        mark_playlist_tab_dirty(mut s, pid)
                         if pl_name.len() > 0u64 {
                             s.notice = "Added to ${pl_name}"
                         } else {
                             s.notice = "Added to playlist"
                         }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 17u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .None => {
+                        s.notice = "Removed from Liked Songs"
+                        for i in 0..s.playlists.len() {
+                            if s.playlists[i].id == spotify.LIKED_PLAYLIST_ID && s.playlists[i].track_count > 0u64 { s.playlists[i].track_count -= 1u64 }
+                        }
+                        let uri = s.pending_liked_uri.clone()
+                        let removed_locally = remove_liked_uri_from_open_tabs(mut s, uri)
+                        for i in 0..s.tabs.len() {
+                            if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID {
+                                if s.tabs[i].track_count > 0u64 { s.tabs[i].track_count -= 1u64 }
+                                if !removed_locally {
+                                    s.tabs[i].needs_refresh = true
+                                    let active = match s.active_tab { .Some(a) => a == i, .None => false }
+                                    if active { refresh_dirty_playlist_tab(mut s, i) }
+                                }
+                            }
+                        }
+                        s.pending_liked_uri = ""
                     }
                 }
                 return true
@@ -2766,6 +2803,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         }
                     }
                     if keep_loading { request_tab_tracks_chunk(mut s, ti) }
+                    if !keep_loading && s.tabs[ti].needs_refresh { refresh_dirty_playlist_tab(mut s, ti) }
                 }
                 return true
             }
@@ -3687,6 +3725,47 @@ pub fn notice_wants_connect(notice: str) -> bool {
     notice.contains("Reconnect Spotify") || notice.contains("Connect Spotify")
 }
 
+/// True when the currently selected titlebar tab is the Liked Songs playlist.
+pub fn viewing_liked_songs(s: State) -> bool {
+    match s.active_tab {
+        .Some(ti) => ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && s.tabs[ti].key == spotify.LIKED_PLAYLIST_ID,
+        .None => false,
+    }
+}
+
+/// Locally removes `uri` from any open Liked Songs tab's loaded track list.
+priv fn remove_liked_uri_from_open_tabs(mut s: State, uri: str) -> bool {
+    if uri.len() == 0u64 { return false }
+    let removed = false
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID && s.tabs[i].tracks.len() > 0u64 {
+            let kept: Vec<spotify.Track> = []
+            for t in s.tabs[i].tracks {
+                if t.uri != uri { kept.push(t.clone()) }
+            }
+            if kept.len() < s.tabs[i].tracks.len() {
+                s.tabs[i].tracks = move kept
+                s.tabs[i].sorted_sort = 0
+                s.tabs[i].sorted_len = 0
+                s.tabs[i].filtered_cache = []
+                s.tabs[i].filtered_filter = ""
+                s.tabs[i].filtered_sort = 0
+                s.tabs[i].filtered_len = 0
+                s.tabs[i].vlist = .None
+                s.tabs[i].vlist_len = 0u64
+                s.tabs[i].vlist_view = 0.0
+                let sel_key = "tab:1:${s.tabs[i].key}"
+                if s.selected_track_key == sel_key {
+                    s.selected_track_key = ""
+                    s.selected_track_index = 0u64
+                }
+                removed = true
+            }
+        }
+    }
+    removed
+}
+
 /// True when the signed-in user can add songs to this playlist (owned or collaborative).
 pub fn playlist_can_edit(p: spotify.Playlist, user_id: str) -> bool {
     if p.id == spotify.LIKED_PLAYLIST_ID { return false }
@@ -4325,7 +4404,7 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
             }
         }
         s.pending_playlist_id = id
-        if should_fetch { begin_tab_tracks_load(mut s, target, false) }
+        if should_fetch { begin_tab_tracks_load(mut s, target, false) } else { refresh_dirty_playlist_tab(mut s, target) }
     }
 }
 
@@ -4387,6 +4466,44 @@ priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorke
             s.tabs[index].tracks_next_offset = 0
             s.tabs[index].tracks_loading = true
             request_tab_tracks_chunk(mut s, index)
+        }
+    }
+}
+
+/// Refreshes an open playlist tab from page 0 in the background when it has been marked
+/// dirty (e.g. a song was added to it). Existing rows stay visible until the fresh page lands.
+priv fn refresh_dirty_playlist_tab(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    if !s.tabs[index].needs_refresh { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0 || key.starts_with("for-you:") || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if s.tabs[index].loading || s.tabs[index].tracks_loading { return }
+    let can_user = match s.user_token { .Some(tok) => tok.access_token.len() > 0u64, .None => false }
+    if key == spotify.LIKED_PLAYLIST_ID && !can_user {
+        s.tabs[index].needs_refresh = false
+        return
+    }
+    if !can_user && !s.config.is_complete() {
+        s.tabs[index].needs_refresh = false
+        return
+    }
+    s.tabs[index].needs_refresh = false
+    s.tabs[index].fetch_catalog = !can_user
+    s.tabs[index].tracks_next_offset = 0u64
+    s.tabs[index].tracks_loading = true
+    s.tabs[index].error = ""
+    request_tab_tracks_chunk(mut s, index)
+}
+
+/// Marks any open tab for `playlist_id` dirty after a write; refreshes immediately if active.
+priv fn mark_playlist_tab_dirty(mut s: State, playlist_id: str) needs { SearchWorker } {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 && s.tabs[i].key == playlist_id {
+            let key = s.tabs[i].key.clone()
+            if key.starts_with("for-you:") || key.starts_with("album:") || key.starts_with("artist:") { continue }
+            s.tabs[i].needs_refresh = true
+            let active = match s.active_tab { .Some(a) => a == i, .None => false }
+            if active { refresh_dirty_playlist_tab(mut s, i) }
         }
     }
 }
@@ -4485,6 +4602,7 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
         begin_tab_tracks_load(mut s, target, true)
         session_save(s)
     } else {
+        refresh_dirty_playlist_tab(mut s, target)
         request_tab_meta(mut s, target)
         session_save(s)
     }
@@ -7257,20 +7375,27 @@ priv fn track_menu_go_album(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Search
     }
 }
 
-/// Add the open song menu's track to Liked Songs.
+/// Add or remove the open song menu's track from Liked Songs.
 priv fn track_menu_like(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
     if !s.track_menu_open { return }
     let tr = clone_track(s.track_menu_track)
+    let removing = s.track_menu_remove_liked
     close_track_menu(mut s)
     if s.user_token is .None {
-        s.notice = "Connect Spotify in Settings to add songs to Liked Songs."
+        s.notice = if removing { "Connect Spotify in Settings to change Liked Songs." } else { "Connect Spotify in Settings to add songs to Liked Songs." }
     } else {
         let tid = track_api_id(tr)
         if tid.len() == 0u64 {
-            s.notice = "This song cannot be added to Liked Songs."
+            s.notice = if removing { "This song cannot be removed from Liked Songs." } else { "This song cannot be added to Liked Songs." }
         } else {
             let token = match s.user_token { .Some(t) => t.access_token.clone(), .None => "" }
-            SearchWorker.add_to_liked(token, tid)
+            if removing {
+                let uri = track_api_uri(tr)
+                s.pending_liked_uri = if uri.len() > 0u64 { uri } else { tr.uri.clone() }
+                SearchWorker.remove_from_liked(token, tid)
+            } else {
+                SearchWorker.add_to_liked(token, tid)
+            }
             cmds.after(std.time.millis(120), Msg.SearchPoll)
         }
     }
@@ -7377,7 +7502,8 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
                     draw_track_menu_row(p, "goartist", "Go to artist", "", 1u64, 0u64, mut v)
                     draw_track_menu_row(p, "goalbum", "Go to album", "", 2u64, 0u64, mut v)
                     v.rect("line2", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-                    draw_track_menu_row(p, "like", "Add to Liked songs", "", 3u64, 0u64, mut v)
+                    let like_label = if s.track_menu_remove_liked { "Remove from Liked songs" } else { "Add to Liked songs" }
+                    draw_track_menu_row(p, "like", like_label, "", 3u64, 0u64, mut v)
                     draw_track_menu_row(p, "addpl", "Add to playlist", "›", 4u64, 0u64, mut v)
                 } else {
                     draw_track_menu_row(p, "back", "‹ Back", "Playlists", 5u64, 0u64, mut v)

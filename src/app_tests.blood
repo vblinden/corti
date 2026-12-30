@@ -41,6 +41,8 @@ priv struct Recorder {
     pub artist_page_fetches: u64 = 0
     pub liked_adds: u64 = 0
     pub liked_track_id: str = ""
+    pub liked_removes: u64 = 0
+    pub liked_remove_id: str = ""
     pub playlist_adds: u64 = 0
     pub playlist_add_id: str = ""
     pub playlist_add_uri: str = ""
@@ -257,6 +259,13 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.liked_adds += 1
             r.liked_track_id = track_id.clone()
+        })
+    }
+
+    fn remove_from_liked(token: str, track_id: str) -> () {
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.liked_removes += 1
+            r.liked_remove_id = track_id.clone()
         })
     }
 
@@ -1285,6 +1294,93 @@ test "clicking Go to artist in the context menu opens the artist tab" {
         w.input_with(mut st, ui.Input.Up { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert !st.track_menu_open
         assert st.tabs.len() == 1u64 && st.tabs[0].key == "artist:ar1"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "adding to a playlist marks its open tab dirty and refreshes when viewed" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+        st.playlists = [
+            spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: 0, owner: "You" }
+            spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 1, owner: "You", owner_id: "me" }
+        ]
+        st.tabs = [
+            OpenTab { kind: 1, key: "p1", title: "Road Trip", track_count: 1, tracks: [spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }] }
+            OpenTab { kind: 0, key: "q", title: "q", tracks: [] }
+        ]
+        st.active_tab = .Some(1u64)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 14, playlist_id: "p1" })
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.tabs[0].needs_refresh
+        assert st.tabs[0].track_count == 2u64
+        assert st.playlists[1].track_count == 2u64
+        assert recorded(rec).playlist_track_fetches == 0u64
+
+        let nav = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.ActivateTab(0u64), mut nav)
+        assert st.tabs[0].tracks_loading
+        assert recorded(rec).playlist_track_fetches == 1u64
+        let offsets = recorded(rec).playlist_track_offsets
+        assert offsets[0] == 0u64
+
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 3, playlist_id: "p1", track_offset: 0u64, tracks: [
+                spotify.Track { id: "t2", name: "Two", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t2" }
+                spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }
+            ] })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert st.tabs[0].tracks.len() == 2u64
+        assert !st.tabs[0].tracks_loading
+        assert !st.tabs[0].needs_refresh
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "liked songs context menu removes instead of adds and updates the open tab" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+        st.playlists = [
+            spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: 2, owner: "You" }
+        ]
+        st.tabs = [OpenTab { kind: 1, key: spotify.LIKED_PLAYLIST_ID, title: "Liked Songs", track_count: 2, tracks: [
+            spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }
+            spotify.Track { id: "t2", name: "Two", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t2" }
+        ] }]
+        st.active_tab = .Some(0u64)
+        let tr = spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(tr), mut cmds)
+        assert st.track_menu_remove_liked
+        update(mut st, move Msg.TrackMenuLike, mut cmds)
+        assert recorded(rec).liked_removes == 1u64 && recorded(rec).liked_adds == 0u64
+        assert recorded(rec).liked_remove_id == "t1"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 17 })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert st.notice == "Removed from Liked Songs"
+        assert st.playlists[0].track_count == 1u64
+        assert st.tabs[0].track_count == 1u64
+        assert st.tabs[0].tracks.len() == 1u64
+        assert st.tabs[0].tracks[0].uri == "spotify:track:t2"
+
+        // Outside Liked Songs the menu still offers Add.
+        st.tabs.push(OpenTab { kind: 1, key: "p1", title: "Mix", tracks: [spotify.Track { id: "t3", name: "Three", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t3" }] })
+        st.active_tab = .Some(1u64)
+        let cmds2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t3", name: "Three", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t3" }), mut cmds2)
+        assert !st.track_menu_remove_liked
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

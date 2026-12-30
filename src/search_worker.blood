@@ -142,6 +142,8 @@ pub service SearchWorker {
     fn transfer_playback(token: str, device_id: str, play: bool) -> ()
     /// Adds a track to the signed-in user's Liked Songs.
     fn add_to_liked(token: str, track_id: str) -> ()
+    /// Removes a track from the signed-in user's Liked Songs.
+    fn remove_from_liked(token: str, track_id: str) -> ()
     /// Adds a track URI to one of the user's playlists.
     fn add_to_playlist(token: str, playlist_id: str, track_uri: str) -> ()
     /// Searches for an artist by display name (Go to artist fallback when no id is known).
@@ -355,6 +357,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 18, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), media_id: track_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn remove_from_liked(token: str, track_id: str) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 22, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), media_id: track_id.clone() })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -1162,6 +1177,30 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 let outcome = match result {
                     .Ok(_) => SearchOutcome { kind: 13, generation: cmd.generation, user_token: refreshed },
                     .Err(err) => SearchOutcome { kind: 13, generation: cmd.generation, error: .Some(err), user_token: refreshed },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 22u64 {
+                let access = cmd.token.clone()
+                let refreshed: Option<spotify.UserToken> = .None
+                let result: Result<(), spotify.Error> = try spotify.remove_track_from_liked(access, cmd.media_id)
+                let unauthorized = match result {
+                    .Err(err) => is_unauthorized(err),
+                    .Ok(_) => false,
+                }
+                if unauthorized {
+                    match refresh_worker_user(user_client_id, user_refresh_token) {
+                        .Some(tok) => {
+                            access = tok.access_token.clone()
+                            if tok.refresh_token.len() > 0u64 { user_refresh_token = tok.refresh_token.clone() }
+                            refreshed = .Some(tok)
+                            result = try spotify.remove_track_from_liked(access, cmd.media_id)
+                        }
+                        .None => {}
+                    }
+                }
+                let outcome = match result {
+                    .Ok(_) => SearchOutcome { kind: 17, generation: cmd.generation, user_token: refreshed },
+                    .Err(err) => SearchOutcome { kind: 17, generation: cmd.generation, error: .Some(err), user_token: refreshed },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 19u64 {
