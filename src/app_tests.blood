@@ -2777,8 +2777,12 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
         let shell = ui.key("root").child("shellwrap").child("shell")
-        assert w.slab.v.decl.find(shell.child("libhead").child("libtabs").child("libtabplaylists")) is .Some(_)
+        let pill = shell.child("libhead").child("libtabs").child("libtabplaylists")
+        assert w.slab.v.decl.find(pill) is .Some(_)
         assert w.slab.v.decl.find(shell.child("libhead").child("libtabs").child("libtabforyou")) is .Some(_)
+        let .Some(pix) = w.slab.shown.find(pill) else { assert false; return }
+        assert w.slab.shown.presented[pix].h <= 26.5
+        assert w.slab.v.decl.find(shell.child("libhead").child("libtop").child("refresh")) is .None
         let list = shell.child("plists")
         assert w.slab.v.decl.find(list.child("plsection")) is .Some(_)
         assert w.slab.v.decl.find(list.child("foryouhead")) is .None
@@ -2791,6 +2795,7 @@ test "For You mixes load from listening data and open as local playlist tabs" {
         let _ = w2.step_with(st, mut sh2, text2, draw)
         let fylist = ui.key("root").child("shellwrap").child("shell").child("foryouscroll")
         assert w2.slab.v.decl.find(fylist.child("foryouhead")) is .Some(_)
+        assert w2.slab.v.decl.find(ui.key("root").child("shellwrap").child("shell").child("libhead").child("libtop").child("refresh")) is .Some(_)
         update(mut st, move Msg.OpenForYou(0u64), mut cmds)
         assert st.tabs.len() == 1u64
         assert st.active_tab is .Some(0u64)
