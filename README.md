@@ -3,8 +3,6 @@
   Corti
 </h1>
 
-<p align="center"><strong>Super pre-alpha.</strong></p>
-
 A minimalist native macOS and Windows Spotify client rewritten in [Blood](https://blood-lang.org), with a fast native UI (Metal on macOS, Direct3D 12 on Windows), Spotify search and playlists, queued playback through Soloist, playlist sorting, disk-cached album art, and system media controls (Now Playing / media keys) on macOS and Windows.
 
 The Playlists view includes **For You** mixes built from your Spotify top tracks, recently played tracks, and Corti history. You can optionally connect the **OpenCode API** in Settings (`⌘,`) to curate extra mixes with a cheap AI model.
