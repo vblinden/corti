@@ -694,6 +694,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
             if s.tab is .Playlists { maybe_refresh_for_you(mut s) }
         }
     }
+    if !s.demo { SearchWorker.warm_token(s.config.to_credentials()) }
     check_for_updates(mut s, false)
     s
 }
@@ -907,9 +908,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.palette_searching = false
             let seq = s.palette_search_seq
             if s.palette_query.trim().len() >= 2 && s.config.is_complete() && s.account is .Ready {
-                // Wait until typing pauses for 500 ms; a newer keystroke bumps `seq` so
+                // Wait until typing pauses briefly; a newer keystroke bumps `seq` so
                 // earlier scheduled searches are ignored.
-                cmds.after(std.time.millis(500), Msg.PaletteSearch(seq))
+                cmds.after(std.time.millis(180), Msg.PaletteSearch(seq))
             }
         }
         .PaletteSearch(seq) => {
@@ -1578,7 +1579,7 @@ priv fn art_retry_delay_ns(attempt: u64) -> i64 {
 /// retry backoff stay queued until their `not_before_ns`.
 priv fn pump_art_queue(mut s: State) needs { SearchWorker, std.sys.Clock } {
     let now = std.time.wall_ns()
-    while s.art_inflight.len() < 4u64 && s.art_queue.len() > 0u64 {
+    while s.art_inflight.len() < 6u64 && s.art_queue.len() > 0u64 {
         let pick: Option<u64> = .None
         for i in 0..s.art_queue.len() {
             if s.art_queue[i].not_before_ns <= now {
@@ -1602,7 +1603,7 @@ priv fn pump_art_queue(mut s: State) needs { SearchWorker, std.sys.Clock } {
 }
 
 /// Removes and returns the in-flight request for `uri`, if this outcome belonged to one of
-/// the app's queued artwork fetches (search preloads have no entry here).
+/// the app's queued artwork fetches.
 priv fn take_art_inflight(mut s: State, uri: str) -> Option<ArtRequest> {
     let found: Option<ArtRequest> = .None
     let kept: Vec<ArtRequest> = []
@@ -2672,7 +2673,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
 /// for texture upload (by `main` between turns) and clear their pending mark; search
 /// outcomes apply unless superseded by a newer search. Re-arms the short poll timer while
 /// anything is in flight. A non-blocking shared-slot read, so this never stalls the UI turn.
-/// Drains up to 32 finished worker outcomes per turn (artwork preloads arrive one per
+/// Drains up to 32 finished worker outcomes per turn (artwork results arrive one per
 /// image) and re-arms the timer while anything is still in flight.
 priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
     let processed = 0u64
@@ -3262,15 +3263,6 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 s.tab = .Search
                 s.phase = Phase.Results
                 s.notice = ""
-                for t in s.tracks {
-                    if t.art_url.len() == 0 { continue }
-                    if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
-                    let queued = false
-                    for job in s.art_outbox {
-                        if job.uri == t.uri { queued = true }
-                    }
-                    if !queued { s.art_pending.push(t.uri.clone()) }
-                }
                 session_save(s)
                 return true
             }
@@ -3315,6 +3307,10 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     s.palette_playlists = clone_playlists(found_pls)
                     s.palette_albums = clone_albums(found_albums)
                     s.palette_artists = clone_artists(found_artists)
+                    let palette_tracks = clone_tracks(s.palette_results)
+                    for t in palette_tracks {
+                        if t.art_url.len() > 0u64 { queue_art_job(mut s, t.uri.clone(), t.art_url.clone()) }
+                    }
                 }
                 return true
             }
@@ -3351,16 +3347,6 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             s.tab = .Search
             s.phase = Phase.Results
             s.notice = ""
-            // Track artwork still on its way from the worker (queued behind this outcome).
-            for t in s.tracks {
-                if t.art_url.len() == 0 { continue }
-                if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
-                let queued = false
-                for job in s.art_outbox {
-                    if job.uri == t.uri { queued = true }
-                }
-                if !queued { s.art_pending.push(t.uri.clone()) }
-            }
             true
         }
         .None => false
@@ -3481,11 +3467,22 @@ priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.
 
 priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if tab >= s.tabs.len() { return }
-    let filtered = sorted_tracks(clone_tracks(s.tabs[tab].tracks), s.tabs[tab].sort)
-    let list = if s.tabs[tab].filter.trim().len() > 0u64 { filter_tracks(filtered, s.tabs[tab].filter) } else { filtered }
+    let filtering = s.tabs[tab].filter.trim().len() > 0u64
+    let sort = s.tabs[tab].sort
+    let n = s.tabs[tab].tracks.len()
+    // Reuse the tab's cached sorted/filtered order instead of re-cloning and re-sorting the
+    // whole playlist on every play click.
+    let list = if filtering && s.tabs[tab].filtered_filter == s.tabs[tab].filter && s.tabs[tab].filtered_sort == sort && s.tabs[tab].filtered_len == n {
+        clone_tracks(s.tabs[tab].filtered_cache)
+    } else if !filtering && sort != 0u64 && s.tabs[tab].sorted_sort == sort && s.tabs[tab].sorted_cache.len() == n {
+        clone_tracks(s.tabs[tab].sorted_cache)
+    } else {
+        let filtered = sorted_tracks(clone_tracks(s.tabs[tab].tracks), sort)
+        if filtering { filter_tracks(filtered, s.tabs[tab].filter) } else { filtered }
+    }
     if i >= list.len() { return }
     s.queue_playlist_key = s.tabs[tab].key.clone()
-    s.queue_playlist_sort = s.tabs[tab].sort
+    s.queue_playlist_sort = sort
     s.queue_playlist_filter = s.tabs[tab].filter.clone()
     play_track_list(mut s, list, i, mut cmds)
 }
@@ -5784,14 +5781,6 @@ priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     s.tab = .Search
     s.phase = Phase.Results
     s.notice = ""
-    // Queue remaining artwork like a normal search tab.
-    for t in s.tracks {
-        if t.art_url.len() == 0 { continue }
-        if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
-        let queued = false
-        for job in s.art_outbox { if job.uri == t.uri { queued = true } }
-        if !queued { s.art_pending.push(t.uri.clone()) }
-    }
     s.queue_playlist_key = ""
     s.queue_playlist_sort = 0u64
     s.queue_playlist_filter = ""
@@ -6071,13 +6060,6 @@ priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Sear
         s.tab = .Search
         s.phase = Phase.Results
         s.notice = ""
-        for t in s.tracks {
-            if t.art_url.len() == 0 { continue }
-            if s.art.contains(t.uri) || str_in(s.art_pending, t.uri) { continue }
-            let queued = false
-            for job in s.art_outbox { if job.uri == t.uri { queued = true } }
-            if !queued { s.art_pending.push(t.uri.clone()) }
-        }
         session_save(s)
         if s.art_pending.len() > 0 { cmds.after(std.time.millis(30), Msg.SearchPoll) }
         return

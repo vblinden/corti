@@ -128,6 +128,22 @@ priv fn timeout() -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: 4_000, headers_ms: 8_000, total_ms: 10_000, idle_ms: 8_000 }
 }
 
+/// Builds a GET with bearer auth, JSON accept, standard timeout and response cap.
+priv fn get_json_request(token: str, url: str) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.get(url)
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    req
+}
+
+/// Decodes one buffered response into a JSON body, mapping HTTP and decode failures to `Error`.
+priv fn decode_json_response<T: std.Json>(resp: http.ClientResponse) -> T fails { Error } {
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    std.json.decode_bytes<T>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+}
+
 /// The most useful message inside a Spotify error body, or `""` when there is none.
 priv fn api_error_message(resp: http.ClientResponse) -> str {
     let api: ErrorEnvelope = std.json.decode_bytes<ErrorEnvelope>(resp.body.view_of()) catch {
@@ -196,8 +212,105 @@ pub fn search_tracks_first(token: str, query: str) -> Result<Vec<Track>, Error> 
     try search_page(token, query, 0)
 }
 
-/// One `/v1/search` page at `offset`.
-priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { http.Client } fails { Error } {
+/// First-page track searches for many queries at once, sent as one parallel batch. Results
+/// stay in input order; a failed query yields its own error without failing the others.
+pub fn search_tracks_first_batch(token: str, queries: Vec<str>) -> Vec<Result<Vec<Track>, Error>> needs { http.Client } fails { Error } {
+    let reqs: Vec<http.ClientRequest> = []
+    for q in queries {
+        reqs.push(search_page_request(token, q, 0u64)?)
+    }
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 8u64)
+    let out: Vec<Result<Vec<Track>, Error>> = []
+    for res in move results {
+        match res {
+            .Ok(resp) => {
+                if resp.status != 200u16 {
+                    out.push(Result.Err(.Api { status: resp.status, message: api_error_message(resp) }))
+                } else {
+                    let decoded: Result<SearchBody, std.json.Bad> = try std.json.decode_bytes<SearchBody>(resp.body.view_of())
+                    match decoded {
+                        .Ok(body) => {
+                            let list: Vec<Track> = []
+                            for t in move body.tracks.items { list.push(track_from_api(t, "")) }
+                            out.push(Result.Ok(move list))
+                        }
+                        .Err(_) => out.push(Result.Err(.Decode)),
+                    }
+                }
+            }
+            .Err(_) => out.push(Result.Err(.Network)),
+        }
+    }
+    out
+}
+
+/// One radio lookup batch: the seed artist's top tracks (when an artist id is given) plus
+/// first-page track searches for the planned artist/mood queries, all in one parallel batch.
+pub struct RadioBatch {
+    pub top: Option<Vec<Track>> = Option.None
+    pub searches: Vec<Result<Vec<Track>, Error>> = []
+}
+
+pub fn radio_batch(token: str, artist_id: str, queries: Vec<str>) -> RadioBatch needs { http.Client } fails { Error } {
+    let reqs: Vec<http.ClientRequest> = []
+    let has_top = artist_id.len() > 0u64
+    if has_top {
+        reqs.push(get_json_request(token, "https://api.spotify.com/v1/artists/${artist_id}/top-tracks?market=US")?)
+    }
+    for q in queries {
+        reqs.push(search_page_request(token, q, 0u64)?)
+    }
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 8u64)
+    let top: Option<Vec<Track>> = Option.None
+    if has_top {
+        match results.try_remove(0u64) {
+            .Some(top_res) => {
+                match top_res {
+                    .Ok(resp) => {
+                        if resp.status == 200u16 {
+                            let decoded: Result<ArtistTopTracksBody, std.json.Bad> = try std.json.decode_bytes<ArtistTopTracksBody>(resp.body.view_of())
+                            match decoded {
+                                .Ok(body) => {
+                                    let list: Vec<Track> = []
+                                    for t in move body.tracks { list.push(track_from_api(t, "")) }
+                                    top = Option.Some(move list)
+                                }
+                                .Err(_) => {}
+                            }
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let searches: Vec<Result<Vec<Track>, Error>> = []
+    for res in move results {
+        match res {
+            .Ok(resp) => {
+                if resp.status != 200u16 {
+                    searches.push(Result.Err(.Api { status: resp.status, message: api_error_message(resp) }))
+                } else {
+                    let decoded: Result<SearchBody, std.json.Bad> = try std.json.decode_bytes<SearchBody>(resp.body.view_of())
+                    match decoded {
+                        .Ok(body) => {
+                            let list: Vec<Track> = []
+                            for t in move body.tracks.items { list.push(track_from_api(t, "")) }
+                            searches.push(Result.Ok(move list))
+                        }
+                        .Err(_) => searches.push(Result.Err(.Decode)),
+                    }
+                }
+            }
+            .Err(_) => searches.push(Result.Err(.Network)),
+        }
+    }
+    RadioBatch { top, searches }
+}
+
+/// Builds one `/v1/search` request for tracks at `offset`.
+priv fn search_page_request(token: str, query: str, offset: u64) -> http.ClientRequest fails { Error } {
     let url: str = "${SEARCH_URL}${offset}&q="
     std.url.encode_component(mut url, query)
     let req = http.ClientRequest.get(url)
@@ -205,6 +318,12 @@ priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { h
     req = req.with_header("Accept", "application/json") ?? fail Error.Request
     req = req.with_timeout(timeout())
     req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    req
+}
+
+/// One `/v1/search` page at `offset`.
+priv fn search_page(token: str, query: str, offset: u64) -> Vec<Track> needs { http.Client } fails { Error } {
+    let req = search_page_request(token, query, offset)?
     let resp = http.Client.execute(req) catch {
         err => { let _ = err; fail .Network }
     }
@@ -326,6 +445,14 @@ pub struct Artist {
     pub image_url: str = ""
     pub followers: u64 = 0
     pub genres: str = ""
+}
+
+/// Combined results from one `/v1/search` request across songs, playlists, albums and artists.
+pub struct SearchResults {
+    pub tracks: Vec<Track> = []
+    pub playlists: Vec<Playlist> = []
+    pub albums: Vec<Album> = []
+    pub artists: Vec<Artist> = []
 }
 
 /// One Spotify Connect playback device returned by `/me/player/devices`.
@@ -521,6 +648,92 @@ priv struct SearchArtistsBody {
 }
 
 @derive(std.Json)
+priv struct CombinedSearchBody {
+    tracks: TracksPage = TracksPage {}
+    playlists: SearchPlaylistsPage = SearchPlaylistsPage {}
+    albums: SearchAlbumsPage = SearchAlbumsPage {}
+    artists: SearchArtistsPage = SearchArtistsPage {}
+}
+
+/// One combined `/v1/search` request for songs, playlists, albums and artists at offset 0;
+/// when the first track page is full, fetches the remaining two track pages in one parallel
+/// batch so a search still returns up to 30 songs in at most two round trips.
+pub fn search_all(token: str, query: str) -> SearchResults needs { http.Client } fails { Error } {
+    let url: str = "https://api.spotify.com/v1/search?type=track,playlist,album,artist&limit=10&q="
+    std.url.encode_component(mut url, query)
+    let req = http.ClientRequest.get(url)
+    req = req.with_bearer(token) ?? fail Error.Request
+    req = req.with_header("Accept", "application/json") ?? fail Error.Request
+    req = req.with_timeout(timeout())
+    req = req.with_max_response_bytes(MAX_BODY_BYTES)
+    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
+    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
+    let body: CombinedSearchBody = std.json.decode_bytes<CombinedSearchBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    let tracks: Vec<Track> = []
+    for t in move body.tracks.items {
+        tracks.push(track_from_api(t, ""))
+    }
+    if tracks.len() >= SEARCH_PAGE_SIZE {
+        let pagereqs: Vec<http.ClientRequest> = [
+            search_page_request(token, query, SEARCH_PAGE_SIZE)?,
+            search_page_request(token, query, SEARCH_PAGE_SIZE * 2u64)?,
+        ]
+        let page_results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(pagereqs.view_of(), 2u64)
+        for page_res in move page_results {
+            match page_res {
+                .Ok(page_resp) => {
+                    if page_resp.status != 200u16 { break }
+                    let page: SearchBody = std.json.decode_bytes<SearchBody>(page_resp.body.view_of()) catch { err => { let _ = err; break } }
+                    let page_len = page.tracks.items.len()
+                    for t in move page.tracks.items { tracks.push(track_from_api(t, "")) }
+                    if page_len < SEARCH_PAGE_SIZE { break }
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    let playlists: Vec<Playlist> = []
+    for entry in move body.playlists.items {
+        match entry {
+            .Some(p) => {
+                let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
+                if p.id.len() > 0u64 {
+                    let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
+                    let image_url = playlist_image_url(p.images)
+                    playlists.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
+                }
+            }
+            .None => {}
+        }
+    }
+    let albums: Vec<Album> = []
+    for entry in move body.albums.items {
+        match entry {
+            .Some(a) => {
+                match album_from_api(move a) {
+                    .Some(al) => albums.push(al),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let artists: Vec<Artist> = []
+    for entry in move body.artists.items {
+        match entry {
+            .Some(a) => {
+                if a.id.len() > 0u64 {
+                    let image_url = playlist_image_url(a.images)
+                    artists.push(Artist { id: a.id, name: a.name, uri: a.uri, image_url })
+                }
+            }
+            .None => {}
+        }
+    }
+    SearchResults { tracks, playlists, albums, artists }
+}
+
+@derive(std.Json)
 priv struct ArtistAlbumsBody {
     items: Vec<Option<ApiAlbum>> = []
     next: Option<str> = .None
@@ -562,35 +775,45 @@ priv fn playlist_image_url(images: Vec<ApiImage>) -> str {
     move url
 }
 
-/// Fetches the signed-in user's playlists, paging 50 at a time (capped at 200).
+/// Appends one page of playlist objects to `out`.
+priv fn append_playlist_items(mut out: Vec<Playlist>, move items: Vec<ApiPlaylist>) {
+    for p in move items {
+        // 2026 API: `items.total`; older responses carry `tracks.total`.
+        let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
+        let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
+        let image_url = playlist_image_url(p.images)
+        out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
+    }
+}
+
+/// Fetches the signed-in user's playlists: the first page of 50, then any remaining pages
+/// (up to 200 total) in one parallel batch when the first page is full.
 pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails { Error } {
+    let first_req = get_json_request(token, "${ME_PLAYLISTS_URL}0")?
+    let first_resp = http.Client.execute(first_req) catch { err => { let _ = err; fail .Network } }
+    if first_resp.status != 200u16 { fail .Api { status: first_resp.status, message: api_error_message(first_resp) } }
+    let first_page: PlaylistsPage = std.json.decode_bytes<PlaylistsPage>(first_resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+    let first_count = first_page.items.len()
     let out: Vec<Playlist> = []
-    let offset: u64 = 0
-    let pages: u64 = 0
-    while pages < 4u64 {
-        let url = "${ME_PLAYLISTS_URL}${offset}"
-        let req = http.ClientRequest.get(url)
-        req = req.with_bearer(token) ?? fail Error.Request
-        req = req.with_header("Accept", "application/json") ?? fail Error.Request
-        req = req.with_timeout(timeout())
-        req = req.with_max_response_bytes(MAX_BODY_BYTES)
-        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-        if resp.status != 200u16 {
-            if out.len() > 0 { return out }
-            fail .Api { status: resp.status, message: api_error_message(resp) }
+    append_playlist_items(mut out, move first_page.items)
+    if first_count < 50u64 { return out }
+    let reqs: Vec<http.ClientRequest> = [
+        get_json_request(token, "${ME_PLAYLISTS_URL}50")?,
+        get_json_request(token, "${ME_PLAYLISTS_URL}100")?,
+        get_json_request(token, "${ME_PLAYLISTS_URL}150")?,
+    ]
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 3u64)
+    for res in move results {
+        match res {
+            .Ok(resp) => {
+                if resp.status != 200u16 { break }
+                let page: PlaylistsPage = std.json.decode_bytes<PlaylistsPage>(resp.body.view_of()) catch { err => { let _ = err; break } }
+                let count = page.items.len()
+                append_playlist_items(mut out, move page.items)
+                if count < 50u64 { break }
+            }
+            .Err(_) => break,
         }
-        let page: PlaylistsPage = std.json.decode_bytes<PlaylistsPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
-        let count = page.items.len()
-        for p in move page.items {
-            // 2026 API: `items.total`; older responses carry `tracks.total`.
-            let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
-            let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
-            let image_url = playlist_image_url(p.images)
-            out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
-        }
-        if count < 50u64 { return out }
-        offset += 50u64
-        pages += 1u64
     }
     out
 }
@@ -598,40 +821,6 @@ pub fn fetch_playlists(token: str) -> Vec<Playlist> needs { http.Client } fails 
 @derive(std.Json)
 priv struct SearchPlaylistsPage {
     items: Vec<Option<ApiPlaylist>> = []
-}
-
-@derive(std.Json)
-priv struct SearchPlaylistsBody {
-    playlists: SearchPlaylistsPage = SearchPlaylistsPage {}
-}
-
-/// Searches the Spotify catalogue for playlists matching `query` (first page, up to 10).
-pub fn search_playlists(token: str, query: str) -> Vec<Playlist> needs { http.Client } fails { Error } {
-    let url: str = "https://api.spotify.com/v1/search?type=playlist&limit=10&q="
-    std.url.encode_component(mut url, query)
-    let req = http.ClientRequest.get(url)
-    req = req.with_bearer(token) ?? fail Error.Request
-    req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_timeout(timeout())
-    req = req.with_max_response_bytes(MAX_BODY_BYTES)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-    let body: SearchPlaylistsBody = std.json.decode_bytes<SearchPlaylistsBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
-    let out: Vec<Playlist> = []
-    for entry in move body.playlists.items {
-        match entry {
-            .Some(p) => {
-                let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
-                if p.id.len() > 0 {
-                    let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
-                    let image_url = playlist_image_url(p.images)
-                    out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
-                }
-            }
-            .None => {}
-        }
-    }
-    move out
 }
 
 /// Joins artist names from an album/artist search object.
@@ -735,71 +924,100 @@ pub fn fetch_album_tracks(token: str, album_id: str) -> Vec<Track> needs { http.
     move out
 }
 
-/// Fetches an artist's top tracks for the in-app artist tab.
-pub fn fetch_artist_top_tracks(token: str, artist_id: str) -> Vec<Track> needs { http.Client } fails { Error } {
-    let req = http.ClientRequest.get("https://api.spotify.com/v1/artists/${artist_id}/top-tracks?market=US")
-    req = req.with_bearer(token) ?? fail Error.Request
-    req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_timeout(timeout())
-    req = req.with_max_response_bytes(MAX_BODY_BYTES)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-    let body: ArtistTopTracksBody = std.json.decode_bytes<ArtistTopTracksBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
-    let out: Vec<Track> = []
-    for t in move body.tracks { out.push(track_from_api(t, "")) }
-    move out
+/// Everything one artist page needs: details, popular tracks and albums.
+pub struct ArtistPageData {
+    pub artist: Artist = Artist { id: "", name: "", uri: "" }
+    pub tracks: Vec<Track> = []
+    pub albums: Vec<Album> = []
 }
 
-/// Fetches full artist details (image, follower count, genres).
-pub fn fetch_artist_details(token: str, artist_id: str) -> Artist needs { http.Client } fails { Error } {
-    let req = http.ClientRequest.get("https://api.spotify.com/v1/artists/${artist_id}")
-    req = req.with_bearer(token) ?? fail Error.Request
-    req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_timeout(timeout())
-    req = req.with_max_response_bytes(MAX_BODY_BYTES)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-    let a: ApiArtist = std.json.decode_bytes<ApiArtist>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
-    let image_url = playlist_image_url(a.images)
-    let genres = join_genres(a.genres)
-    Artist { id: a.id, name: a.name, uri: a.uri, image_url, followers: a.followers.total, genres }
-}
-
-/// Fetches an artist's albums and singles, newest first (pages of 10, up to 60).
-pub fn fetch_artist_albums(token: str, artist_id: str) -> Vec<Album> needs { http.Client } fails { Error } {
-    let out: Vec<Album> = []
-    let offset = 0u64
-    let more = true
-    while more && offset < 60u64 {
-        // This endpoint rejects limit > 10 with 400 Invalid limit; walk pages instead.
-        let req = http.ClientRequest.get("https://api.spotify.com/v1/artists/${artist_id}/albums?include_groups=album,single&limit=10&offset=${offset}&market=US")
-        req = req.with_bearer(token) ?? fail Error.Request
-        req = req.with_header("Accept", "application/json") ?? fail Error.Request
-        req = req.with_timeout(timeout())
-        req = req.with_max_response_bytes(MAX_BODY_BYTES)
-        let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-        if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-        let body: ArtistAlbumsBody = std.json.decode_bytes<ArtistAlbumsBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
-        let has_next = match body.next {
-            .Some(n) => n.len() > 0u64,
-            .None => false,
+/// One artist page fetch: details, top tracks and the first albums page go out together in
+/// one parallel batch; further album pages (up to 60 albums) then load as one parallel batch.
+pub fn fetch_artist_page_data(token: str, artist_id: str, name: str) -> ArtistPageData needs { http.Client } fails { Error } {
+    let reqs: Vec<http.ClientRequest> = [
+        get_json_request(token, "https://api.spotify.com/v1/artists/${artist_id}")?,
+        get_json_request(token, "https://api.spotify.com/v1/artists/${artist_id}/top-tracks?market=US")?,
+        get_json_request(token, "https://api.spotify.com/v1/artists/${artist_id}/albums?include_groups=album,single&limit=10&offset=0&market=US")?,
+    ]
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 3u64)
+    let details_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let top_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let albums_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let artist = match details_res {
+        .Ok(resp) => {
+            let a: ApiArtist = decode_json_response<ApiArtist>(resp)?
+            let image_url = playlist_image_url(a.images)
+            let genres = join_genres(a.genres)
+            Artist { id: a.id, name: a.name, uri: a.uri, image_url, followers: a.followers.total, genres }
         }
-        let page_count = body.items.len()
-        for entry in move body.items {
-            match entry {
-                .Some(a) => {
-                    match album_from_api(move a) {
-                        .Some(al) => out.push(al),
+        .Err(_) => fail .Network,
+    }
+    let artist_name = if artist.name.len() > 0u64 { artist.name.clone() } else { name.clone() }
+    let tracks: Vec<Track> = []
+    let top_ok: bool = match top_res {
+        .Ok(resp) => if resp.status == 200u16 {
+            let body: ArtistTopTracksBody = decode_json_response<ArtistTopTracksBody>(resp)?
+            for t in move body.tracks { tracks.push(track_from_api(t, "")) }
+            true
+        } else {
+            false
+        },
+        .Err(_) => false,
+    }
+    if !top_ok && artist_name.len() > 0u64 {
+        let fallback: Result<Vec<Track>, Error> = try search_tracks(token, "artist:\"${artist_name}\"")
+        match fallback {
+            .Ok(list) => { for t in move list { tracks.push(t) } }
+            .Err(_) => {}
+        }
+    }
+    let albums: Vec<Album> = []
+    let albums_next = false
+    match albums_res {
+        .Ok(resp) => {
+            if resp.status == 200u16 {
+                let body: ArtistAlbumsBody = decode_json_response<ArtistAlbumsBody>(resp)?
+                let page_count = body.items.len()
+                albums_next = page_count > 0u64 && match body.next { .Some(n) => n.len() > 0u64, .None => false }
+                for entry in move body.items {
+                    match entry {
+                        .Some(a) => match album_from_api(move a) { .Some(al) => albums.push(al), .None => {} }
                         .None => {}
                     }
                 }
-                .None => {}
             }
         }
-        offset += page_count
-        if !has_next || page_count == 0u64 { more = false }
+        .Err(_) => {}
     }
-    move out
+    if albums_next {
+        let extra: Vec<http.ClientRequest> = []
+        let offset = 10u64
+        while offset < 60u64 {
+            let url = "https://api.spotify.com/v1/artists/${artist_id}/albums?include_groups=album,single&limit=10&offset=${offset}&market=US"
+            extra.push(get_json_request(token, url)?)
+            offset += 10u64
+        }
+        let more_results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(extra.view_of(), 5u64)
+        for r in move more_results {
+            match r {
+                .Ok(resp) => {
+                    if resp.status != 200u16 { break }
+                    let body: ArtistAlbumsBody = std.json.decode_bytes<ArtistAlbumsBody>(resp.body.view_of()) catch { err => { let _ = err; break } }
+                    let page_count = body.items.len()
+                    let has_next = match body.next { .Some(n) => n.len() > 0u64, .None => false }
+                    for entry in move body.items {
+                        match entry {
+                            .Some(a) => match album_from_api(move a) { .Some(al) => albums.push(al), .None => {} }
+                            .None => {}
+                        }
+                    }
+                    if !has_next || page_count == 0u64 { break }
+                }
+                .Err(_) => break,
+            }
+        }
+    }
+    ArtistPageData { artist, tracks, albums }
 }
 
 /// Fetches full playlist metadata (description, owner, followers, track total).
@@ -830,19 +1048,30 @@ priv struct RecentlyPlayedBody {
     items: Vec<Option<RecentlyPlayedEntry>> = []
 }
 
-/// Fetches the signed-in user's top tracks for `time_range` (`short_term` ~4 weeks,
-/// `medium_term` ~6 months, `long_term` ~1 year), capped at Spotify's 50-item limit.
-pub fn fetch_top_tracks(token: str, time_range: str, limit: u64) -> Vec<Track> needs { http.Client } fails { Error } {
-    let cap = if limit > 50u64 || limit == 0u64 { 50u64 } else { limit }
-    let url = "https://api.spotify.com/v1/me/top/tracks?time_range=${time_range}&limit=${cap}"
-    let req = http.ClientRequest.get(url)
-    req = req.with_bearer(token) ?? fail Error.Request
-    req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_timeout(timeout())
-    req = req.with_max_response_bytes(MAX_BODY_BYTES)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-    let body: TracksPage = std.json.decode_bytes<TracksPage>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+/// Listening history behind the For You mixes: top tracks over all three time ranges plus
+/// recently played tracks, fetched together in one parallel batch.
+pub struct ListeningData {
+    pub recent: Vec<Track> = []
+    pub top_short: Vec<Track> = []
+    pub top_medium: Vec<Track> = []
+    pub top_long: Vec<Track> = []
+}
+
+priv fn decode_top_page(res: Result<http.ClientResponse, http.ClientError>) -> TracksPage fails { Error } {
+    match res {
+        .Ok(resp) => decode_json_response<TracksPage>(resp)?,
+        .Err(_) => fail .Network,
+    }
+}
+
+priv fn decode_recent_page(res: Result<http.ClientResponse, http.ClientError>) -> RecentlyPlayedBody fails { Error } {
+    match res {
+        .Ok(resp) => decode_json_response<RecentlyPlayedBody>(resp)?,
+        .Err(_) => fail .Network,
+    }
+}
+
+priv fn tracks_from_top_page(move body: TracksPage) -> Vec<Track> {
     let out: Vec<Track> = []
     for t in move body.items {
         if t.uri.len() > 0u64 && !t.uri.starts_with("spotify:track:") { continue }
@@ -851,16 +1080,7 @@ pub fn fetch_top_tracks(token: str, time_range: str, limit: u64) -> Vec<Track> n
     out
 }
 
-/// Fetches the signed-in user's recently played tracks (newest first, deduped by URI).
-pub fn fetch_recently_played(token: str) -> Vec<Track> needs { http.Client } fails { Error } {
-    let req = http.ClientRequest.get("https://api.spotify.com/v1/me/player/recently-played?limit=50")
-    req = req.with_bearer(token) ?? fail Error.Request
-    req = req.with_header("Accept", "application/json") ?? fail Error.Request
-    req = req.with_timeout(timeout())
-    req = req.with_max_response_bytes(MAX_BODY_BYTES)
-    let resp = http.Client.execute(req) catch { err => { let _ = err; fail .Network } }
-    if resp.status != 200u16 { fail .Api { status: resp.status, message: api_error_message(resp) } }
-    let body: RecentlyPlayedBody = std.json.decode_bytes<RecentlyPlayedBody>(resp.body.view_of()) catch { err => { let _ = err; fail .Decode } }
+priv fn tracks_from_recent_page(move body: RecentlyPlayedBody) -> Vec<Track> {
     let out: Vec<Track> = []
     let seen: Vec<str> = []
     for entry in move body.items {
@@ -880,7 +1100,26 @@ pub fn fetch_recently_played(token: str) -> Vec<Track> needs { http.Client } fai
             .None => {}
         }
     }
-    move out
+    out
+}
+
+pub fn fetch_listening_data(token: str) -> ListeningData needs { http.Client } fails { Error } {
+    let reqs: Vec<http.ClientRequest> = [
+        get_json_request(token, "https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=50")?,
+        get_json_request(token, "https://api.spotify.com/v1/me/top/tracks?time_range=medium_term&limit=50")?,
+        get_json_request(token, "https://api.spotify.com/v1/me/top/tracks?time_range=long_term&limit=50")?,
+        get_json_request(token, "https://api.spotify.com/v1/me/player/recently-played?limit=50")?,
+    ]
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), 4u64)
+    let short_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let medium_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let long_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let recent_res = match results.try_remove(0u64) { .Some(r) => r, .None => fail .Decode }
+    let top_short = tracks_from_top_page(decode_top_page(short_res)?)
+    let top_medium = tracks_from_top_page(decode_top_page(medium_res)?)
+    let top_long = tracks_from_top_page(decode_top_page(long_res)?)
+    let recent = tracks_from_recent_page(decode_recent_page(recent_res)?)
+    ListeningData { recent, top_short, top_medium, top_long }
 }
 
 /// Lists the account's available Spotify Connect devices.

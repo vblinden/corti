@@ -226,6 +226,10 @@ priv layer RecordingSearchWorker(rec: std.sync.Shared<std.sync.Mutex<Recorder>>)
         })
     }
 
+    fn warm_token(creds: spotify.Credentials) -> () {
+        let _ = creds
+    }
+
     fn fetch_art(uri: str, url: str) -> () {
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.art_fetches += 1
@@ -1151,7 +1155,7 @@ test "history virtualizes rows, loads art lazily and has a scrollbar" {
         assert st.history_vlist is .Some(_)
         assert str_in(st.art_pending, "spotify:track:h0")
         assert st.art_pending.len() < 60u64
-        assert st.art_inflight.len() == 4u64
+        assert st.art_inflight.len() == 6u64
 
         let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
         w.prefer(.Instant)
@@ -2580,10 +2584,10 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         assert str_in(st.art_pending, "spotify:track:t0")
         assert st.art_pending.len() > 0u64
         assert st.art_pending.len() < 60u64
-        // Only four artwork fetches run at once; the rest wait in the queue.
-        assert st.art_inflight.len() == 4u64
+        // Only six artwork fetches run at once; the rest wait in the queue.
+        assert st.art_inflight.len() == 6u64
         assert st.art_queue.len() > 0u64
-        assert recorded(rec).art_fetches == 4u64
+        assert recorded(rec).art_fetches == 6u64
         let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -2628,7 +2632,7 @@ test "large playlist virtualizes rendered rows and loads art only for the visibl
         // backlog is under the cap.
         assert st.art_queue.len() < 60u64
         assert str_in(st.art_pending, "spotify:track:t4")
-        assert recorded(rec).art_fetches == 4u64
+        assert recorded(rec).art_fetches == 6u64
         let w2 = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
         w2.prefer(.Instant)
         let sh2 = ui.FakeShell {}

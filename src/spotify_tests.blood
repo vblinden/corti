@@ -64,6 +64,44 @@ test "search pages through 10-result pages (Personal-tier limit)" {
     }
 }
 
+test "combined search returns all categories and pages extra tracks in parallel" {
+    provide { http.Client.Stub(.empty()) } {
+        let page1_tracks: str = ""
+        for i in 0..10u64 {
+            if i > 0u64 { page1_tracks.push(",") }
+            page1_tracks.push("{\"id\":\"p${i}\",\"name\":\"P${i}\",\"uri\":\"spotify:track:p${i}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}")
+        }
+        let page2_tracks: str = ""
+        for i in 0..10u64 {
+            if i > 0u64 { page2_tracks.push(",") }
+            page2_tracks.push("{\"id\":\"q${i}\",\"name\":\"Q${i}\",\"uri\":\"spotify:track:q${i}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}")
+        }
+        let page3_tracks: str = ""
+        for i in 0..5u64 {
+            if i > 0u64 { page3_tracks.push(",") }
+            page3_tracks.push("{\"id\":\"r${i}\",\"name\":\"R${i}\",\"uri\":\"spotify:track:r${i}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}")
+        }
+        let combined = "{\"tracks\":{\"items\":[${page1_tracks}]},\"playlists\":{\"items\":[null,{\"id\":\"pl1\",\"name\":\"Mix\",\"uri\":\"spotify:playlist:pl1\",\"owner\":{\"display_name\":\"Emma\"},\"items\":{\"total\":42}}]},\"albums\":{\"items\":[{\"id\":\"al1\",\"name\":\"Record\",\"uri\":\"spotify:album:al1\",\"artists\":[{\"name\":\"A\"}]}]},\"artists\":{\"items\":[{\"id\":\"ar1\",\"name\":\"Artist\",\"uri\":\"spotify:artist:ar1\"}]}}"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=track,playlist,album,artist&limit=10&q=parallel" }, 200u16, combined)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=track&limit=10&offset=10&q=parallel" }, 200u16, "{\"tracks\":{\"items\":[${page2_tracks}]}}")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/search?type=track&limit=10&offset=20&q=parallel" }, 200u16, "{\"tracks\":{\"items\":[${page3_tracks}]}}")
+        let results = spotify.search_all("tok", "parallel")?
+        assert results.tracks.len() == 25u64
+        assert results.tracks[0].id == "p0" && results.tracks[10].id == "q0" && results.tracks[24].id == "r4"
+        assert results.playlists.len() == 1u64 && results.playlists[0].name == "Mix"
+        assert results.albums.len() == 1u64 && results.albums[0].name == "Record"
+        assert results.artists.len() == 1u64 && results.artists[0].name == "Artist"
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+    provide { http.Client.Stub(.empty()) } {
+        // A short first page is the whole result: no extra requests.
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, SEARCH_BODY)
+        let results = spotify.search_all("tok", "daft punk")?
+        assert results.tracks.len() == 2u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
 test "playlists decode the 2026 items.total track count" {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_get("/v1/me/playlists", 200u16, r#"{"items":[{"id":"p1","name":"Favorieten","uri":"spotify:playlist:p1","description":"my favourites","followers":{"total":123},"items":{"total":1060},"owner":{"display_name":"Vince"}},{"id":"p2","name":"Old shape","uri":"spotify:playlist:p2","tracks":{"total":7},"owner":{"display_name":"Vince"}}]}"#)
@@ -93,44 +131,41 @@ test "search fetches albums and artists with images, plus their tracks" {
         http.ClientStubCtrl.on_get("/v1/albums/al1/tracks", 200u16, r#"{"items":[{"id":"t1","name":"honeybee","uri":"spotify:track:t1","duration_ms":1000,"artists":[{"name":"Olivia Rodrigo"}]}]}"#)
         let atracks = spotify.fetch_album_tracks("tok", "al1")?
         assert atracks.len() == 1u64 && atracks[0].name == "honeybee"
+    }
+}
+
+test "artist page batch parses details, top tracks and albums" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/artists/ar1", 200u16, r#"{"id":"ar1","name":"Olivia Rodrigo","uri":"spotify:artist:ar1","followers":{"total":1234567},"genres":["pop","dance pop"],"images":[{"url":"https://img.example/r640.jpg","width":640,"height":640},{"url":"https://img.example/r160.jpg","width":160,"height":160}]}"#)
         http.ClientStubCtrl.on_get("/v1/artists/ar1/top-tracks", 200u16, r#"{"tracks":[{"id":"t2","name":"vampire","uri":"spotify:track:t2","duration_ms":1000,"artists":[{"name":"Olivia Rodrigo"}],"album":{"name":"GUTS","images":[{"url":"https://img.example/g.jpg","width":64,"height":64}]}}]}"#)
-        let rtracks = spotify.fetch_artist_top_tracks("tok", "ar1")?
-        assert rtracks.len() == 1u64 && rtracks[0].name == "vampire" && rtracks[0].art_url == "https://img.example/g.jpg"
-    }
-}
-
-test "artist details and albums parse followers, genres, cover art and album type" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1" }, 200u16, r#"{"id":"ar1","name":"Olivia Rodrigo","uri":"spotify:artist:ar1","followers":{"total":1234567},"genres":["pop","dance pop"],"images":[{"url":"https://img.example/r640.jpg","width":640,"height":640},{"url":"https://img.example/r160.jpg","width":160,"height":160}]}"#)
-        let ar = spotify.fetch_artist_details("tok", "ar1")?
-        assert ar.name == "Olivia Rodrigo" && ar.followers == 1234567u64
-        assert ar.genres == "pop, dance pop"
-        assert ar.image_url == "https://img.example/r160.jpg"
-
         http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1/albums?include_groups=album,single&limit=10&offset=0&market=US" }, 200u16, r#"{"items":[null,{"id":"al1","name":"GUTS","uri":"spotify:album:al1","album_type":"album","total_tracks":12,"release_date":"2023-09-08","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/guts.jpg","width":640,"height":640}]},{"id":"s1","name":"drivers license","uri":"spotify:album:s1","album_type":"single","total_tracks":1,"release_date":"2021-01-08","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/dl.jpg","width":640,"height":640}]}],"next":"https://api.spotify.com/v1/artists/ar1/albums?offset=2"}"#)
-        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1/albums?include_groups=album,single&limit=10&offset=3&market=US" }, 200u16, r#"{"items":[{"id":"s2","name":"deja vu","uri":"spotify:album:s2","album_type":"single","total_tracks":1,"release_date":"2021-04-01","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/dv.jpg","width":640,"height":640}]}],"next":null}"#)
-        let albums = spotify.fetch_artist_albums("tok", "ar1")?
-        assert albums.len() == 3u64
-        assert albums[0].name == "GUTS" && albums[0].album_type == "album" && albums[0].track_count == 12u64
-        assert albums[0].artists == "Olivia Rodrigo" && albums[0].image_url == "https://img.example/guts.jpg"
-        assert albums[1].name == "drivers license" && albums[1].album_type == "single"
-        assert albums[2].name == "deja vu" && albums[2].album_type == "single"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/artists/ar1/albums?include_groups=album,single&limit=10&offset=10&market=US" }, 200u16, r#"{"items":[{"id":"s2","name":"deja vu","uri":"spotify:album:s2","album_type":"single","total_tracks":1,"release_date":"2021-04-01","artists":[{"name":"Olivia Rodrigo"}],"images":[{"url":"https://img.example/dv.jpg","width":640,"height":640}]}],"next":null}"#)
+        let page = spotify.fetch_artist_page_data("tok", "ar1", "Olivia Rodrigo")?
+        assert page.artist.name == "Olivia Rodrigo" && page.artist.followers == 1234567u64
+        assert page.artist.genres == "pop, dance pop"
+        assert page.artist.image_url == "https://img.example/r160.jpg"
+        assert page.tracks.len() == 1u64 && page.tracks[0].name == "vampire" && page.tracks[0].art_url == "https://img.example/g.jpg"
+        assert page.albums.len() == 3u64
+        assert page.albums[0].name == "GUTS" && page.albums[0].album_type == "album" && page.albums[0].track_count == 12u64
+        assert page.albums[0].artists == "Olivia Rodrigo" && page.albums[0].image_url == "https://img.example/guts.jpg"
+        assert page.albums[1].name == "drivers license" && page.albums[1].album_type == "single"
+        assert page.albums[2].name == "deja vu" && page.albums[2].album_type == "single"
     }
 }
 
-test "playlist search skips null entries and reads items.total" {
+test "combined search skips null playlist entries and reads items.total" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"playlists":{"items":[null,{"id":"p1","name":"Chill Techno","uri":"spotify:playlist:p1","items":{"total":61},"owner":{"display_name":"Emma"},"images":[{"url":"https://img.example/cover.jpg","width":null,"height":null}]},null]}}"#)
-        let playlists = spotify.search_playlists("tok", "chill techno")?
-        assert playlists.len() == 1u64
-        assert playlists[0].id == "p1"
-        assert playlists[0].name == "Chill Techno"
-        assert playlists[0].track_count == 61u64
-        assert playlists[0].owner == "Emma"
-        assert playlists[0].image_url == "https://img.example/cover.jpg"
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[]},"playlists":{"items":[null,{"id":"p1","name":"Chill Techno","uri":"spotify:playlist:p1","items":{"total":61},"owner":{"display_name":"Emma"},"images":[{"url":"https://img.example/cover.jpg","width":null,"height":null}]},null]}}"#)
+        let results = spotify.search_all("tok", "chill techno")?
+        assert results.playlists.len() == 1u64
+        assert results.playlists[0].id == "p1"
+        assert results.playlists[0].name == "Chill Techno"
+        assert results.playlists[0].track_count == 61u64
+        assert results.playlists[0].owner == "Emma"
+        assert results.playlists[0].image_url == "https://img.example/cover.jpg"
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
-        assert sent[0].url == "https://api.spotify.com/v1/search?type=playlist&limit=10&q=chill%20techno"
+        assert sent[0].url == "https://api.spotify.com/v1/search?type=track,playlist,album,artist&limit=10&q=chill%20techno"
     }
 }
 
@@ -189,22 +224,31 @@ test "playlist details fetch description, owner, followers and track total" {
     }
 }
 
-test "top tracks and recently played decode with time ranges and dedupe" {
+test "listening data batch decodes all time ranges and dedupes recently played" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/me/top/tracks", 200u16, r#"{"items":[{"id":"t1","name":"Top One","uri":"spotify:track:t1","duration_ms":200000,"artists":[{"name":"A"}],"album":{"name":"Alb","images":[{"url":"https://img.example/64.jpg","width":64}]}},{"id":"ep","name":"Episode","uri":"spotify:episode:ep","duration_ms":1000,"artists":[],"album":{"name":""}}]}"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/me/top/tracks?time_range=short_term&limit=50" }, 200u16, r#"{"items":[{"id":"t1","name":"Short One","uri":"spotify:track:t1","duration_ms":200000,"artists":[{"name":"A"}],"album":{"name":"Alb","images":[{"url":"https://img.example/64.jpg","width":64}]}},{"id":"ep","name":"Episode","uri":"spotify:episode:ep","duration_ms":1000,"artists":[],"album":{"name":""}}]}"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/me/top/tracks?time_range=medium_term&limit=50" }, 200u16, r#"{"items":[{"id":"t3","name":"Medium One","uri":"spotify:track:t3","duration_ms":200000,"artists":[{"name":"C"}],"album":{"name":"Alb3"}}]}"#)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/me/top/tracks?time_range=long_term&limit=50" }, 200u16, r#"{"items":[{"id":"t4","name":"Long One","uri":"spotify:track:t4","duration_ms":200000,"artists":[{"name":"D"}],"album":{"name":"Alb4"}}]}"#)
         http.ClientStubCtrl.on_get("/v1/me/player/recently-played", 200u16, r#"{"items":[{"track":{"id":"t1","name":"Top One","uri":"spotify:track:t1","duration_ms":200000,"artists":[{"name":"A"}],"album":{"name":"Alb"}},"played_at":"2026-01-01T00:00:00Z"},{"track":{"id":"t2","name":"Second","uri":"spotify:track:t2","duration_ms":150000,"artists":[{"name":"B"}],"album":{"name":"Alb2"}}},{"track":{"id":"t1","name":"Top One","uri":"spotify:track:t1","duration_ms":200000,"artists":[{"name":"A"}],"album":{"name":"Alb"}}}]}"#)
-        let top = spotify.fetch_top_tracks("tok", "short_term", 50u64)?
-        assert top.len() == 1u64
-        assert top[0].name == "Top One"
-        assert top[0].art_url == "https://img.example/64.jpg"
-        let recent = spotify.fetch_recently_played("tok")?
+        let data = spotify.fetch_listening_data("tok")?
+        assert data.top_short.len() == 1u64
+        assert data.top_short[0].name == "Short One"
+        assert data.top_short[0].art_url == "https://img.example/64.jpg"
+        assert data.top_medium.len() == 1u64 && data.top_medium[0].name == "Medium One"
+        assert data.top_long.len() == 1u64 && data.top_long[0].name == "Long One"
+        let recent = data.recent
         assert recent.len() == 2u64
         assert recent[0].id == "t1"
         assert recent[1].id == "t2"
         let sent = http.ClientStubCtrl.requests()
-        assert sent.len() == 2u64
-        assert sent[0].url == "https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=50"
-        assert sent[1].url == "https://api.spotify.com/v1/me/player/recently-played?limit=50"
+        assert sent.len() == 4u64
+        let has_short = false
+        let has_recent = false
+        for req in sent {
+            if req.url == "https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=50" { has_short = true }
+            if req.url == "https://api.spotify.com/v1/me/player/recently-played?limit=50" { has_recent = true }
+        }
+        assert has_short && has_recent
     }
 }
 

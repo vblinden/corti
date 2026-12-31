@@ -22,12 +22,14 @@ pub fn main() -> u8 {
         let (tx, rx) = make_search_channels()
         let (bg_tx, bg_rx) = make_search_channels()
         let (upd_tx, upd_rx) = make_search_channels()
-        let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
+        let (art_tx, art_rx) = make_search_channels()
+        let inner = make_search_inner_with_art(move tx, move bg_tx, move upd_tx, move art_tx)
         let cache_dir = art_cache_dir()
         scope {
             let worker_task = fork { search_worker_loop(rx, inner.share(), cache_dir) }
             let bg_task = fork { background_worker_loop(bg_rx, inner.share()) }
             let update_task = fork { update_worker_loop(upd_rx, inner.share()) }
+            let art_task = fork { art_worker_loop(art_rx, inner.share(), cache_dir) }
             let engine_task = fork { engine.engine_loop(engine_rx, cell.share(), engine_rt.share()) }
             provide { player.Player.Engine(cell, engine_rt), SearchWorker.Live(inner) } {
                 let runner = ui.app.Runner.open<Win, Msg>()
@@ -97,13 +99,16 @@ pub fn main() -> u8 {
             std.tasks.Task.join_ok(move worker_task)
             std.tasks.Task.join_ok(move bg_task)
             std.tasks.Task.join_ok(move update_task)
+            std.tasks.Task.join_ok(move art_task)
             std.sync.Channel.release(move rx)
             std.sync.Channel.release(move bg_rx)
             std.sync.Channel.release(move upd_rx)
+            std.sync.Channel.release(move art_rx)
             std.sync.Shared.release_with(move inner) { move v =>
                 std.sync.Sink.release(move v.tx)
                 std.sync.Sink.release(move v.bg_tx)
                 std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
             engine.release_runtime(engine_rt)

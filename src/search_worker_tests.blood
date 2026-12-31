@@ -41,6 +41,7 @@ test "live search worker fetches a token and searches in the background" {
                 std.sync.Sink.release(move v.tx)
                 std.sync.Sink.release(move v.bg_tx)
                 std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
         }
@@ -57,6 +58,64 @@ test "live search worker fetches a token and searches in the background" {
             }
             .None => assert false
         }
+    }
+}
+
+test "live search worker serves repeated searches from its cache" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/api/token", 200u16, r#"{"access_token":"tok","expires_in":3600}"#)
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[{"id":"t1","name":"One More Time","uri":"spotify:track:t1","duration_ms":320000,"artists":[{"name":"Daft Punk"}],"album":{"name":"Discovery"}}]}}"#)
+        let (tx, rx) = make_search_channels()
+        let (bg_tx, bg_rx) = make_search_channels()
+        let (upd_tx, upd_rx) = make_search_channels()
+        std.sync.Channel.release(move upd_rx)
+        let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
+        let first_gen = 0u64
+        scope {
+            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            provide { SearchWorker.Live(inner) } {
+                let gen1 = SearchWorker.start("daft punk", spotify.Credentials { client_id: "id", client_secret: "secret" })
+                first_gen = gen1
+                let first: Option<SearchOutcome> = .None
+                let tries = 0u64
+                let cancelled = false
+                while tries < 100u64 && first is .None && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => { first = .Some(move o) }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1u64
+                        }
+                    }
+                }
+                assert !cancelled && first is .Some(_)
+                let requests_after_first = http.ClientStubCtrl.request_count()
+                // Same query (ignoring case/whitespace) returns instantly from cache.
+                let gen2 = SearchWorker.start("  Daft Punk ", spotify.Credentials { client_id: "id", client_secret: "secret" })
+                let second = SearchWorker.poll()
+                assert second is .Some(_)
+                match second {
+                    .Some(o) => {
+                        assert o.generation == gen2
+                        assert o.tracks.len() == 1u64 && o.tracks[0].id == "t1"
+                    }
+                    .None => {}
+                }
+                assert http.ClientStubCtrl.request_count() == requests_after_first
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move rx)
+            std.sync.Channel.release(move bg_rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Sink.release(move v.bg_tx)
+                std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
+        }
+        assert first_gen == 1u64
     }
 }
 
@@ -103,6 +162,7 @@ test "live search worker fetches one progressive playlist track page" {
                 std.sync.Sink.release(move v.tx)
                 std.sync.Sink.release(move v.bg_tx)
                 std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
         }
@@ -136,6 +196,7 @@ test "live search worker fetches a four-track playlist preview" {
         let outcome: Option<SearchOutcome> = .None
         scope {
             let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let bg_task = fork { background_worker_loop(bg_rx, inner.share()) }
             provide { SearchWorker.Live(inner) } {
                 SearchWorker.fetch_playlist_preview(spotify.Credentials { client_id: "id", client_secret: "secret" }, "tok", "coverless")
                 let tries: u64 = 0
@@ -152,6 +213,7 @@ test "live search worker fetches a four-track playlist preview" {
                 assert !cancelled
                 SearchWorker.close()
             }
+            std.tasks.Task.join_ok(move bg_task)
             std.tasks.Task.join_ok(move task)
             std.sync.Channel.release(move rx)
             std.sync.Channel.release(move bg_rx)
@@ -159,6 +221,7 @@ test "live search worker fetches a four-track playlist preview" {
                 std.sync.Sink.release(move v.tx)
                 std.sync.Sink.release(move v.bg_tx)
                 std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
         }
@@ -214,6 +277,7 @@ test "background worker loop handles For You off the interactive channel" {
                 std.sync.Sink.release(move v.tx)
                 std.sync.Sink.release(move v.bg_tx)
                 std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
         }
@@ -300,6 +364,7 @@ test "background worker builds a fallback radio station around an artist" {
                 std.sync.Sink.release(move v.tx)
                 std.sync.Sink.release(move v.bg_tx)
                 std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
                 std.sync.Shared.release_mutex(move v.slot)
             }
         }
@@ -312,6 +377,73 @@ test "background worker builds a fallback radio station around an artist" {
                 assert o.tracks[0].id == "t1"
             }
             .None => assert false
+        }
+    }
+}
+
+test "art worker batches concurrent fetches and serves repeats from cache" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8, 144u8, 119u8, 83u8, 222u8, 0u8, 0u8, 0u8, 12u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 248u8, 207u8, 192u8, 0u8, 0u8, 3u8, 1u8, 1u8, 0u8, 201u8, 254u8, 146u8, 239u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8]
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/art/a.png" }, 200u16, png.clone())
+        http.ClientStubCtrl.on_bytes(http.Method.Get, http.StubMatch.Exact { path: "/art/b.png" }, 200u16, png.clone())
+        let (tx, rx) = make_search_channels()
+        let (bg_tx, bg_rx) = make_search_channels()
+        let (upd_tx, upd_rx) = make_search_channels()
+        let (art_tx, art_rx) = make_search_channels()
+        std.sync.Channel.release(move rx)
+        std.sync.Channel.release(move bg_rx)
+        std.sync.Channel.release(move upd_rx)
+        let inner = make_search_inner_with_art(move tx, move bg_tx, move upd_tx, move art_tx)
+        scope {
+            let task = fork { art_worker_loop(art_rx, inner.share(), "/cache/art") }
+            provide { SearchWorker.Live(inner) } {
+                SearchWorker.fetch_art("uri:a", "https://img.example/art/a.png")
+                SearchWorker.fetch_art("uri:b", "https://img.example/art/b.png")
+                let got = 0u64
+                let tries = 0u64
+                let cancelled = false
+                while got < 2u64 && tries < 100u64 && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => {
+                            assert o.art_uri.len() > 0u64
+                            assert o.art.w == 1u64 && o.art.h == 1u64
+                            got += 1u64
+                        }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1u64
+                        }
+                    }
+                }
+                assert !cancelled && got == 2u64
+                assert http.ClientStubCtrl.request_count() == 2u64
+                assert std.sys.Fs.exists(art_cache_path("/cache/art", "uri:a", "https://img.example/art/a.png")) ?? false
+                // A repeat request is served from the disk cache without another fetch.
+                SearchWorker.fetch_art("uri:a", "https://img.example/art/a.png")
+                let cached: Option<SearchOutcome> = .None
+                tries = 0u64
+                while cached is .None && tries < 100u64 && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => { cached = .Some(move o) }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1u64
+                        }
+                    }
+                }
+                assert cached is .Some(_)
+                assert http.ClientStubCtrl.request_count() == 2u64
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move art_rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Sink.release(move v.bg_tx)
+                std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
         }
     }
 }
