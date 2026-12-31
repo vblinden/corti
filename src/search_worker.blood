@@ -198,8 +198,10 @@ pub service SearchWorker {
 }
 
 /// One memoized search result set, keyed by the lowercased query text.
+@derive(std.Json)
 priv struct CachedSearch {
     query: str = ""
+    saved_ns: i64 = 0
     tracks: Vec<spotify.Track> = []
     playlists: Vec<spotify.Playlist> = []
     albums: Vec<spotify.Album> = []
@@ -902,6 +904,52 @@ priv fn worker_catalog_tracks(creds: spotify.Credentials, playlist_id: str, offs
 /// track URI + URL hash, so repeat searches and relaunches skip the network entirely.
 pub fn art_cache_dir() -> str needs { std.sys.Env } {
     corti_cache_path("art")
+}
+
+/// The on-disk search-result cache directory (`~/.cache/corti/search`).
+pub fn search_cache_dir() -> str needs { std.sys.Env } {
+    corti_cache_path("search")
+}
+
+/// Search results stay cached on disk for six hours before requiring a fresh lookup.
+const SEARCH_CACHE_TTL_NS: i64 = 21_600_000_000_000i64
+
+/// FNV-1a hash of a normalized search query, used as the disk cache file name.
+@overflow(wrap)
+priv fn search_query_hash(query: str) -> u64 {
+    let hash: u64 = 1469598103934665603u64
+    for i in 0..query.len() {
+        hash = hash ^ query.byte(i).to_u64()
+        hash = hash * 1099511628211u64
+    }
+    hash
+}
+
+priv fn search_cache_path(dir: str, query: str) -> str {
+    if dir.len() == 0u64 { return "" }
+    let key = std.text.lower(query.trim())
+    std.path.join(dir, "q${search_query_hash(key)}.json")
+}
+
+priv fn load_search_disk_cache(dir: str, query: str) -> Option<CachedSearch> needs { std.sys.Fs, std.sys.Clock } {
+    let path = search_cache_path(dir, query)
+    if path.len() == 0u64 { return .None }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() == 0u64 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let entry: CachedSearch = std.json.decode_bytes<CachedSearch>(bytes.view_of()) catch { err => { let _ = err; return .None } }
+    if entry.query != std.text.lower(query.trim()) { return .None }
+    let now = std.time.wall_ns()
+    if entry.saved_ns > 0i64 && now >= entry.saved_ns && now - entry.saved_ns > SEARCH_CACHE_TTL_NS { return .None }
+    Option.Some(move entry)
+}
+
+priv fn save_search_disk_cache(dir: str, entry: CachedSearch) needs { std.sys.Fs } {
+    let path = search_cache_path(dir, entry.query)
+    if path.len() == 0u64 { return }
+    let parent = std.path.parent(path) ?? ""
+    if parent.len() > 0u64 { std.sys.Fs.make_dir_all(parent) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(entry)) catch { err => { let _ = err } }
 }
 
 /// FNV-1a hash of `uri|url` (wrapping), used to key cache files by artwork identity.
@@ -1666,11 +1714,40 @@ pub fn art_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.Sha
     }
 }
 
+/// Stores a finished search outcome and its memoized result set (dropping both when a newer
+/// search superseded this generation).
+priv fn publish_search_result(slot: std.sync.Shared<std.sync.Mutex<SearchSlot>>, generation: u64, move outcome: SearchOutcome, move entry: CachedSearch) {
+    std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
+        if s.generation == generation {
+            s.outcomes.push_back(move outcome)
+            s.running = false
+            let pos: Option<u64> = .None
+            let i = 0u64
+            while i < s.search_cache.len() {
+                if s.search_cache[i].query == entry.query {
+                    pos = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+            match pos {
+                .Some(idx) => { s.search_cache[idx] = move entry }
+                .None => {
+                    if s.search_cache.len() >= 32u64 {
+                        match s.search_cache.try_remove(0u64) { .Some(_) => {}, .None => {} }
+                    }
+                    s.search_cache.push(move entry)
+                }
+            }
+        }
+    })
+}
+
 /// The long-lived worker loop forked in `main`: receives commands until the channel
 /// closes. Searches publish their outcome; artwork runs on the dedicated art workers so
 /// image downloads never delay searches or playlist loads. Anything superseded by a newer
 /// generation is skipped before touching the network.
-pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.Shared<SearchInner>, art_cache_dir: str) needs { http.Client, std.sys.Clock, std.sys.Fs } {
+pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.Shared<SearchInner>, art_cache_dir: str, search_cache_dir: str) needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let slot = slot_of(inner)
     if art_cache_dir.len() > 0 {
         std.sys.Fs.make_dir_all(art_cache_dir) catch { err => { let _ = err } }
@@ -1936,52 +2013,46 @@ pub fn search_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
             } else {
                 let current = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
                 if cmd.generation == current {
-                    let (search_res, cached1) = worker_search_all(cmd.creds, cmd.query, cached)
-                    cached = cached1
-                    match search_res {
-                        .Err(err) => {
-                            let outcome = SearchOutcome { generation: cmd.generation, error: .Some(err) }
-                            std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
-                                if s.generation == cmd.generation {
-                                    s.outcomes.push_back(move outcome)
-                                    s.running = false
-                                }
-                            })
-                        }
-                        .Ok(results) => {
-                            let cache_key = std.text.lower(cmd.query.trim())
-                            let cache_entry = CachedSearch {
-                                query: cache_key
-                                tracks: clone_search_tracks(results.tracks)
-                                playlists: clone_result_playlists(results.playlists)
-                                albums: clone_result_albums(results.albums)
-                                artists: clone_result_artists(results.artists)
+                    let disk_hit = load_search_disk_cache(search_cache_dir, cmd.query)
+                    match disk_hit {
+                        .Some(entry) => {
+                            entry.saved_ns = std.time.wall_ns()
+                            let outcome = SearchOutcome {
+                                generation: cmd.generation
+                                tracks: clone_search_tracks(entry.tracks)
+                                playlists: clone_result_playlists(entry.playlists)
+                                albums: clone_result_albums(entry.albums)
+                                artists: clone_result_artists(entry.artists)
                             }
-                            let outcome = SearchOutcome { generation: cmd.generation, tracks: results.tracks, playlists: results.playlists, albums: results.albums, artists: results.artists }
-                            std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
-                                if s.generation == cmd.generation {
-                                    s.outcomes.push_back(move outcome)
-                                    s.running = false
-                                    let pos: Option<u64> = .None
-                                    let i = 0u64
-                                    while i < s.search_cache.len() {
-                                        if s.search_cache[i].query == cache_entry.query {
-                                            pos = .Some(i)
-                                            break
+                            publish_search_result(slot, cmd.generation, move outcome, entry)
+                        }
+                        .None => {
+                            let (search_res, cached1) = worker_search_all(cmd.creds, cmd.query, cached)
+                            cached = cached1
+                            match search_res {
+                                .Err(err) => {
+                                    let outcome = SearchOutcome { generation: cmd.generation, error: .Some(err) }
+                                    std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
+                                        if s.generation == cmd.generation {
+                                            s.outcomes.push_back(move outcome)
+                                            s.running = false
                                         }
-                                        i += 1u64
-                                    }
-                                    match pos {
-                                        .Some(idx) => { s.search_cache[idx] = move cache_entry }
-                                        .None => {
-                                            if s.search_cache.len() >= 32u64 {
-                                                match s.search_cache.try_remove(0u64) { .Some(_) => {}, .None => {} }
-                                            }
-                                            s.search_cache.push(move cache_entry)
-                                        }
-                                    }
+                                    })
                                 }
-                            })
+                                .Ok(results) => {
+                                    let cache_entry = CachedSearch {
+                                        query: std.text.lower(cmd.query.trim())
+                                        saved_ns: std.time.wall_ns()
+                                        tracks: clone_search_tracks(results.tracks)
+                                        playlists: clone_result_playlists(results.playlists)
+                                        albums: clone_result_albums(results.albums)
+                                        artists: clone_result_artists(results.artists)
+                                    }
+                                    save_search_disk_cache(search_cache_dir, cache_entry)
+                                    let outcome = SearchOutcome { generation: cmd.generation, tracks: results.tracks, playlists: results.playlists, albums: results.albums, artists: results.artists }
+                                    publish_search_result(slot, cmd.generation, move outcome, cache_entry)
+                                }
+                            }
                         }
                     }
                 }

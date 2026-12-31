@@ -25,8 +25,9 @@ pub fn main() -> u8 {
         let (art_tx, art_rx) = make_search_channels()
         let inner = make_search_inner_with_art(move tx, move bg_tx, move upd_tx, move art_tx)
         let cache_dir = art_cache_dir()
+        let search_dir = search_cache_dir()
         scope {
-            let worker_task = fork { search_worker_loop(rx, inner.share(), cache_dir) }
+            let worker_task = fork { search_worker_loop(rx, inner.share(), cache_dir, search_dir) }
             let bg_task = fork { background_worker_loop(bg_rx, inner.share()) }
             let update_task = fork { update_worker_loop(upd_rx, inner.share()) }
             let art_task = fork { art_worker_loop(art_rx, inner.share(), cache_dir) }

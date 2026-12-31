@@ -13,7 +13,7 @@ test "live search worker fetches a token and searches in the background" {
         let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
         let outcome: Option<SearchOutcome> = .None
         scope {
-            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let task = fork { search_worker_loop(rx, inner.share(), "", "") }
             provide { SearchWorker.Live(inner) } {
                 let gen = SearchWorker.start("daft punk", spotify.Credentials { client_id: "id", client_secret: "secret" })
                 assert gen == 1u64
@@ -72,7 +72,7 @@ test "live search worker serves repeated searches from its cache" {
         let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
         let first_gen = 0u64
         scope {
-            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let task = fork { search_worker_loop(rx, inner.share(), "", "") }
             provide { SearchWorker.Live(inner) } {
                 let gen1 = SearchWorker.start("daft punk", spotify.Credentials { client_id: "id", client_secret: "secret" })
                 first_gen = gen1
@@ -200,6 +200,117 @@ test "background worker playlist sync skips tracks when the snapshot matches" {
     }
 }
 
+test "search disk cache round-trips normalized queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let entry = CachedSearch {
+            query: "daft punk"
+            saved_ns: 1i64
+            tracks: [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320000u64, uri: "spotify:track:t1" }]
+            playlists: [spotify.Playlist { id: "p1", name: "Mix", uri: "spotify:playlist:p1", track_count: 5u64, owner: "Emma" }]
+            albums: [spotify.Album { id: "a1", name: "Discovery", artists: "Daft Punk", uri: "spotify:album:a1" }]
+            artists: [spotify.Artist { id: "ar1", name: "Daft Punk", uri: "spotify:artist:ar1" }]
+        }
+        save_search_disk_cache("/cache/search", entry)
+        assert std.sys.Fs.exists(search_cache_path("/cache/search", "daft punk")) ?? false
+        let .Some(loaded) = load_search_disk_cache("/cache/search", "  Daft Punk ") else { assert false; return }
+        assert loaded.query == "daft punk"
+        assert loaded.tracks.len() == 1u64 && loaded.tracks[0].id == "t1"
+        assert loaded.playlists.len() == 1u64 && loaded.playlists[0].name == "Mix"
+        assert loaded.albums.len() == 1u64 && loaded.albums[0].name == "Discovery"
+        assert loaded.artists.len() == 1u64 && loaded.artists[0].name == "Daft Punk"
+    }
+}
+
+test "live search worker reuses disk-cached results across restarts" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_post("/api/token", 200u16, r#"{"access_token":"tok","expires_in":3600}"#)
+        http.ClientStubCtrl.on_get("/v1/search", 200u16, r#"{"tracks":{"items":[{"id":"t1","name":"One More Time","uri":"spotify:track:t1","duration_ms":320000,"artists":[{"name":"Daft Punk"}],"album":{"name":"Discovery"}}]}}"#)
+        let cache_dir = "/cache/search"
+        scope {
+            let (tx, rx) = make_search_channels()
+            let (bg_tx, bg_rx) = make_search_channels()
+            let (upd_tx, upd_rx) = make_search_channels()
+            std.sync.Channel.release(move upd_rx)
+            let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
+            let task = fork { search_worker_loop(rx, inner.share(), "", cache_dir) }
+            provide { SearchWorker.Live(inner) } {
+                SearchWorker.start("daft punk", spotify.Credentials { client_id: "id", client_secret: "secret" })
+                let got: Option<SearchOutcome> = .None
+                let tries = 0u64
+                let cancelled = false
+                while got is .None && tries < 100u64 && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => { got = .Some(move o) }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1u64
+                        }
+                    }
+                }
+                assert !cancelled && got is .Some(_)
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move rx)
+            std.sync.Channel.release(move bg_rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Sink.release(move v.bg_tx)
+                std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
+        }
+        assert std.sys.Fs.exists(search_cache_path(cache_dir, "daft punk")) ?? false
+        // A fresh worker with no network routes still answers from the disk cache.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        scope {
+            let (tx, rx) = make_search_channels()
+            let (bg_tx, bg_rx) = make_search_channels()
+            let (upd_tx, upd_rx) = make_search_channels()
+            std.sync.Channel.release(move upd_rx)
+            let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
+            let task = fork { search_worker_loop(rx, inner.share(), "", cache_dir) }
+            provide { SearchWorker.Live(inner) } {
+                SearchWorker.start("DAFT PUNK", spotify.Credentials { client_id: "id", client_secret: "secret" })
+                let got: Option<SearchOutcome> = .None
+                let tries = 0u64
+                let cancelled = false
+                while got is .None && tries < 100u64 && !cancelled {
+                    match SearchWorker.poll() {
+                        .Some(o) => { got = .Some(move o) }
+                        .None => {
+                            try { std.tasks.sleep(std.time.millis(20))? } catch { std.tasks.Cancelled { .. } => { cancelled = true } }
+                            tries += 1u64
+                        }
+                    }
+                }
+                assert !cancelled
+                match got {
+                    .Some(o) => {
+                        assert o.error is .None
+                        assert o.tracks.len() == 1u64 && o.tracks[0].id == "t1"
+                    }
+                    .None => assert false,
+                }
+                assert http.ClientStubCtrl.request_count() == 0u64
+                SearchWorker.close()
+            }
+            std.tasks.Task.join_ok(move task)
+            std.sync.Channel.release(move rx)
+            std.sync.Channel.release(move bg_rx)
+            std.sync.Shared.release_with(move inner) { move v =>
+                std.sync.Sink.release(move v.tx)
+                std.sync.Sink.release(move v.bg_tx)
+                std.sync.Sink.release(move v.upd_tx)
+                std.sync.Sink.release(move v.art_tx)
+                std.sync.Shared.release_mutex(move v.slot)
+            }
+        }
+    }
+}
+
 test "live search worker fetches one progressive playlist track page" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let body: str = "{\"items\":["
@@ -216,7 +327,7 @@ test "live search worker fetches one progressive playlist track page" {
         let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
         let outcome: Option<SearchOutcome> = .None
         scope {
-            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let task = fork { search_worker_loop(rx, inner.share(), "", "") }
             provide { SearchWorker.Live(inner) } {
                 SearchWorker.fetch_playlist_tracks("tok", spotify.LIKED_PLAYLIST_ID, 0u64)
                 let tries: u64 = 0
@@ -276,7 +387,7 @@ test "live search worker fetches a four-track playlist preview" {
         let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
         let outcome: Option<SearchOutcome> = .None
         scope {
-            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let task = fork { search_worker_loop(rx, inner.share(), "", "") }
             let bg_task = fork { background_worker_loop(bg_rx, inner.share()) }
             provide { SearchWorker.Live(inner) } {
                 SearchWorker.fetch_playlist_preview(spotify.Credentials { client_id: "id", client_secret: "secret" }, "tok", "coverless")
@@ -329,7 +440,7 @@ test "background worker loop handles For You off the interactive channel" {
         let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
         let outcome: Option<SearchOutcome> = .None
         scope {
-            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let task = fork { search_worker_loop(rx, inner.share(), "", "") }
             let bg_task = fork { background_worker_loop(bg_rx, inner.share()) }
             provide { SearchWorker.Live(inner) } {
                 SearchWorker.fetch_for_you("tok")
@@ -416,7 +527,7 @@ test "background worker builds a fallback radio station around an artist" {
         let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
         let outcome: Option<SearchOutcome> = .None
         scope {
-            let task = fork { search_worker_loop(rx, inner.share(), "") }
+            let task = fork { search_worker_loop(rx, inner.share(), "", "") }
             let bg_task = fork { background_worker_loop(bg_rx, inner.share()) }
             provide { SearchWorker.Live(inner) } {
                 SearchWorker.radio(ai.Config {}, spotify.Credentials { client_id: "id", client_secret: "secret" }, "tok", 1u64, "radio:test", "ar1", "Daft Punk", "Daft Punk", "")

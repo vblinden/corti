@@ -21,6 +21,7 @@ pub fn Token.is_expired(t: Token, now_ns: u64) -> bool {
 }
 
 /// One track shown in the results list.
+@derive(std.Json)
 pub struct Track {
     pub id: str
     pub name: str
@@ -409,6 +410,7 @@ pub struct CodeExchange {
 }
 
 /// One playlist in the user's library.
+@derive(std.Json)
 pub struct Playlist {
     pub id: str
     pub name: str
@@ -428,6 +430,7 @@ pub struct Playlist {
 }
 
 /// One album shown in search results.
+@derive(std.Json)
 pub struct Album {
     pub id: str
     pub name: str
@@ -440,6 +443,7 @@ pub struct Album {
 }
 
 /// One artist shown in search results.
+@derive(std.Json)
 pub struct Artist {
     pub id: str
     pub name: str

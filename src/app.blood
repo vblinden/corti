@@ -410,6 +410,7 @@ pub enum Msg {
     ToggleSortMenu
     CloseSortMenu
     SetTabSort(u64)
+    SetSearchFilter(u8)
     TabFilterChanged(u64, str)
     OpenTrackMenu(spotify.Track)
     OpenTrackMenuAt(spotify.Track, f32, f32)
@@ -460,6 +461,8 @@ pub struct State {
     /// token cache now — no token lives in state anymore.
     pub searching: bool = false
     pub search_generation: u64 = 0
+    /// Active search-results filter: 0 Songs (default), 1 Playlists, 2 Albums, 3 Artists.
+    pub search_filter: u8 = 0
     /// Uploaded album-art textures by track URI (uploaded between runner turns in `main`).
     pub art: Map<str, ui.ImageId> = Map.new()
     /// Decoded artwork waiting for texture upload (drained by `main` via `drain_art_uploads`).
@@ -942,6 +945,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 let q = s.palette_query.trim().clone()
                 if q.len() >= 2 && s.config.is_complete() && s.account is .Ready {
                     record_recent_search(mut s, q)
+                    s.search_filter = 0u8
                     let generation = SearchWorker.start(q, s.config.to_credentials())
                     s.search_generation = generation
                     s.searching = true
@@ -1000,6 +1004,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.palette_open = false
             open_playlist(mut s, i)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+        .SetSearchFilter(kind) => {
+            s.search_filter = if kind <= 3u8 { kind } else { 0u8 }
         }
         .TabSearch => {
             s.sort_menu_open = false
@@ -2683,6 +2690,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
         return
     }
     record_recent_search(mut s, q)
+    s.search_filter = 0u8
     s.tab = .Search
     s.active_tab = .None
     s.pending_query = q.clone()
@@ -6296,6 +6304,7 @@ priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Sear
     let q = s.palette_query.trim().clone()
     if q.len() == 0 { return }
     record_recent_search(mut s, q)
+    s.search_filter = 0u8
     let preview = clone_tracks(s.palette_results)
     let preview_pls = clone_playlists(s.palette_playlists)
     let preview_albs = clone_albums(s.palette_albums)
@@ -7018,7 +7027,17 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     let filtering = t.kind == 1u8 && t.filter.trim().len() > 0u64
     let visible_n = if filtering { s.tabs[tab_idx].filtered_cache.len() } else { t.tracks.len() }
-    let head_label = if t.kind == 1u8 { "TRACKS" } else if t.playlists.len() + t.albums.len() + t.artists.len() > 0 { "SEARCH RESULTS" } else { "TRACKS" }
+    let active_filter = if s.search_filter <= 3u8 { s.search_filter } else { 0u8 }
+    let filter_count = if active_filter == 0u8 {
+        t.tracks.len()
+    } else if active_filter == 1u8 {
+        t.playlists.len()
+    } else if active_filter == 2u8 {
+        t.albums.len()
+    } else {
+        t.artists.len()
+    }
+    let head_label = if t.kind == 1u8 { "TRACKS" } else { "SEARCH RESULTS" }
     let head_count = if t.kind == 1u8 {
         if filtering {
             if t.tracks_loading && t.track_count > t.tracks.len() {
@@ -7029,7 +7048,13 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         } else if t.tracks_loading && t.track_count > t.tracks.len() {
             "${t.tracks.len()} of ${t.track_count} tracks"
         } else if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }
-    } else if t.playlists.len() + t.albums.len() + t.artists.len() > 0 { "${t.tracks.len() + t.playlists.len() + t.albums.len() + t.artists.len()} results" } else { "${t.tracks.len()} results" }
+    } else if active_filter == 0u8 {
+        if filter_count == 1u64 { "1 song" } else { "${filter_count} songs" }
+    } else if active_filter == 1u8 {
+        if filter_count == 1u64 { "1 playlist" } else { "${filter_count} playlists" }
+    } else if active_filter == 2u8 {
+        if filter_count == 1u64 { "1 album" } else { "${filter_count} albums" }
+    } else if filter_count == 1u64 { "1 artist" } else { "${filter_count} artists" }
     let sort_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
     let sort_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
     let filter_box_st = v.style(ui.Style { bg: .Some(p.inset), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.xy(9.0, 1.0) })
@@ -7072,6 +7097,9 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             }
         }
     }
+    if t.kind == 0u8 {
+        search_filter_pills(p, active_filter, mut v)
+    }
     if t.kind == 1u8 {
         let total = if filtering { s.tabs[tab_idx].filtered_cache.len() } else { t.tracks.len() }
         if total == 0u64 && filtering {
@@ -7107,9 +7135,30 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
         }
         }
     } else {
+        let shown_hits: Vec<SearchHit> = []
+        for hit in search_order {
+            if hit.kind == active_filter { shown_hits.push(hit) }
+        }
+        if shown_hits.len() == 0u64 {
+            let empty_title = if active_filter == 0u8 {
+                "No songs found"
+            } else if active_filter == 1u8 {
+                "No playlists found"
+            } else if active_filter == 2u8 {
+                "No albums found"
+            } else {
+                "No artists found"
+            }
+            let empty_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+            let empty_hint_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+            v.col("filterempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+                v.text("msg", empty_title, empty_st)
+                v.text("hint", "Try another category or start a new search.", empty_hint_st)
+            }
+        } else {
         v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-            for hi in 0..search_order.len() {
-                let hit = search_order[hi]
+            for hi in 0..shown_hits.len() {
+                let hit = shown_hits[hi]
                 if hit.kind == 0u8 {
                     if hit.index < shown_tracks.len() {
                         let tr = shown_tracks[hit.index]
@@ -7157,6 +7206,17 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                 }
             }
         }
+        }
+    }
+}
+
+/// Search-result category pills: Songs (default), Playlists, Albums, Artists.
+priv fn search_filter_pills(p: Palette, selected: u8, mut v: ui.View<Msg>) {
+    v.row("searchfilters", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 22.0, right: 26.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+        library_tab_pill(p, "sf_songs", "Songs", selected == 0u8, Msg.SetSearchFilter(0u8), mut v)
+        library_tab_pill(p, "sf_playlists", "Playlists", selected == 1u8, Msg.SetSearchFilter(1u8), mut v)
+        library_tab_pill(p, "sf_albums", "Albums", selected == 2u8, Msg.SetSearchFilter(2u8), mut v)
+        library_tab_pill(p, "sf_artists", "Artists", selected == 3u8, Msg.SetSearchFilter(3u8), mut v)
     }
 }
 
@@ -9023,6 +9083,16 @@ priv fn draw_results(s: State, p: Palette, mut v: ui.View<Msg>) {
     let playing = s.now.state is .Playing
     let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
     let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let active_filter = if s.search_filter <= 3u8 { s.search_filter } else { 0u8 }
+    let head_count = if active_filter == 0u8 {
+        if s.tracks.len() == 1u64 { "1 song" } else { "${s.tracks.len()} songs" }
+    } else if active_filter == 1u8 {
+        "0 playlists"
+    } else if active_filter == 2u8 {
+        "0 albums"
+    } else {
+        "0 artists"
+    }
     v.row("resultshead", ui.Box {
         w: .Fill
         h: .Hug
@@ -9030,8 +9100,25 @@ priv fn draw_results(s: State, p: Palette, mut v: ui.View<Msg>) {
         align: .Center
         justify: .SpaceBetween
     }) { mut v =>
-        v.text("label", "TRACKS", lab_st)
-        v.text("count", "${s.tracks.len()} results", count_st)
+        v.text("label", "SEARCH RESULTS", lab_st)
+        v.text("count", head_count, count_st)
+    }
+    search_filter_pills(p, active_filter, mut v)
+    if active_filter != 0u8 {
+        let empty_title = if active_filter == 1u8 {
+            "No playlists found"
+        } else if active_filter == 2u8 {
+            "No albums found"
+        } else {
+            "No artists found"
+        }
+        let empty_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+        let empty_hint_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+        v.col("filterempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+            v.text("msg", empty_title, empty_st)
+            v.text("hint", "Switch back to Songs to see the matching tracks.", empty_hint_st)
+        }
+        return
     }
     v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
         for i in 0..s.tracks.len() {

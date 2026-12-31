@@ -1738,6 +1738,7 @@ test "coverless playlists load a first-four-tracks collage preview" {
         st.active_tab = .Some(0u64)
         st.tab = Tab.Search
         st.phase = Phase.Results
+        st.search_filter = 1u8
         assert queue_needed_playlist_previews(mut st)
         assert st.pending_previews == 1u64
         assert recorded(rec).playlist_preview_fetches == 1u64
@@ -2771,7 +2772,7 @@ test "search results combine and rank songs and playlists by query closeness" {
     assert hits[0].score >= hits[1].score && hits[1].score > hits[2].score && hits[2].score > hits[4].score
 }
 
-test "search result playlist rows align with track rows" {
+test "search results filter pills default to Songs and switch categories" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
@@ -2780,39 +2781,137 @@ test "search result playlist rows align with track rows" {
             key: "honeybee"
             title: "honeybee"
             tracks: [spotify.Track { id: "t1", name: "honeybee", artists: "Olivia Rodrigo", album: "honeybee", duration_ms: 1000, uri: "spotify:track:t1" }]
-            playlists: [spotify.Playlist { id: "pl1", name: "Honeybee", uri: "spotify:playlist:pl1", track_count: 28, owner: "heen" }]
+            playlists: [
+                spotify.Playlist { id: "pl1", name: "Honeybee", uri: "spotify:playlist:pl1", track_count: 28, owner: "heen" }
+                spotify.Playlist { id: "pl2", name: "Songs like honeybee", uri: "spotify:playlist:pl2", track_count: 12, owner: "grace" }
+            ]
+            albums: [spotify.Album { id: "al1", name: "Honeybee", artists: "Olivia Rodrigo", uri: "spotify:album:al1", track_count: 10 }]
+            artists: [spotify.Artist { id: "ar1", name: "Olivia Rodrigo", uri: "spotify:artist:ar1" }]
         }]
         st.active_tab = .Some(0u64)
         st.tab = Tab.Search
         st.phase = Phase.Results
+        assert st.search_filter == 0u8
         let w = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
+        let shell_k = ui.key("root").child("shellwrap").child("shell")
+        assert w.slab.v.decl.find(shell_k.child("searchfilters").child("sf_songs")) is .Some(_)
+        assert w.slab.v.decl.find(shell_k.child("searchfilters").child("sf_playlists")) is .Some(_)
+        assert w.slab.v.decl.find(shell_k.child("searchfilters").child("sf_albums")) is .Some(_)
+        assert w.slab.v.decl.find(shell_k.child("searchfilters").child("sf_artists")) is .Some(_)
+        let results_k = shell_k.child("results")
+        assert w.slab.v.decl.find(results_k.index(0u64)) is .Some(_)
+        assert w.slab.v.decl.find(results_k.index(1000u64)) is .None
+        assert w.slab.v.decl.find(results_k.index(2000u64)) is .None
+        assert w.slab.v.decl.find(results_k.index(3000u64)) is .None
+
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SetSearchFilter(1u8), mut cmds)
+        assert st.search_filter == 1u8
+        let wp = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+        wp.prefer(.Instant)
+        let shp = ui.FakeShell {}
+        let textp = ui.OutlineText {}
+        let _ = wp.step_with(st, mut shp, textp, draw)
+        let pls_k = shell_k.child("results")
+        assert wp.slab.v.decl.find(pls_k.index(1000u64)) is .Some(_)
+        assert wp.slab.v.decl.find(pls_k.index(1001u64)) is .Some(_)
+        assert wp.slab.v.decl.find(pls_k.index(0u64)) is .None
+
+        update(mut st, move Msg.SetSearchFilter(2u8), mut cmds)
+        let wa = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+        wa.prefer(.Instant)
+        let sha = ui.FakeShell {}
+        let texta = ui.OutlineText {}
+        let _ = wa.step_with(st, mut sha, texta, draw)
+        let als_k = shell_k.child("results")
+        assert wa.slab.v.decl.find(als_k.index(2000u64)) is .Some(_)
+        assert wa.slab.v.decl.find(als_k.index(1000u64)) is .None
+
+        update(mut st, move Msg.SetSearchFilter(3u8), mut cmds)
+        let wr = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+        wr.prefer(.Instant)
+        let shr = ui.FakeShell {}
+        let textr = ui.OutlineText {}
+        let _ = wr.step_with(st, mut shr, textr, draw)
+        let ars_k = shell_k.child("results")
+        assert wr.slab.v.decl.find(ars_k.index(3000u64)) is .Some(_)
+        assert wr.slab.v.decl.find(ars_k.index(2000u64)) is .None
+
+        // Starting a fresh search resets the category back to Songs.
+        update(mut st, move Msg.QueryChanged("daft"), mut cmds)
+        update(mut st, move Msg.Search, mut cmds)
+        assert st.search_filter == 0u8
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "search result playlist rows align with track rows" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st1 = ready_state()
+        st1.tabs = [OpenTab {
+            kind: 0
+            key: "honeybee"
+            title: "honeybee"
+            tracks: [spotify.Track { id: "t1", name: "honeybee", artists: "Olivia Rodrigo", album: "honeybee", duration_ms: 1000, uri: "spotify:track:t1" }]
+            playlists: [spotify.Playlist { id: "pl1", name: "Honeybee", uri: "spotify:playlist:pl1", track_count: 28, owner: "heen" }]
+        }]
+        st1.active_tab = .Some(0u64)
+        st1.tab = Tab.Search
+        st1.phase = Phase.Results
+        st1.search_filter = 1u8
+        let w1 = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+        w1.prefer(.Instant)
+        let sh1 = ui.FakeShell {}
+        let text1 = ui.OutlineText {}
+        let _ = w1.step_with(st1, mut sh1, text1, draw)
+        let shell1 = ui.key("root").child("shellwrap").child("shell")
+        let results1 = shell1.child("results")
+        let plrow_k = results1.index(1000u64)
+        let pric_k = plrow_k.child("ic")
+        let .Some(plix) = w1.slab.shown.find(plrow_k) else { assert false; return }
+        let .Some(picix) = w1.slab.shown.find(pric_k) else { assert false; return }
+        let .Some(pltx) = w1.slab.shown.find(plrow_k.child("t")) else { assert false; return }
+        let plr = w1.slab.shown.presented[plix]
+        let picr = w1.slab.shown.presented[picix]
+        let plt = w1.slab.shown.presented[pltx]
+
+        let st2 = ready_state()
+        st2.tabs = [OpenTab {
+            kind: 0
+            key: "honeybee"
+            title: "honeybee"
+            tracks: [spotify.Track { id: "t1", name: "honeybee", artists: "Olivia Rodrigo", album: "honeybee", duration_ms: 1000, uri: "spotify:track:t1" }]
+            playlists: [spotify.Playlist { id: "pl1", name: "Honeybee", uri: "spotify:playlist:pl1", track_count: 28, owner: "heen" }]
+        }]
+        st2.active_tab = .Some(0u64)
+        st2.tab = Tab.Search
+        st2.phase = Phase.Results
+        st2.search_filter = 0u8
+        let w = ui.Scene.open<Msg>(2048u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st2, mut sh, text, draw)
         let shell = ui.key("root").child("shellwrap").child("shell")
         let results = shell.child("results")
-        let plrow_k = results.index(1000u64)
         let trrow_k = results.index(0u64).child("hit").child("content")
-        let pric_k = plrow_k.child("ic")
         let trart_k = trrow_k.child("art")
-        let .Some(plix) = w.slab.shown.find(plrow_k) else { assert false; return }
         let .Some(trix) = w.slab.shown.find(trrow_k) else { assert false; return }
-        let .Some(picix) = w.slab.shown.find(pric_k) else { assert false; return }
         let .Some(tartix) = w.slab.shown.find(trart_k) else { assert false; return }
-        let plr = w.slab.shown.presented[plix]
+        let .Some(trtx) = w.slab.shown.find(trrow_k.child("texts")) else { assert false; return }
         let trr = w.slab.shown.presented[trix]
-        let picr = w.slab.shown.presented[picix]
         let tartr = w.slab.shown.presented[tartix]
+        let trt = w.slab.shown.presented[trtx]
         assert (plr.h - trr.h).abs() < 0.01
         assert (plr.x - trr.x).abs() < 0.01
         assert (plr.w - trr.w).abs() < 0.01
         assert (picr.x - tartr.x).abs() < 0.01
         assert ((picr.y - plr.y) - (tartr.y - trr.y)).abs() < 0.01
-        let .Some(pltx) = w.slab.shown.find(plrow_k.child("t")) else { assert false; return }
-        let .Some(trtx) = w.slab.shown.find(trrow_k.child("texts")) else { assert false; return }
-        let plt = w.slab.shown.presented[pltx]
-        let trt = w.slab.shown.presented[trtx]
         assert (plt.x - trt.x).abs() < 0.01
         assert ((plt.y - plr.y) - (trt.y - trr.y)).abs() < 0.01
     }
