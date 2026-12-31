@@ -1,31 +1,15 @@
 /// Search results, open playlist/album/artist tabs, and history.
 namespace corti
 
-/// Two-thirds of the logical window width, used as the collapsed header-description cap.
+/// Two-thirds of the logical window width, used as the header-description cap.
 priv fn header_desc_max_width(s: State) -> f32 {
     let win_w = if s.window_w > 0.0 { s.window_w } else { 860.0 }
     win_w * 2.0 / 3.0
 }
 
-/// True when this tab's header description is expanded to the full content width.
-priv fn header_desc_expanded(s: State, tab_key: str) -> bool {
-    s.header_desc_open_key.len() > 0u64 && s.header_desc_open_key == tab_key
-}
-
-/// Clickable playlist/album/artist header description: collapsed to at most 2/3 of the
-/// window width, expanded to the full content width with the complete text.
-priv fn draw_header_description(s: State, p: Palette, key: str, tab_key: str, text: str, text_style: ui.StyleId, mut v: ui.View<Msg>) {
-    let expanded = header_desc_expanded(s, tab_key)
-    let max_w = if expanded { 0.0 } else { header_desc_max_width(s) }
-    let hit_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(p.hover)
-        pressed_bg: .Some(p.pressed)
-        corners: .Rounded
-        radius: 6.0
-    })
-    v.col(key, ui.Box { w: if expanded { .Fill } else { .Hug }, max_w, h: .Hug, style: hit_st }) { mut v =>
-        v.on_click(.ToggleHeaderDesc)
+/// Playlist/album/artist header description, wrapped within at most two-thirds of the window.
+priv fn draw_header_description(s: State, key: str, text: str, text_style: ui.StyleId, mut v: ui.View<Msg>) {
+    v.col(key, ui.Box { w: .Hug, max_w: header_desc_max_width(s), h: .Hug }) { mut v =>
         v.text_box("text", text, .Fill, .Hug, text_style)
     }
 }
@@ -80,7 +64,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
             v.col("atext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 v.text("eyebrow", "ARTIST", eyebrow_st)
                 v.text_box("name", truncate(t.title, 90), .Fill, .Fixed(38.0), name_st)
-                draw_header_description(s, p, "meta", t.key, meta, meta_st, mut v)
+                draw_header_description(s, "meta", meta, meta_st, mut v)
             }
             v.col("aright", ui.Box { w: .Hug, h: .Fixed(104.0), align: .End, justify: .Start }) { mut v =>
                 flat_button_sm(p, "artistradiobtn", "Start artist radio", Msg.ArtistRadio(tab_idx), false, mut v)
@@ -211,7 +195,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 let desc = clean_playlist_description(t.description).replace("\n", " ").trim()
                 if desc.len() > 0 {
-                    draw_header_description(s, p, "desc", t.key, desc, desc_st, mut v)
+                    draw_header_description(s, "desc", desc, desc_st, mut v)
                 } else {
                     v.text_box("desc", "No description", .Fill, .Fixed(18.0), no_desc_st)
                 }

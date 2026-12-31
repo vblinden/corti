@@ -2116,7 +2116,7 @@ test "playlist header shows icon, description, author and stats without repeatin
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
-test "playlist header description stays within two-thirds of the window until clicked" {
+test "playlist header description stays within two-thirds of the window" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
         let st = ready_state()
@@ -2139,59 +2139,9 @@ test "playlist header description stays within two-thirds of the window until cl
         let _ = w.step_with(st, mut sh, text, draw)
         let desc_id = ui.key("root").child("shellwrap").child("shell").child("plmeta").child("pltext").child("desc")
         let .Some(desc_row) = w.slab.shown.find(desc_id) else { assert false; return }
-        let collapsed_w = w.slab.shown.presented[desc_row].w
-        assert collapsed_w <= 1000.0 * 2.0 / 3.0 + 0.5
-        assert collapsed_w > 200.0
-        let x = w.slab.shown.presented[desc_row].x + 8.0
-        let y = w.slab.shown.presented[desc_row].y + 6.0
-        w.input_with(mut st, ui.Input.Down { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        w.input_with(mut st, ui.Input.Up { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        assert st.header_desc_open_key == "p1"
-        let _ = w.step_with(st, mut sh, text, draw)
-        let .Some(open_row) = w.slab.shown.find(desc_id) else { assert false; return }
-        let expanded_w = w.slab.shown.presented[open_row].w
-        assert expanded_w > collapsed_w + 20.0
-        w.input_with(mut st, ui.Input.Down { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        w.input_with(mut st, ui.Input.Up { x, y }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
-        assert st.header_desc_open_key == ""
-    }
-    std.sync.Shared.release_mutex<Recorder>(move rec)
-}
-
-test "artist header description stays within two-thirds of the window until clicked" {
-    let rec = new_recorder()
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
-        let st = ready_state()
-        st.window_w = 1000.0
-        st.window_h = 700.0
-        st.tabs = [OpenTab {
-            kind: 2
-            key: "artist:ar1"
-            title: "Daft Punk"
-            description: "french house, disco, electronic, filter house, dance, club, nu disco, electro"
-            followers: 1234567
-            tracks: [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320000, uri: "spotify:track:t1" }]
-        }]
-        st.active_tab = .Some(0u64)
-        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-        let _ = w.step_with(st, mut sh, text, draw)
-        let meta_id = ui.key("root").child("shellwrap").child("shell").child("artistpage").child("ahead").child("atext").child("meta")
-        let .Some(meta_row) = w.slab.shown.find(meta_id) else { assert false; return }
-        let collapsed_w = w.slab.shown.presented[meta_row].w
-        assert collapsed_w <= 1000.0 * 2.0 / 3.0 + 0.5
-        let cmds = ui.Cmds.new<Msg>()
-        update(mut st, move Msg.ToggleHeaderDesc, mut cmds)
-        assert st.header_desc_open_key == "artist:ar1"
-        let _ = w.step_with(st, mut sh, text, draw)
-        let .Some(open_row) = w.slab.shown.find(meta_id) else { assert false; return }
-        // Cover and the radio button can already leave the artist text column under 2/3 of the
-        // window, so expansion only needs to keep the full header width rather than grow.
-        assert w.slab.shown.presented[open_row].w + 0.5 >= collapsed_w
-        update(mut st, move Msg.ToggleHeaderDesc, mut cmds)
-        assert st.header_desc_open_key == ""
+        let desc_w = w.slab.shown.presented[desc_row].w
+        assert desc_w <= 1000.0 * 2.0 / 3.0 + 0.5
+        assert desc_w > 200.0
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

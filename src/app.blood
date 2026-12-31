@@ -229,7 +229,6 @@ pub enum Msg {
     TrackMenuRight
     TrackMenuActivate
     NoticeConnect
-    ToggleHeaderDesc
     Noop
     RestoreSeek
     MediaPoll
@@ -479,9 +478,6 @@ pub struct State {
     pub settings_tab: u64 = 0
     /// Open playlist tab to restore when leaving Settings (else History).
     pub settings_return_playlist: Option<u64> = .None
-    /// Tab key whose header description is expanded to the full content width.
-    /// Empty means the description stays collapsed to at most two-thirds of the window.
-    pub header_desc_open_key: str = ""
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
@@ -1160,21 +1156,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             start_playlist_oauth(mut s)
             if s.oauth_error.len() > 0u64 {
                 s.notice = s.oauth_error.clone()
-            }
-        }
-        .ToggleHeaderDesc => {
-            match s.active_tab {
-                .Some(i) => {
-                    if i < s.tabs.len() {
-                        let key = s.tabs[i].key.clone()
-                        if s.header_desc_open_key == key {
-                            s.header_desc_open_key = ""
-                        } else {
-                            s.header_desc_open_key = move key
-                        }
-                    }
-                }
-                .None => {}
             }
         }
         .Noop => {}
