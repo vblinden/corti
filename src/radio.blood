@@ -1,0 +1,314 @@
+/// Song radio, artist radio, saved stations, and queue continuation.
+namespace corti
+
+/// True for tab keys backed by local Corti data (For You mixes, radio), not Spotify ids.
+pub fn is_local_tab_key(key: str) -> bool {
+    key.starts_with("for-you:") || key.starts_with("radio:")
+}
+
+priv fn radio_user_token(s: State) -> str {
+    match s.user_token {
+        .Some(tok) => if tok.access_token.len() > 0u64 { tok.access_token.clone() } else { "" },
+        .None => "",
+    }
+}
+
+/// Drops pending queue continuations when a new queue starts or the queue is cleared.
+priv fn cancel_queue_radios(mut s: State) {
+    let i = 0u64
+    while i < s.radio_pending.len() {
+        if s.radio_pending[i].kind == 2u64 {
+            let _ = s.radio_pending.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    s.radio_continue_pending = false
+    s.radio_continue_done = false
+}
+
+/// Allocates a radio key that does not collide with open tabs, pending radios or saved radios.
+priv fn next_radio_key(mut s: State, prefix: str) -> str {
+    let key = ""
+    let ok = false
+    while !ok {
+        s.radio_seq += 1u64
+        key = "${prefix}${s.radio_seq}"
+        ok = true
+        for r in s.radios { if r.key == key { ok = false; break } }
+        if ok { for p in s.radio_pending { if p.key == key { ok = false; break } } }
+        if ok { for t in s.tabs { if t.key == key { ok = false; break } } }
+    }
+    key
+}
+
+/// Adds or refreshes a generated radio in the saved Radios list (newest first, capped).
+priv fn remember_radio(mut s: State, key: str, title: str, description: str, kind: u64, tracks: Vec<spotify.Track>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let entry = SavedRadio { key: key.clone(), title: title.clone(), description: description.clone(), kind, tracks: session_tracks(tracks), saved_ns: now, saved_text: format_ai_time(now) }
+    let out: Vec<SavedRadio> = [entry]
+    let limit = if s.radios.len() > 49u64 { 49u64 } else { s.radios.len() }
+    for i in 0..limit {
+        if s.radios[i].key != key { out.push(clone_saved_radio(s.radios[i])) }
+    }
+    s.radios = move out
+    radios_save(s.radios)
+}
+
+/// Opens a saved radio in a local playlist-like tab (reusing an open tab when present).
+priv fn open_saved_radio(mut s: State, i: u64) -> bool {
+    if i >= s.radios.len() { return false }
+    let saved = clone_saved_radio(s.radios[i])
+    if saved.key.len() == 0u64 { return false }
+    let tracks = from_session_tracks(saved.tracks)
+    if tracks.len() == 0u64 { return false }
+    let count = tracks.len()
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == saved.key { existing = .Some(j); break }
+    }
+    s.tab = .Playlists
+    s.playlists_error = ""
+    match existing {
+        .Some(ti) => {
+            s.tabs[ti].title = saved.title.clone()
+            s.tabs[ti].description = saved.description.clone()
+            s.tabs[ti].owner = "Corti Radio"
+            s.tabs[ti].tracks = clone_tracks(tracks)
+            s.tabs[ti].track_count = count
+            s.tabs[ti].meta_loaded = true
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = ""
+            s.tabs[ti].sort = 0
+            s.active_tab = .Some(ti)
+        }
+        .None => {
+            s.tabs.push(OpenTab {
+                kind: 1
+                key: saved.key.clone()
+                title: saved.title.clone()
+                tracks: clone_tracks(tracks)
+                description: saved.description.clone()
+                owner: "Corti Radio"
+                followers: 0
+                track_count: count
+                meta_loaded: true
+                loading: false
+                sort: 0
+            })
+            s.active_tab = .Some(s.tabs.len() - 1u64)
+        }
+    }
+    true
+}
+
+/// Starts a song radio tab around `tr` and immediately plays it.
+priv fn start_track_radio(mut s: State, tr: spotify.Track, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo { return }
+    if !s.config.is_complete() {
+        s.notice = "Add Spotify API credentials in Settings to start radio."
+        return
+    }
+    if tr.name.len() == 0u64 && tr.uri.len() == 0u64 { return }
+    let key = next_radio_key(mut s, "radio:track:")
+    let title = "${truncate(tr.name.trim(), 28)} Radio"
+    let desc = "Song radio based on ${tr.artists}."
+    s.tabs.push(OpenTab {
+        kind: 1
+        key: key.clone()
+        title
+        description: desc
+        owner: "Corti Radio"
+        followers: 0
+        track_count: 0
+        meta_loaded: true
+        loading: true
+        sort: 0
+    })
+    s.active_tab = .Some(s.tabs.len() - 1u64)
+    s.tab = .Playlists
+    s.radio_pending.push(RadioPending { key: key.clone(), kind: 0, seed_track: .Some(clone_track(tr)), play: true })
+    let token = radio_user_token(s)
+    SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 0u64, key, tr.artist_id, tr.name, tr.artists, "")
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}
+
+/// Starts an artist radio tab from an artist page tab and immediately plays it.
+priv fn start_artist_radio(mut s: State, tab_idx: u64, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo || tab_idx >= s.tabs.len() || s.tabs[tab_idx].kind != 2u8 { return }
+    if !s.config.is_complete() {
+        s.notice = "Add Spotify API credentials in Settings to start radio."
+        return
+    }
+    let raw_key = s.tabs[tab_idx].key.clone()
+    let name = s.tabs[tab_idx].title.clone()
+    if name.len() == 0u64 { return }
+    let artist_id = if raw_key.starts_with("artist:") { raw_key[7..].clone() } else { "" }
+    start_artist_radio_for(mut s, artist_id, name, mut cmds)
+}
+
+/// Starts an artist radio tab from an artist id/name (artist page or track menu).
+priv fn start_artist_radio_for(mut s: State, artist_id: str, name: str, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo || name.len() == 0u64 { return }
+    if !s.config.is_complete() {
+        s.notice = "Add Spotify API credentials in Settings to start radio."
+        return
+    }
+    let key = next_radio_key(mut s, "radio:artist:")
+    let title = "${truncate(name.trim(), 26)} Radio"
+    let desc = "Artist radio mixing ${name} with similar artists."
+    s.tabs.push(OpenTab {
+        kind: 1
+        key: key.clone()
+        title
+        description: desc
+        owner: "Corti Radio"
+        followers: 0
+        track_count: 0
+        meta_loaded: true
+        loading: true
+        sort: 0
+    })
+    s.active_tab = .Some(s.tabs.len() - 1u64)
+    s.tab = .Playlists
+    s.radio_pending.push(RadioPending { key: key.clone(), kind: 1, seed_track: .None, play: true })
+    let token = radio_user_token(s)
+    SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 1u64, key, artist_id, name, name, "")
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}
+
+/// When the queue is close to ending, asks for similar songs and extends it.
+priv fn maybe_continue_queue(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    if s.demo || !s.config.radio_autoplay || s.radio_continue_pending || s.radio_continue_done { return }
+    if s.queue.len() == 0u64 || s.queue_index >= s.queue.len() { return }
+    if s.queue_index + 3u64 < s.queue.len() { return }
+    if !s.now.queue_active || s.now.state is .Stopped { return }
+    if s.now.uri.len() == 0u64 { return }
+    if !s.config.is_complete() && radio_user_token(s).len() == 0u64 { return }
+    let context: str = ""
+    let start = if s.queue_index > 9u64 { s.queue_index - 9u64 } else { 0u64 }
+    for i in start..=s.queue_index {
+        if i < s.queue.len() {
+            let t = s.queue[i]
+            context.push("${t.name} | ${t.artists}\n")
+        }
+    }
+    let seed = s.queue[s.queue_index]
+    let seed_artist = seed.artists.clone()
+    let seed_name = seed.name.clone()
+    let seed_id = seed.artist_id.clone()
+    let key = next_radio_key(mut s, "radio:continue:")
+    s.radio_continue_pending = true
+    s.radio_pending.push(RadioPending { key: key.clone(), kind: 2, seed_track: .None, play: false })
+    let token = radio_user_token(s)
+    SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 2u64, key, seed_id, seed_name, seed_artist, context)
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}
+
+/// Applies a finished radio outcome: fills and plays its tab, or appends to the queue.
+priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
+    let key = outcome.radio_key.clone()
+    let found: Option<u64> = .None
+    for i in 0..s.radio_pending.len() {
+        if s.radio_pending[i].key == key { found = .Some(i); break }
+    }
+    let pending = match found {
+        .Some(i) => match s.radio_pending.try_remove(i) { .Some(p) => p, .None => RadioPending {} },
+        .None => return,
+    }
+    if pending.kind == 2u64 {
+        s.radio_continue_pending = false
+        let err_msg = match outcome.error {
+            .Some(err) => spotify.Error.message(err),
+            .None => "",
+        }
+        if err_msg.len() > 0u64 {
+            s.radio_continue_done = true
+            s.notice = "Radio could not add more songs: ${err_msg}"
+            return
+        }
+        if outcome.tracks.len() == 0u64 {
+            s.radio_continue_done = true
+            s.notice = "Radio found no more similar songs."
+            return
+        }
+        let added_uris: Vec<str> = []
+        let added_tracks: Vec<spotify.Track> = []
+        for t in outcome.tracks {
+            if added_uris.len() >= 30u64 { break }
+            let dup: bool = for q in s.queue { if q.uri == t.uri || (q.uri.len() == 0u64 && q.id == t.id) { break true } } else { false }
+            if !dup && t.uri.len() > 0u64 {
+                added_uris.push(t.uri.clone())
+                added_tracks.push(clone_track(t))
+            }
+        }
+        if added_uris.len() == 0u64 {
+            s.radio_continue_done = true
+            return
+        }
+        player.Player.append_tracks(added_uris) catch { err => {
+            s.notice = err.message
+            s.radio_continue_done = true
+            return
+        } }
+        for i in 0..added_tracks.len() { s.queue.push(clone_track(added_tracks[i])) }
+        return
+    }
+    let err_msg = match outcome.error {
+        .Some(err) => spotify.Error.message(err),
+        .None => "",
+    }
+    let tab_index: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == key { tab_index = .Some(j); break }
+    }
+    if tab_index is .Some(ti) {
+        if err_msg.len() > 0u64 {
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = err_msg
+            return
+        }
+        if outcome.tracks.len() == 0u64 {
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = "No similar songs found for this radio."
+            return
+        }
+        let tracks: Vec<spotify.Track> = []
+        let has_seed = false
+        let seed_uri = ""
+        let seed_id = ""
+        if pending.kind == 0u64 {
+            match pending.seed_track {
+                .Some(seed) => {
+                    tracks.push(clone_track(seed))
+                    seed_uri = seed.uri.clone()
+                    seed_id = seed.id.clone()
+                    has_seed = true
+                }
+                .None => {}
+            }
+        }
+        for t in outcome.tracks {
+            if tracks.len() >= 50u64 { break }
+            let dup = has_seed && (t.uri == seed_uri || (seed_uri.len() == 0u64 && t.id == seed_id))
+            if !dup { tracks.push(clone_track(t)) }
+        }
+        s.tabs[ti].tracks = move tracks
+        s.tabs[ti].track_count = s.tabs[ti].tracks.len()
+        s.tabs[ti].loading = false
+        s.tabs[ti].error = ""
+        s.tabs[ti].meta_loaded = true
+        let saved_title = s.tabs[ti].title.clone()
+        let saved_desc = s.tabs[ti].description.clone()
+        let saved_tracks = clone_tracks(s.tabs[ti].tracks)
+        remember_radio(mut s, key.clone(), saved_title, saved_desc, pending.kind, saved_tracks)
+        s.active_tab = .Some(ti)
+        if pending.play {
+            let list = clone_tracks(s.tabs[ti].tracks)
+            s.queue_playlist_key = key.clone()
+            s.queue_playlist_sort = 0u64
+            s.queue_playlist_filter = ""
+            play_track_list(mut s, list, 0u64, mut cmds)
+        }
+    }
+}

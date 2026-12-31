@@ -1,0 +1,225 @@
+/// Virtualized track and history lists: viewport measurement, scrolling, and rebuilds.
+namespace corti
+
+/// Height of the track list inside the content shell (logical points). Uses the real measured
+/// scrollbar viewport height when available, falling back to a layout estimate beforehand.
+priv fn track_list_view_h(s: State) -> f32 {
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && s.tabs[ti].list_view_h > 1.0 {
+                return s.tabs[ti].list_view_h
+            }
+        }
+        .None => {}
+    }
+    if history_view_active(s) && s.history_list_view_h > 1.0 {
+        return s.history_list_view_h
+    }
+    let wh = if s.window_h > 0.0 { s.window_h } else { 640.0 }
+    let deduct = if history_view_active(s) { 240.0 } else { 330.0 }
+    let h = wh - deduct
+    if h < 180.0 { 180.0 } else { h }
+}
+
+/// True when the History base view is the active list (no open titlebar tab selected).
+priv fn history_view_active(s: State) -> bool {
+    s.tab is .History && s.active_tab is .None
+}
+
+/// True when the Playlists library base view is showing the playlist list.
+priv fn library_view_active(s: State) -> bool {
+    s.tab is .Playlists && s.active_tab is .None && s.library_tab == 0u64
+}
+
+/// Records the real scrollbar viewport height from a pointer event and rebuilds the virtual
+/// list for that height when it changed (preserving the scroll offset).
+priv fn set_active_list_view_h(mut s: State, h: f32) {
+    if h <= 1.0 { return }
+    if history_view_active(s) {
+        if (s.history_list_view_h - h).abs() > 0.5 {
+            s.history_list_view_h = h
+            ensure_history_track_list(mut s)
+        }
+        return
+    }
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && (s.tabs[ti].list_view_h - h).abs() > 0.5 {
+                s.tabs[ti].list_view_h = h
+                ensure_active_track_list(mut s)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Clears measured list heights after a window/zoom size change so they are re-measured.
+priv fn clear_list_view_overrides(mut s: State) {
+    for i in 0..s.tabs.len() {
+        s.tabs[i].list_view_h = 0.0
+    }
+    s.history_list_view_h = 0.0
+}
+
+/// Rebuilds the active playlist's virtual list when its track count changes, and keeps a
+/// sorted copy cached when a non-default sort is active.
+priv fn ensure_active_track_list(mut s: State) {
+    match s.active_tab {
+        .Some(ti) => {
+            if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
+            let n = s.tabs[ti].tracks.len()
+            let sort = s.tabs[ti].sort
+            if sort != 0u64 && (s.tabs[ti].sorted_sort != sort || s.tabs[ti].sorted_len != n || s.tabs[ti].sorted_cache.len() != n) {
+                s.tabs[ti].sorted_cache = sorted_tracks(clone_tracks(s.tabs[ti].tracks), sort)
+                s.tabs[ti].sorted_sort = sort
+                s.tabs[ti].sorted_len = n
+            }
+            let filter = s.tabs[ti].filter.trim()
+            let filter_active = filter.len() > 0u64
+            if !filter_active {
+                if s.tabs[ti].filtered_len != n || s.tabs[ti].filtered_sort != sort || s.tabs[ti].filtered_filter.len() > 0u64 || s.tabs[ti].filtered_cache.len() > 0u64 {
+                    s.tabs[ti].filtered_cache = []
+                    s.tabs[ti].filtered_filter = ""
+                    s.tabs[ti].filtered_sort = sort
+                    s.tabs[ti].filtered_len = n
+                }
+            } else if s.tabs[ti].filtered_filter != s.tabs[ti].filter || s.tabs[ti].filtered_sort != sort || s.tabs[ti].filtered_len != n || s.tabs[ti].filtered_cache.len() > n {
+                let base = if sort != 0u64 && s.tabs[ti].sorted_cache.len() == n { clone_tracks(s.tabs[ti].sorted_cache) } else { clone_tracks(s.tabs[ti].tracks) }
+                s.tabs[ti].filtered_cache = filter_tracks(base, s.tabs[ti].filter)
+                s.tabs[ti].filtered_filter = s.tabs[ti].filter.clone()
+                s.tabs[ti].filtered_sort = sort
+                s.tabs[ti].filtered_len = n
+            }
+            let visible_n = if filter_active { s.tabs[ti].filtered_cache.len() } else { n }
+            let view_h = track_list_view_h(s)
+            let need_list = match s.tabs[ti].vlist {
+                .Some(_) => s.tabs[ti].vlist_len != visible_n || (s.tabs[ti].vlist_view - view_h).abs() > 0.5,
+                .None => true,
+            }
+            if need_list {
+                let old_offset = match s.tabs[ti].vlist {
+                    .Some(vl) => vl.offset(),
+                    .None => 0i64,
+                }
+                let heights: Vec<i64> = []
+                let heads: Vec<bool> = []
+                for _i in 0..visible_n {
+                    heights.push(ui.engine.units(62.0))
+                    heads.push(false)
+                }
+                let fresh = ui.VList.from(visible_n, 0, heights, heads, view_h, 600.0)
+                if old_offset > 0i64 { let _ = fresh.scroll_to(old_offset) }
+                s.tabs[ti].vlist = .Some(fresh)
+                s.tabs[ti].vlist_len = visible_n
+                s.tabs[ti].vlist_view = view_h
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Rebuilds the History tab's virtual list when its length/viewport changes.
+priv fn ensure_history_track_list(mut s: State) {
+    if !history_view_active(s) { return }
+    let n = s.history.len()
+    if n == 0u64 {
+        s.history_vlist = .None
+        s.history_vlist_len = 0u64
+        return
+    }
+    let view_h = track_list_view_h(s)
+    let need_list = match s.history_vlist {
+        .Some(_) => s.history_vlist_len != n || (s.history_vlist_view - view_h).abs() > 0.5,
+        .None => true,
+    }
+    if need_list {
+        let old_offset = match s.history_vlist {
+            .Some(vl) => vl.offset(),
+            .None => 0i64,
+        }
+        let heights: Vec<i64> = []
+        let heads: Vec<bool> = []
+        for _i in 0..n {
+            heights.push(ui.engine.units(62.0))
+            heads.push(false)
+        }
+        let fresh = ui.VList.from(n, 0, heights, heads, view_h, 600.0)
+        if old_offset > 0i64 { let _ = fresh.scroll_to(old_offset) }
+        s.history_vlist = .Some(fresh)
+        s.history_vlist_len = n
+        s.history_vlist_view = view_h
+    }
+}
+
+priv fn scroll_track_list(mut s: State, dy: f32) {
+    match s.active_tab {
+        .Some(ti) => {
+            if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
+            let vl_opt = std.mem.take(mut s.tabs[ti].vlist)
+            match vl_opt {
+                .Some(vl) => {
+                    let updated = vl
+                    let _changed = updated.scroll_by(dy)
+                    s.tabs[ti].vlist = .Some(updated)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn scroll_history_list(mut s: State, dy: f32) {
+    if !history_view_active(s) { return }
+    let vl_opt = std.mem.take(mut s.history_vlist)
+    match vl_opt {
+        .Some(vl) => {
+            let updated = vl
+            let _changed = updated.scroll_by(dy)
+            s.history_vlist = .Some(updated)
+        }
+        .None => {}
+    }
+}
+
+priv fn set_track_list_scroll_ratio(mut s: State, ratio_in: f32) {
+    if history_view_active(s) {
+        let n = s.history.len()
+        let view_h = track_list_view_h(s)
+        let max_pts = n.to_f32() * 62.0 - view_h
+        if max_pts <= 0.0 { return }
+        let ratio = if ratio_in < 0.0 { 0.0 } else if ratio_in > 1.0 { 1.0 } else { ratio_in }
+        let target = ui.engine.units(max_pts * ratio)
+        let vl_opt = std.mem.take(mut s.history_vlist)
+        match vl_opt {
+            .Some(vl) => {
+                let updated = vl
+                let _ = updated.scroll_to(target)
+                s.history_vlist = .Some(updated)
+            }
+            .None => {}
+        }
+        return
+    }
+    match s.active_tab {
+        .Some(ti) => {
+            if ti >= s.tabs.len() || s.tabs[ti].kind != 1u8 { return }
+            let n = if s.tabs[ti].filter.trim().len() > 0u64 { s.tabs[ti].filtered_cache.len() } else { s.tabs[ti].tracks.len() }
+            let view_h = track_list_view_h(s)
+            let max_pts = n.to_f32() * 62.0 - view_h
+            if max_pts <= 0.0 { return }
+            let ratio = if ratio_in < 0.0 { 0.0 } else if ratio_in > 1.0 { 1.0 } else { ratio_in }
+            let target = ui.engine.units(max_pts * ratio)
+            let vl_opt = std.mem.take(mut s.tabs[ti].vlist)
+            match vl_opt {
+                .Some(vl) => {
+                    let updated = vl
+                    let _ = updated.scroll_to(target)
+                    s.tabs[ti].vlist = .Some(updated)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}

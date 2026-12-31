@@ -1,0 +1,117 @@
+/// Managed Spotify Soloist download, install directories, and expiry copy.
+namespace corti
+
+const SOLOIST_DOWNLOAD_URL_MAC: str = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
+
+const SOLOIST_DOWNLOAD_URL_WIN: str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"
+
+const SOLOIST_DOWNLOAD_URL_LINUX_X64: str = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
+
+const SOLOIST_DOWNLOAD_URL_LINUX_ARM64: str = "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
+
+/// Refresh the managed Soloist build automatically once its expiry is this close.
+const SOLOIST_AUTO_UPDATE_DAYS: u64 = 14u64
+
+/// Official Soloist archive for this OS/architecture (Apple Silicon macOS tarball, Windows
+/// x64 zip, Linux x64/arm64 tarball).
+priv fn soloist_download_url() -> str needs { std.sys.Env } {
+    if on_windows() {
+        SOLOIST_DOWNLOAD_URL_WIN
+    } else if on_linux() {
+        match std.os.host_arch() {
+            .Some(.Aarch64) => SOLOIST_DOWNLOAD_URL_LINUX_ARM64,
+            _ => SOLOIST_DOWNLOAD_URL_LINUX_X64,
+        }
+    } else {
+        SOLOIST_DOWNLOAD_URL_MAC
+    }
+}
+
+/// Executable name inside the Soloist archive.
+priv fn soloist_binary_name() -> str {
+    if on_windows() { "soloist.exe" } else { "soloist" }
+}
+
+/// `~/.cache/corti/soloist-bin`: root for in-app Soloist builds.
+priv fn soloist_install_dir() -> str needs { std.sys.Env } {
+    corti_cache_path("soloist-bin")
+}
+
+/// Each managed download unpacks into its own directory so an update can replace a running
+/// Soloist (Windows locks running executables, and macOS/Unix keeps the old inode alive).
+priv fn soloist_build_dir(stamp: i64) -> str needs { std.sys.Env } {
+    std.path.join(soloist_install_dir(), "build-${stamp}")
+}
+
+priv fn exit_ok(out: std.sys.Output) -> bool {
+    out.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+/// Downloads the official Soloist build from Spotify's CDN and unpacks it (the button click
+/// is the consent; Spotify asks installers to fetch from its servers, not bundle the binary).
+/// Blocking, like search: the window waits a few seconds for the ~11 MB archive.
+priv fn run_soloist_download(url: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(dest) catch { err => { let _ = err; return false } }
+    let win = on_windows()
+    let archive_name = if win { "soloist.zip" } else { "soloist.tar.gz" }
+    let archive = std.path.join(dest, archive_name)
+    let curl = std.sys.command(if win { "curl.exe" } else { "/usr/bin/curl" })
+    curl.args.push("-fsSL")
+    curl.args.push("--max-time")
+    curl.args.push("180")
+    curl.args.push(url.clone())
+    curl.args.push("-o")
+    curl.args.push(archive.clone())
+    curl.timeout_ns = 200_000_000_000u64
+    let got = std.sys.Process.run_status(curl) catch { err => { let _ = err; return false } }
+    if !exit_ok(got) { return false }
+    // Windows 10/11 ships bsdtar as tar.exe, which unpacks both `.zip` and `.tar.gz`.
+    let tar = std.sys.command(if win { "tar.exe" } else { "/usr/bin/tar" })
+    tar.args.push(if win { "-xf" } else { "-xzf" })
+    tar.args.push(archive.clone())
+    tar.args.push("-C")
+    tar.args.push(dest.clone())
+    tar.timeout_ns = 60_000_000_000u64
+    let put = std.sys.Process.run_status(tar) catch { err => { let _ = err; return false } }
+    if !exit_ok(put) { return false }
+    std.sys.Fs.remove(archive) catch { err => { let _ = err } }
+    std.sys.Fs.exists(std.path.join(dest, soloist_binary_name())) ?? false
+}
+
+/// Starts the background official-Soloist download/update and returns true when queued.
+/// Used by the wizard/settings buttons and automatic management (missing build or expiry).
+priv fn start_soloist_download(mut s: State) -> bool needs { SearchWorker, std.sys.Env, std.sys.Clock } {
+    if s.demo || s.soloist_downloading { return false }
+    s.soloist_downloading = true
+    s.soloist_auto_attempted = true
+    s.notice = "Downloading Soloist…"
+    SearchWorker.download_soloist(soloist_download_url(), soloist_build_dir(std.time.wall_ns()))
+    true
+}
+
+/// Which onboarding steps are done, from config + last engine snapshot.
+@derive(Copy)
+priv struct WizardSteps {
+    creds_done: bool = false
+    key_done: bool = false
+    binary_done: bool = false
+    pair_done: bool = false
+}
+
+priv fn wizard_steps(s: State) -> WizardSteps {
+    WizardSteps {
+        // Credentials/key only count once persisted to disk (config == file_config for
+        // those fields): a pasted-but-unsaved key must not look done or hide its field.
+        creds_done: s.file_config.is_complete()
+        key_done: (s.config.soloist_api_key.len() > 0 && s.config.soloist_api_key == s.file_config.soloist_api_key) || s.soloist_key_saved
+        binary_done: s.soloist_found || s.soloist_version.len() > 0
+        pair_done: s.account is .Ready
+    }
+}
+
+/// Human-readable countdown for the Soloist build expiry (`0` means unknown).
+pub fn soloist_expiry_text(days: u64) -> str {
+    if days == 0u64 { return "Unknown" }
+    if days == 1u64 { return "1 day left" }
+    "${days} days left".clone()
+}

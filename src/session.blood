@@ -1,0 +1,879 @@
+/// Session, history, radio, AI, and playlist persistence for Corti.
+namespace corti
+
+/// One played track remembered by the History tab (persisted to ~/.cache/corti/history.json).
+@derive(std.Json)
+pub struct HistoryEntry {
+    pub uri: str = ""
+    pub name: str = ""
+    pub artists: str = ""
+    pub album: str = ""
+    pub duration_ms: u64 = 0
+    pub art_url: str = ""
+    pub artist_id: str = ""
+    pub album_id: str = ""
+}
+
+/// Persisted AI-curated For You mix (~/.cache/corti/ai_mixes.json).
+@derive(std.Json)
+pub struct CachedAiMix {
+    pub key: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub ai: bool = true
+    pub colors: Vec<str> = []
+    pub icon: str = ""
+    pub tracks: Vec<SessionTrack> = []
+}
+
+/// On-disk cache of the last AI-curated mixes and the config they were made with.
+@derive(std.Json)
+pub struct AiMixCache {
+    pub saved_ns: i64 = 0
+    pub provider: str = ""
+    pub model: str = ""
+    pub base_url: str = ""
+    pub mixes: Vec<CachedAiMix> = []
+}
+
+/// One AI curation call shown in Settings call history (~/.cache/corti/ai_history.json).
+@derive(std.Json)
+pub struct AiCall {
+    pub time_ns: i64 = 0
+    pub time_text: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    /// What the call was for: "For You", "Radio" or "Continue playing".
+    pub purpose: str = ""
+    pub ok: bool = false
+    pub summary: str = ""
+    pub cost_text: str = ""
+    pub mix_count: u64 = 0
+    pub track_count: u64 = 0
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
+/// Persisted track shape for session restore (mirrors spotify.Track without requiring Json on it).
+@derive(std.Json)
+pub struct SessionTrack {
+    pub id: str = ""
+    pub name: str = ""
+    pub artists: str = ""
+    pub album: str = ""
+    pub duration_ms: u64 = 0
+    pub uri: str = ""
+    pub art_url: str = ""
+    pub added_at: str = ""
+    pub artist_id: str = ""
+    pub album_id: str = ""
+}
+
+/// One generated radio station saved for the Radios tab (~/.cache/corti/radios.json).
+@derive(std.Json)
+pub struct SavedRadio {
+    pub key: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    /// 0 = song radio, 1 = artist radio.
+    pub kind: u64 = 0
+    pub tracks: Vec<SessionTrack> = []
+    pub saved_ns: i64 = 0
+    pub saved_text: str = ""
+}
+
+/// One playlist, album, or artist the user opened. Persisted in session.json with recent searches.
+/// `kind`: 1 playlist, 2 album, 3 artist.
+@derive(std.Json)
+pub struct RecentOpen {
+    pub kind: u8 = 0
+    pub id: str = ""
+    pub name: str = ""
+    pub uri: str = ""
+    pub image_url: str = ""
+    pub subtitle: str = ""
+}
+
+/// Persisted playlist shape for session restore.
+@derive(std.Json)
+pub struct SessionPlaylist {
+    pub id: str = ""
+    pub name: str = ""
+    pub uri: str = ""
+    pub track_count: u64 = 0
+    pub owner: str = ""
+    pub description: str = ""
+    pub followers: u64 = 0
+    pub image_url: str = ""
+    pub snapshot_id: str = ""
+}
+
+/// On-disk cache of one playlist's metadata and complete track list
+/// (`~/.cache/corti/playlists/<id>.json`). The snapshot lets background sync detect changes
+/// in one metadata request instead of re-downloading every track.
+@derive(std.Json)
+pub struct PlaylistCache {
+    pub id: str = ""
+    pub snapshot_id: str = ""
+    pub track_count: u64 = 0
+    pub description: str = ""
+    pub owner: str = ""
+    pub followers: u64 = 0
+    pub image_url: str = ""
+    pub tracks: Vec<SessionTrack> = []
+}
+
+/// Persisted album search result inside a restored search tab.
+@derive(std.Json)
+pub struct SessionAlbum {
+    pub id: str = ""
+    pub name: str = ""
+    pub artists: str = ""
+    pub uri: str = ""
+    pub track_count: u64 = 0
+    pub release_date: str = ""
+    pub album_type: str = ""
+    pub image_url: str = ""
+}
+
+/// Persisted artist search result inside a restored search tab.
+@derive(std.Json)
+pub struct SessionArtist {
+    pub id: str = ""
+    pub name: str = ""
+    pub uri: str = ""
+    pub image_url: str = ""
+}
+
+/// Persisted open titlebar tab.
+@derive(std.Json)
+pub struct SessionTab {
+    pub kind: u8 = 0
+    pub key: str = ""
+    pub title: str = ""
+    pub tracks: Vec<SessionTrack> = []
+    pub playlists: Vec<SessionPlaylist> = []
+    pub albums: Vec<SessionAlbum> = []
+    pub artists: Vec<SessionArtist> = []
+    pub image_url: str = ""
+    pub description: str = ""
+    pub owner: str = ""
+    pub followers: u64 = 0
+    pub track_count: u64 = 0
+    pub meta_loaded: bool = false
+    pub sort: u64 = 0
+    pub snapshot_id: str = ""
+    pub tracks_complete: bool = false
+}
+
+/// Remembered sort order for one playlist id.
+@derive(std.Json)
+pub struct PlaylistSortPref {
+    pub id: str = ""
+    pub sort: u64 = 0
+}
+
+/// Persisted user session: open tabs, selected view, queue, last playing track, volume.
+@derive(std.Json)
+pub struct SessionData {
+    pub tab: u8 = 0
+    pub library_tab: u64 = 0
+    pub has_active_tab: bool = false
+    pub active_tab: u64 = 0
+    pub query: str = ""
+    pub recent_searches: Vec<str> = []
+    pub recent_opens: Vec<RecentOpen> = []
+    pub tabs: Vec<SessionTab> = []
+    pub queue: Vec<SessionTrack> = []
+    pub queue_index: u64 = 0
+    pub now_uri: str = ""
+    pub now_name: str = ""
+    pub now_artist: str = ""
+    pub now_album: str = ""
+    pub now_duration_ms: u64 = 0
+    pub now_position_ms: u64 = 0
+    pub now_art_url: str = ""
+    pub volume: u64 = 40
+    /// 0 stopped, 1 playing, 2 paused.
+    pub playback: u8 = 0
+    /// UI scale in milli-units (1000 = 100%).
+    pub ui_scale: u64 = 1000
+    /// Last logical content size and screen origin for restoring the window.
+    pub window_w: f32 = 0.0
+    pub window_h: f32 = 0.0
+    pub window_x: f32 = 0.0
+    pub window_y: f32 = 0.0
+    pub window_has_origin: bool = false
+    /// Per-playlist sort preferences (survive closing/reopening a playlist tab).
+    pub playlist_sorts: Vec<PlaylistSortPref> = []
+    /// Queue origin when it was started from a playlist tab (for duplicate-safe highlighting).
+    pub queue_playlist_key: str = ""
+    pub queue_playlist_sort: u64 = 0
+}
+
+/// ~/.cache/corti/user_token.json
+pub fn user_token_path() -> str needs { std.sys.Env } {
+    corti_cache_path("user_token.json")
+}
+
+priv fn user_token_load() -> Option<spotify.UserToken> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(user_token_path()) ?? ""
+    if text.len() == 0 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let tok: spotify.UserToken = std.json.decode_bytes<spotify.UserToken>(bytes.view_of()) catch { err => { let _ = err; return .None } }
+    .Some(move tok)
+}
+
+priv fn user_token_save(tok: spotify.UserToken) needs { std.sys.Env, std.sys.Fs } {
+    let path = user_token_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(tok)) catch { err => { let _ = err } }
+}
+
+/// Persists a fresh/refreshed user token and keeps the worker's refresh credentials in sync.
+priv fn adopt_user_token(mut s: State, tok: spotify.UserToken) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let old_rt = match s.user_token {
+        .Some(old) => old.refresh_token.clone(),
+        .None => "",
+    }
+    let rt = if tok.refresh_token.len() > 0u64 { tok.refresh_token.clone() } else { old_rt }
+    let fixed = spotify.UserToken { access_token: tok.access_token.clone(), refresh_token: rt.clone(), expires_at_ns: tok.expires_at_ns }
+    user_token_save(fixed)
+    s.user_token = .Some(fixed)
+    SearchWorker.set_user_auth(s.config.client_id, rt)
+}
+
+/// ~/.cache/corti/session.json
+pub fn session_path() -> str needs { std.sys.Env } {
+    corti_cache_path("session.json")
+}
+
+/// Returns the recent-search list after adding `query` at the front: deduplicated
+/// case-insensitively, trimmed, newest first, capped at 10.
+pub fn updated_recent_searches(list: Vec<str>, query: str) -> Vec<str> {
+    let q = query.trim()
+    let trimmed = if q.len() > 0u64 { q.clone() } else { "" }
+    let out: Vec<str> = []
+    if trimmed.len() > 0u64 { out.push(trimmed.clone()) }
+    for old in list {
+        if out.len() >= 10u64 { break }
+        let item = old.trim()
+        if item.len() == 0u64 { continue }
+        if trimmed.len() > 0u64 && std.text.lower(item) == std.text.lower(trimmed) { continue }
+        let dup = for had in out {
+            if std.text.lower(had) == std.text.lower(item) { break true }
+        } else { false }
+        if !dup { out.push(item.clone()) }
+    }
+    out
+}
+
+/// Records a committed search query in the recent-searches list.
+priv fn record_recent_search(mut s: State, query: str) {
+    if query.trim().len() == 0u64 { return }
+    s.recent_searches = updated_recent_searches(s.recent_searches, query)
+}
+
+priv fn clone_recent_open(item: RecentOpen) -> RecentOpen {
+    RecentOpen { kind: item.kind, id: item.id.clone(), name: item.name.clone(), uri: item.uri.clone(), image_url: item.image_url.clone(), subtitle: item.subtitle.clone() }
+}
+
+priv fn clone_recent_opens(list: Vec<RecentOpen>) -> Vec<RecentOpen> {
+    let out: Vec<RecentOpen> = []
+    for item in list { out.push(clone_recent_open(item)) }
+    out
+}
+
+priv fn recent_open_valid(item: RecentOpen) -> bool {
+    (item.kind == 1u8 || item.kind == 2u8 || item.kind == 3u8) && item.id.trim().len() > 0u64
+}
+
+/// Returns the recent-open list after adding `item` at the front: same kind and id move
+/// to the front, newest first, capped at 10. Invalid rows are dropped.
+pub fn updated_recent_opens(list: Vec<RecentOpen>, item: RecentOpen) -> Vec<RecentOpen> {
+    let out: Vec<RecentOpen> = []
+    if recent_open_valid(clone_recent_open(item)) { out.push(clone_recent_open(item)) }
+    for old in list {
+        if out.len() >= 10u64 { break }
+        if !recent_open_valid(clone_recent_open(old)) { continue }
+        let dup = for had in out {
+            if had.kind == old.kind && had.id == old.id { break true }
+        } else { false }
+        if !dup { out.push(clone_recent_open(old)) }
+    }
+    out
+}
+
+/// Drops invalid or duplicate rows from a restored recent-open list, keeping newest first.
+pub fn restored_recent_opens(list: Vec<RecentOpen>) -> Vec<RecentOpen> {
+    let out: Vec<RecentOpen> = []
+    for item in list {
+        if out.len() >= 10u64 { break }
+        if !recent_open_valid(clone_recent_open(item)) { continue }
+        let dup = for had in out {
+            if had.kind == item.kind && had.id == item.id { break true }
+        } else { false }
+        if !dup { out.push(clone_recent_open(item)) }
+    }
+    out
+}
+
+/// Remembers a playlist, album, or artist the user opened. Playing a track does not call this.
+priv fn record_recent_open(mut s: State, item: RecentOpen) {
+    if !recent_open_valid(clone_recent_open(item)) { return }
+    s.recent_opens = updated_recent_opens(s.recent_opens, item)
+}
+
+priv fn recent_open_hint(kind: u8) -> str {
+    if kind == 2u8 { return "Album" }
+    if kind == 3u8 { return "Artist" }
+    "Playlist"
+}
+
+priv fn recent_open_art_key(item: RecentOpen) -> str {
+    if item.uri.len() > 0u64 { return item.uri.clone() }
+    if item.kind == 2u8 { return "spotify:album:${item.id}" }
+    if item.kind == 3u8 { return "spotify:artist:${item.id}" }
+    "spotify:playlist:${item.id}"
+}
+
+priv fn session_tracks(list: Vec<spotify.Track>) -> Vec<SessionTrack> {
+    let out: Vec<SessionTrack> = []
+    for t in list {
+        out.push(SessionTrack {
+            id: t.id.clone()
+            name: t.name.clone()
+            artists: t.artists.clone()
+            album: t.album.clone()
+            duration_ms: t.duration_ms
+            uri: t.uri.clone()
+            art_url: t.art_url.clone()
+            added_at: t.added_at.clone()
+            artist_id: t.artist_id.clone()
+            album_id: t.album_id.clone()
+        })
+    }
+    out
+}
+
+priv fn from_session_tracks(list: Vec<SessionTrack>) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in list {
+        out.push(spotify.Track {
+            id: t.id.clone()
+            name: t.name.clone()
+            artists: t.artists.clone()
+            album: t.album.clone()
+            duration_ms: t.duration_ms
+            uri: t.uri.clone()
+            art_url: t.art_url.clone()
+            added_at: t.added_at.clone()
+            artist_id: t.artist_id.clone()
+            album_id: t.album_id.clone()
+        })
+    }
+    out
+}
+
+priv fn session_playlists(list: Vec<spotify.Playlist>) -> Vec<SessionPlaylist> {
+    let out: Vec<SessionPlaylist> = []
+    for p in list {
+        out.push(SessionPlaylist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), snapshot_id: p.snapshot_id.clone() })
+    }
+    out
+}
+
+priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playlist> {
+    let out: Vec<spotify.Playlist> = []
+    for p in list {
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), snapshot_id: p.snapshot_id.clone() })
+    }
+    out
+}
+
+priv fn session_albums(list: Vec<spotify.Album>) -> Vec<SessionAlbum> {
+    let out: Vec<SessionAlbum> = []
+    for a in list {
+        out.push(SessionAlbum { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), album_type: a.album_type.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn from_session_albums(list: Vec<SessionAlbum>) -> Vec<spotify.Album> {
+    let out: Vec<spotify.Album> = []
+    for a in list {
+        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), album_type: a.album_type.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn session_artists(list: Vec<spotify.Artist>) -> Vec<SessionArtist> {
+    let out: Vec<SessionArtist> = []
+    for a in list {
+        out.push(SessionArtist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn from_session_artists(list: Vec<SessionArtist>) -> Vec<spotify.Artist> {
+    let out: Vec<spotify.Artist> = []
+    for a in list {
+        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone(), followers: 0u64, genres: "" })
+    }
+    out
+}
+
+priv fn session_playlist_sorts(s: State) -> Vec<PlaylistSortPref> {
+    let out: Vec<PlaylistSortPref> = []
+    for p in s.playlist_sorts {
+        out.push(PlaylistSortPref { id: p.id.clone(), sort: p.sort })
+    }
+    out
+}
+
+/// Returns the remembered sort mode for a playlist id (0 = custom order).
+pub fn playlist_sort_for(s: State, id: str) -> u64 {
+    for p in s.playlist_sorts {
+        if p.id == id { return p.sort }
+    }
+    0u64
+}
+
+/// Stores (or updates) the sort mode for a playlist id.
+priv fn remember_playlist_sort(mut s: State, id: str, sort: u64) {
+    if id.len() == 0u64 || is_local_tab_key(id) { return }
+    for i in 0..s.playlist_sorts.len() {
+        if s.playlist_sorts[i].id == id {
+            s.playlist_sorts[i].sort = sort
+            return
+        }
+    }
+    s.playlist_sorts.push(PlaylistSortPref { id: id.clone(), sort })
+}
+
+priv fn session_snapshot(s: State) -> SessionData {
+    let tabs: Vec<SessionTab> = []
+    for t in s.tabs {
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), albums: session_albums(t.albums), artists: session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort, snapshot_id: t.snapshot_id.clone(), tracks_complete: t.tracks_complete })
+    }
+    let tab_kind: u8 = match s.tab {
+        .Search => 0u8
+        .Playlists => 1u8
+        .History => 2u8
+        .Settings => 3u8
+    }
+    let has_active = false
+    let active: u64 = 0u64
+    match s.active_tab {
+        .Some(i) => {
+            if i < s.tabs.len() {
+                has_active = true
+                active = i
+            }
+        }
+        .None => {}
+    }
+    let playback: u8 = match s.now.state {
+        .Playing => 1u8
+        .Paused => 2u8
+        .Stopped => 0u8
+    }
+    SessionData {
+        tab: tab_kind
+        library_tab: s.library_tab
+        has_active_tab: has_active
+        active_tab: active
+        query: s.query.clone()
+        recent_searches: clone_strings(s.recent_searches)
+        recent_opens: clone_recent_opens(s.recent_opens)
+        tabs
+        queue: session_tracks(s.queue)
+        queue_index: s.queue_index
+        now_uri: s.now.uri.clone()
+        now_name: s.now.name.clone()
+        now_artist: s.now.artist.clone()
+        now_album: s.now.album.clone()
+        now_duration_ms: s.now.duration_ms
+        now_position_ms: s.now.position_ms
+        now_art_url: s.now.art_url.clone()
+        volume: s.now.volume
+        playback
+        ui_scale: s.ui_scale
+        window_w: s.window_w
+        window_h: s.window_h
+        window_x: s.window_x
+        window_y: s.window_y
+        window_has_origin: s.window_has_origin
+        playlist_sorts: session_playlist_sorts(s)
+        queue_playlist_key: s.queue_playlist_key.clone()
+        queue_playlist_sort: s.queue_playlist_sort
+    }
+}
+
+/// Persists the user's session (open tabs, queue, current playback state, volume).
+pub fn session_save(s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.demo { return }
+    let path = session_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(session_snapshot(s))) catch { err => { let _ = err } }
+}
+
+priv fn session_load() -> Option<SessionData> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(session_path()) ?? ""
+    if text.len() == 0 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let data: SessionData = std.json.decode_bytes<SessionData>(bytes.view_of()) catch { err => { let _ = err; return .None } }
+    .Some(move data)
+}
+
+/// Restores the persisted tabs, selection, queue, last track and volume into a fresh state.
+pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    let data = match session_load() {
+        .Some(d) => d
+        .None => return
+    }
+    s.query = data.query.clone()
+    let saved_searches: Vec<str> = []
+    for q in data.recent_searches { saved_searches.push(q.clone()) }
+    s.recent_searches = move saved_searches
+    s.recent_opens = restored_recent_opens(data.recent_opens)
+    s.ui_scale = clamp_scale(data.ui_scale)
+    if data.window_w > 0.0 && data.window_h > 0.0 {
+        s.window_w = data.window_w
+        s.window_h = data.window_h
+    }
+    s.window_x = data.window_x
+    s.window_y = data.window_y
+    s.window_has_origin = data.window_has_origin
+    let saved_sorts: Vec<PlaylistSortPref> = []
+    for p in data.playlist_sorts {
+        saved_sorts.push(PlaylistSortPref { id: p.id.clone(), sort: p.sort })
+    }
+    s.playlist_sorts = move saved_sorts
+    s.tab = if data.tab == 1u8 || data.tab == 4u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
+    s.library_tab = if data.tab == 4u8 { 2u64 } else if data.library_tab == 1u64 { 1u64 } else if data.library_tab == 2u64 { 2u64 } else { 0u64 }
+    let tabs: Vec<OpenTab> = []
+    for t in data.tabs {
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), albums: from_session_albums(t.albums), artists: from_session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort, snapshot_id: t.snapshot_id.clone(), tracks_complete: t.tracks_complete })
+    }
+    s.tabs = move tabs
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 {
+            let sort_key = s.tabs[i].key.clone()
+            let sort_mode = s.tabs[i].sort
+            remember_playlist_sort(mut s, sort_key, sort_mode)
+        } else if s.tabs[i].kind == 0u8 {
+            refresh_tab_search_hits(mut s, i)
+        }
+    }
+    if data.has_active_tab && data.active_tab < s.tabs.len() {
+        s.active_tab = .Some(data.active_tab)
+    } else {
+        s.active_tab = .None
+    }
+    s.queue = from_session_tracks(data.queue)
+    s.queue_index = if data.queue_index < s.queue.len() { data.queue_index } else { 0u64 }
+    s.queue_playlist_key = data.queue_playlist_key.clone()
+    s.queue_playlist_sort = data.queue_playlist_sort
+    s.queue_playlist_filter = ""
+    let vol = if data.volume > 100u64 { 100u64 } else { data.volume }
+    s.now.volume = vol
+    s.restore_volume = vol
+    s.restore_volume_pending = true
+    if data.now_uri.len() > 0 || data.now_name.len() > 0 {
+        s.now.uri = data.now_uri.clone()
+        s.now.name = data.now_name.clone()
+        s.now.artist = data.now_artist.clone()
+        s.now.album = data.now_album.clone()
+        s.now.duration_ms = data.now_duration_ms
+        s.now.position_ms = data.now_position_ms
+        s.now.art_url = data.now_art_url.clone()
+        s.restore_position_ms = data.now_position_ms
+        if data.playback == 1u8 || data.playback == 2u8 {
+            // Never auto-play on launch: restore the track paused and wait for Play.
+            s.now.state = .Paused
+            if s.queue.len() > 0 {
+                s.restore_paused_ready = true
+            }
+        } else {
+            s.now.state = .Stopped
+            s.restore_position_ms = 0u64
+        }
+    }
+}
+
+/// Applies the saved volume when Soloist becomes ready after a relaunch (never auto-plays).
+priv fn maybe_restore_session(mut s: State) needs { player.Player } {
+    if s.demo || !(s.account is .Ready) { return }
+    if s.restore_volume_pending {
+        let vol = if s.restore_volume > 100u64 { 100u64 } else { s.restore_volume }
+        player.Player.set_volume(vol) catch { err => { let _ = err; return } }
+        s.now.volume = vol
+        s.restore_volume_pending = false
+    }
+}
+
+/// Starts the restored paused track on the first Play click after a relaunch.
+priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if s.queue.len() == 0 || s.queue_index >= s.queue.len() {
+        s.restore_paused_ready = false
+        return
+    }
+    let uris: Vec<str> = []
+    for t in s.queue { uris.push(t.uri.clone()) }
+    let pos = s.restore_position_ms
+    if s.now.duration_ms > 0u64 && pos >= s.now.duration_ms { pos = 0u64 }
+    player.Player.play_tracks(uris, s.queue_index) catch { err => { s.notice = err.message; return } }
+    s.restore_paused_ready = false
+    s.restore_position_ms = 0u64
+    s.now.state = .Playing
+    s.now.position_ms = pos
+    s.notice = ""
+    // Soloist can ignore a seek sent in the same instant as `play`; apply it shortly after
+    // the track starts so the song resumes from the saved position instead of 0:00.
+    if pos > 0u64 {
+        s.restore_seek_ms = pos
+        cmds.after(std.time.millis(350), Msg.RestoreSeek)
+    } else {
+        refresh_from_player(mut s)
+        cmds.after(std.time.millis(500), Msg.Tick)
+    }
+    session_save(s)
+}
+
+/// ~/.cache/corti/history.json
+pub fn history_path() -> str needs { std.sys.Env } {
+    corti_cache_path("history.json")
+}
+
+fn history_load() -> Vec<HistoryEntry> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(history_path()) ?? ""
+    if text.len() == 0 { return [] }
+    let bytes = std.bytes.of_str(text)
+    let items: Vec<HistoryEntry> = std.json.decode_bytes<Vec<HistoryEntry>>(bytes.view_of()) catch { err => { let _ = err; return [] } }
+    items
+}
+
+priv fn history_save(s: State) needs { std.sys.Env, std.sys.Fs } {
+    let path = history_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(s.history)) catch { err => { let _ = err } }
+}
+
+/// ~/.cache/corti/ai_history.json
+pub fn ai_history_path() -> str needs { std.sys.Env } {
+    corti_cache_path("ai_history.json")
+}
+
+priv fn ai_history_load() -> Vec<AiCall> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(ai_history_path()) ?? ""
+    if text.len() == 0u64 { return [] }
+    let bytes = std.bytes.of_str(text)
+    let items: Vec<AiCall> = std.json.decode_bytes<Vec<AiCall>>(bytes.view_of()) catch { err => { let _ = err; return [] } }
+    items
+}
+
+priv fn ai_history_save(list: Vec<AiCall>) needs { std.sys.Env, std.sys.Fs } {
+    let path = ai_history_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(list)) catch { err => { let _ = err } }
+}
+
+/// ~/.cache/corti/radios.json: the user's generated radio stations.
+pub fn radios_path() -> str needs { std.sys.Env } {
+    corti_cache_path("radios.json")
+}
+
+priv fn radios_load() -> Vec<SavedRadio> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(radios_path()) ?? ""
+    if text.len() == 0u64 { return [] }
+    let bytes = std.bytes.of_str(text)
+    let items: Vec<SavedRadio> = std.json.decode_bytes<Vec<SavedRadio>>(bytes.view_of()) catch { err => { let _ = err; return [] } }
+    items
+}
+
+priv fn radios_save(list: Vec<SavedRadio>) needs { std.sys.Env, std.sys.Fs } {
+    let path = radios_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(list)) catch { err => { let _ = err } }
+}
+
+/// ~/.cache/corti/ai_mixes.json
+pub fn ai_mixes_cache_path() -> str needs { std.sys.Env } {
+    corti_cache_path("ai_mixes.json")
+}
+
+priv fn ai_mix_cache_load() -> Option<AiMixCache> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(ai_mixes_cache_path()) ?? ""
+    if text.len() == 0u64 { return Option.None }
+    let bytes = std.bytes.of_str(text)
+    let cache: AiMixCache = std.json.decode_bytes<AiMixCache>(bytes.view_of()) catch { err => { let _ = err; return Option.None } }
+    Option.Some(move cache)
+}
+
+priv fn ai_mix_cache_save(s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.for_you_ai.len() == 0u64 { return }
+    let cfg = ai.Config.normalized(s.config.to_ai_config())
+    let mixes: Vec<CachedAiMix> = []
+    for m in s.for_you_ai {
+        let mut_colors: Vec<str> = []
+        for c in m.colors { mut_colors.push(c.clone()) }
+        mixes.push(CachedAiMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), ai: m.ai, colors: mut_colors, icon: m.icon.clone(), tracks: session_tracks(m.tracks) })
+    }
+    let cache = AiMixCache { saved_ns: std.time.wall_ns(), provider: ai.PROVIDER_OPENCODE.clone(), model: cfg.model, base_url: cfg.base_url, mixes: move mixes }
+    let path = ai_mixes_cache_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(cache)) catch { err => { let _ = err } }
+}
+
+priv fn ai_mix_cache_clear() needs { std.sys.Env, std.sys.Fs } {
+    let path = ai_mixes_cache_path()
+    if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.remove(path) catch { err => { let _ = err } }
+    }
+}
+
+priv fn ai_cache_matches_config(s: State, cache: AiMixCache) -> bool {
+    let cfg = ai.Config.normalized(s.config.to_ai_config())
+    cache.provider == ai.PROVIDER_OPENCODE && cache.model == cfg.model && cache.base_url == cfg.base_url
+}
+
+/// Loads cached AI mixes for the current OpenCode config without making a provider call.
+pub fn apply_ai_cache(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.demo || !ai_configured(s) { return }
+    let cache = match ai_mix_cache_load() {
+        .Some(c) => c,
+        .None => return,
+    }
+    if cache.mixes.len() == 0u64 { return }
+    if !ai_cache_matches_config(s, cache) { return }
+    let mixes: Vec<ForYouMix> = []
+    for m in cache.mixes {
+        if m.ai {
+            let saved_colors: Vec<str> = []
+            for c in m.colors { saved_colors.push(c.clone()) }
+            mixes.push(ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: from_session_tracks(m.tracks), ai: true, colors: saved_colors, icon: m.icon.clone() })
+        }
+    }
+    if mixes.len() == 0u64 { return }
+    s.for_you_ai = move mixes
+    s.for_you_ai_cached = true
+    s.for_you_ai_force = false
+    rebuild_for_you(mut s)
+}
+
+priv fn record_ai_call(mut s: State, call: AiCall) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let next: Vec<AiCall> = [AiCall {
+        time_ns: now
+        time_text: format_ai_time(now)
+        provider: call.provider.clone()
+        model: call.model.clone()
+        purpose: call.purpose.clone()
+        ok: call.ok
+        summary: call.summary.clone()
+        cost_text: call.cost_text.clone()
+        mix_count: call.mix_count
+        track_count: call.track_count
+        prompt_tokens: call.prompt_tokens
+        completion_tokens: call.completion_tokens
+        total_tokens: call.total_tokens
+    }]
+    let n = if s.ai_history.len() > 19u64 { 19u64 } else { s.ai_history.len() }
+    for i in 0..n {
+        next.push(clone_ai_call(s.ai_history[i]))
+    }
+    s.ai_history = move next
+    ai_history_save(s.ai_history)
+}
+
+/// Remembers the currently showing track at the front of History (deduplicated, capped 100).
+priv fn record_history(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.now.uri.len() == 0 || s.now.name.len() == 0 { return }
+    if s.now.uri == s.history_last_uri { return }
+    s.history_last_uri = s.now.uri.clone()
+    let now_artist_id = ""
+    let now_album_id = ""
+    if s.queue_index < s.queue.len() && s.queue[s.queue_index].uri == s.now.uri {
+        now_artist_id = s.queue[s.queue_index].artist_id.clone()
+        now_album_id = s.queue[s.queue_index].album_id.clone()
+    } else {
+        for t in s.queue {
+            if t.uri == s.now.uri {
+                now_artist_id = t.artist_id.clone()
+                now_album_id = t.album_id.clone()
+                break
+            }
+        }
+    }
+    let next: Vec<HistoryEntry> = []
+    next.push(HistoryEntry { uri: s.now.uri.clone(), name: s.now.name.clone(), artists: s.now.artist.clone(), album: s.now.album.clone(), duration_ms: s.now.duration_ms, art_url: s.now.art_url.clone(), artist_id: now_artist_id, album_id: now_album_id })
+    for h in s.history {
+        if h.uri != s.now.uri && next.len() < 100u64 {
+            next.push(HistoryEntry { uri: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() })
+        }
+    }
+    s.history = move next
+    history_save(s)
+}
+
+/// Turns the stored Corti play history into track rows for For You / AI context.
+priv fn history_tracks(s: State) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    let n = if s.history.len() > 50u64 { 50u64 } else { s.history.len() }
+    for i in 0..n {
+        let h = s.history[i]
+        if h.uri.len() == 0u64 && h.name.len() == 0u64 { continue }
+        out.push(spotify.Track {
+            id: track_id_from_uri(h.uri)
+            name: h.name.clone()
+            artists: h.artists.clone()
+            album: h.album.clone()
+            duration_ms: h.duration_ms
+            uri: h.uri.clone()
+            art_url: h.art_url.clone()
+            added_at: ""
+        })
+    }
+    out
+}
+
+/// ~/.cache/corti/playlists/<safe-id>.json
+pub fn playlist_cache_path(id: str) -> str needs { std.sys.Env } {
+    let safe: str = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 {
+            safe.push(id[i..i + 1])
+        } else {
+            safe.push("_")
+        }
+    }
+    let stem = if safe.len() > 0u64 { safe } else { "playlist" }
+    corti_cache_path(std.path.join("playlists", "${stem}.json"))
+}
+
+pub fn load_playlist_cache(id: str) -> Option<PlaylistCache> needs { std.sys.Env, std.sys.Fs } {
+    if id.len() == 0u64 { return .None }
+    let text = std.sys.Fs.read_text(playlist_cache_path(id)) ?? ""
+    if text.len() == 0u64 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let cache: PlaylistCache = std.json.decode_bytes<PlaylistCache>(bytes.view_of()) catch { err => { let _ = err; return .None } }
+    if cache.id.len() > 0u64 && cache.id != id { return .None }
+    .Some(move cache)
+}
+
+pub fn save_playlist_cache(cache: PlaylistCache) needs { std.sys.Env, std.sys.Fs } {
+    if cache.id.len() == 0u64 { return }
+    let path = playlist_cache_path(cache.id)
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(cache)) catch { err => { let _ = err } }
+}

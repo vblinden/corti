@@ -1,0 +1,198 @@
+/// Catalogue search, result ranking, and search-tab creation.
+namespace corti
+
+/// Kicks off a background search and returns immediately — the token fetch and paged
+/// HTTP now happen on the worker task, never on the UI thread. `SearchPoll` (and the
+/// 1-second tick as backstop) collects the outcome.
+priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
+    let q = s.query.trim().clone()
+    if q.len() == 0 {
+        s.notice = "Type an artist, song, or album to search."
+        return
+    }
+    if !s.config.is_complete() {
+        s.phase = Phase.Welcome
+        return
+    }
+    // Searching uses the app token and would work before sign-in, but playing needs the account,
+    // so keep the sign-in card in front until the player is ready.
+    if !(s.account is .Ready) {
+        s.phase = if s.account is .Connecting { .Loading } else { .SignIn }
+        return
+    }
+    record_recent_search(mut s, q)
+    s.search_filter = 0u8
+    s.tab = .Search
+    s.active_tab = .None
+    s.pending_query = q.clone()
+    let generation = SearchWorker.start(q, s.config.to_credentials())
+    s.search_generation = generation
+    s.searching = true
+    s.notice = "Searching…"
+    cmds.after(std.time.millis(30), Msg.SearchPoll)
+}
+
+/// Closeness score of one candidate text field against the lowercase query.
+priv fn search_match_score(query_l: str, raw: str, max_score: u64) -> u64 {
+    if query_l.len() == 0u64 || raw.len() == 0u64 { return 0u64 }
+    let text = std.text.lower(raw).trim()
+    if text.len() == 0u64 { return 0u64 }
+    if text == query_l { return max_score }
+    if text.starts_with(query_l) { return max_score * 86u64 / 100u64 }
+    let spaced = " ${query_l}"
+    if text.contains(spaced) { return max_score * 78u64 / 100u64 }
+    if text.contains(query_l) { return max_score * 65u64 / 100u64 }
+    if text.len() >= 3u64 && query_l.contains(text) { return max_score * 45u64 / 100u64 }
+    let tokens = 0u64
+    let hits = 0u64
+    for tok in query_l.split(" ") {
+        let word = tok.trim()
+        if word.len() == 0u64 { continue }
+        tokens += 1u64
+        if text.contains(word) { hits += 1u64 }
+    }
+    if tokens > 0u64 && hits > 0u64 {
+        if hits == tokens { return max_score * 55u64 / 100u64 }
+        return (max_score * hits / tokens) * 40u64 / 100u64
+    }
+    0u64
+}
+
+/// Common filler words ignored when checking whether a query contains a song title.
+priv fn search_stopword(w: str) -> bool {
+    w == "the" || w == "a" || w == "an" || w == "and" || w == "or" || w == "of" || w == "in" || w == "on" || w == "at" || w == "to" || w == "for" || w == "my" || w == "your" || w == "me" || w == "i" || w == "it" || w == "is" || w == "be" || w == "with" || w == "from" || w == "by" || w == "this" || w == "that"
+}
+
+/// Score for a query that names both the song title and the artist in any order, e.g.
+/// "the beach boys in my room" for "In My Room" by The Beach Boys. Every query word must
+/// appear in the title or artist, and at least one meaningful title word must match.
+priv fn search_track_coverage_score(q: str, t: spotify.Track) -> u64 {
+    if q.len() == 0u64 { return 0u64 }
+    let name_hay = std.text.lower(t.name)
+    let artist_hay = std.text.lower(t.artists)
+    let total = 0u64
+    let matched = 0u64
+    let artist_matched = 0u64
+    let title_core = 0u64
+    for tok in q.split(" ") {
+        let w = tok.trim()
+        if w.len() == 0u64 { continue }
+        total += 1u64
+        let in_name = name_hay.contains(w)
+        let in_artist = artist_hay.contains(w)
+        if in_name || in_artist {
+            matched += 1u64
+            if in_name {
+                if w.len() >= 3u64 && !search_stopword(w) { title_core += 1u64 }
+            }
+            if in_artist { artist_matched += 1u64 }
+        }
+    }
+    if total == 0u64 || matched < total { return 0u64 }
+    if artist_matched == 0u64 || title_core == 0u64 { return 0u64 }
+    1100u64
+}
+
+/// Relevance score of one song against a lowercase query.
+priv fn search_track_score(q: str, t: spotify.Track) -> u64 {
+    let name_s = search_match_score(q, t.name, 1000u64)
+    let artist_s = search_match_score(q, t.artists, 560u64)
+    let album_s = search_match_score(q, t.album, 360u64)
+    let combined_s = search_match_score(q, "${t.name} ${t.artists} ${t.album}", 720u64)
+    let phrase_s = if name_s >= artist_s && name_s >= album_s && name_s >= combined_s { name_s }
+        else if artist_s >= album_s && artist_s >= combined_s { artist_s }
+        else if album_s >= combined_s { album_s }
+        else { combined_s }
+    let coverage_s = search_track_coverage_score(q, t)
+    if coverage_s > phrase_s { coverage_s } else { phrase_s }
+}
+
+/// Relevance score of one playlist against a lowercase query.
+priv fn search_playlist_score(q: str, pl: spotify.Playlist) -> u64 {
+    let name_s = search_match_score(q, pl.name, 1000u64)
+    let owner_s = search_match_score(q, pl.owner, 450u64)
+    let desc_s = search_match_score(q, pl.description, 260u64)
+    let combined_s = search_match_score(q, "${pl.name} ${pl.owner} ${pl.description}", 700u64)
+    if name_s >= owner_s && name_s >= desc_s && name_s >= combined_s { name_s }
+    else if owner_s >= desc_s && owner_s >= combined_s { owner_s }
+    else if desc_s >= combined_s { desc_s }
+    else { combined_s }
+}
+
+/// Relevance score of one album against a lowercase query.
+priv fn search_album_score(q: str, a: spotify.Album) -> u64 {
+    let name_s = search_match_score(q, a.name, 1000u64)
+    let artist_s = search_match_score(q, a.artists, 580u64)
+    let combined_s = search_match_score(q, "${a.name} ${a.artists}", 730u64)
+    if name_s >= artist_s && name_s >= combined_s { name_s } else if artist_s >= combined_s { artist_s } else { combined_s }
+}
+
+/// Relevance score of one artist against a lowercase query.
+priv fn search_artist_score(q: str, a: spotify.Artist) -> u64 {
+    search_match_score(q, a.name, 1000u64)
+}
+
+/// Ordering for combined search hits: score, then original result order, then kind/index.
+priv fn search_hit_order(a: SearchHit, b: SearchHit) -> std.Ordering {
+    if a.score > b.score { .Less }
+    else if a.score < b.score { .Greater }
+    else if a.order != b.order { if a.order < b.order { .Less } else { .Greater } }
+    else if a.kind != b.kind { if a.kind < b.kind { .Less } else { .Greater } }
+    else if a.index < b.index { .Less }
+    else if a.index > b.index { .Greater }
+    else { .Equal }
+}
+
+/// Combines songs and playlists into one list ordered by closeness to `query`. Spotify's own
+/// result order is the tiebreaker, then songs before playlists.
+pub fn rank_search_results(query: str, tracks: Vec<spotify.Track>, playlists: Vec<spotify.Playlist>, albums: Vec<spotify.Album>, artists: Vec<spotify.Artist>) -> Vec<SearchHit> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<SearchHit> = []
+    for i in 0..tracks.len() {
+        out.push(SearchHit { kind: 0u8, index: i, score: search_track_score(q, tracks[i]), order: i })
+    }
+    for j in 0..playlists.len() {
+        out.push(SearchHit { kind: 1u8, index: j, score: search_playlist_score(q, playlists[j]), order: j })
+    }
+    for k in 0..albums.len() {
+        out.push(SearchHit { kind: 2u8, index: k, score: search_album_score(q, albums[k]), order: k })
+    }
+    for m in 0..artists.len() {
+        out.push(SearchHit { kind: 3u8, index: m, score: search_artist_score(q, artists[m]), order: m })
+    }
+    out.sort_by { a, b => search_hit_order(a, b) }
+    move out
+}
+
+/// Recomputes the combined ranked order for a search-results tab.
+priv fn refresh_tab_search_hits(mut s: State, tab_idx: u64) {
+    if tab_idx >= s.tabs.len() || s.tabs[tab_idx].kind != 0u8 { return }
+    let q = s.tabs[tab_idx].key.clone()
+    let hits = rank_search_results(q, clone_tracks(s.tabs[tab_idx].tracks), clone_playlists(s.tabs[tab_idx].playlists), clone_albums(s.tabs[tab_idx].albums), clone_artists(s.tabs[tab_idx].artists))
+    s.tabs[tab_idx].search_hits = move hits
+}
+
+/// Finds or creates the search-results tab for `query`, filling it with `tracks`.
+priv fn ensure_search_tab(mut s: State, query: str, move tracks: Vec<spotify.Track>, move playlists: Vec<spotify.Playlist>, move albums: Vec<spotify.Album>, move artists: Vec<spotify.Artist>) -> u64 {
+    let idx: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 0u8 && s.tabs[j].key == query { idx = .Some(j); break }
+    }
+    let result_idx = match idx {
+        .Some(ti) => {
+            s.tabs[ti].tracks = tracks
+            s.tabs[ti].playlists = playlists
+            s.tabs[ti].albums = albums
+            s.tabs[ti].artists = artists
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = ""
+            ti
+        }
+        .None => {
+            s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks, playlists, albums, artists })
+            s.tabs.len() - 1
+        }
+    }
+    refresh_tab_search_hits(mut s, result_idx)
+    result_idx
+}

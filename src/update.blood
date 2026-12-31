@@ -123,3 +123,178 @@ pub fn fetch_latest_release() -> Result<UpdateRelease, str> needs { http.Client 
     }
     Result<UpdateRelease, str>.Ok(move rel)
 }
+
+/// Checks GitHub for a newer release (background worker). Manual checks surface "up to date"
+/// and failure notices; automatic launch/periodic checks stay quiet unless an update exists.
+pub fn check_for_updates(mut s: State, manual: bool) needs { SearchWorker, std.sys.Clock } {
+    if s.demo || s.update_checking || s.update_installing { return }
+    s.update_checking = true
+    s.update_manual = manual
+    s.update_error = ""
+    s.update_last_check_ns = std.time.wall_ns()
+    if manual && !(s.tab is .Settings) { s.notice = "Checking for updates…" }
+    SearchWorker.check_update()
+}
+
+/// Matches the packaged app executable path to its `.app` bundle root.
+pub fn update_bundle_path(exe: str) -> Option<str> {
+    let suffix = "/Contents/MacOS/corti"
+    if exe.ends_with(suffix) {
+        let cut = exe.len() - suffix.len()
+        return .Some(exe[0..cut].clone())
+    }
+    .None
+}
+
+priv fn update_dir() -> str needs { std.sys.Env } {
+    corti_cache_path("update")
+}
+
+priv fn run_tool(program: str, move args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args { cmd.args.push(a) }
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch { err => { let _ = err; return false } }
+    exit_ok(out)
+}
+
+priv fn spawn_detached_checked(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in move args { cmd.args.push(a) }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { err => { let _ = err; return false } }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_pid) => true
+        .Err(detach) => {
+            let std.sys.IoDetachError { child, error } = detach
+            let _ = error
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+/// macOS update: downloads `Corti.app.zip`, unpacks it and launches a detached helper that
+/// waits for this process to exit, swaps the bundle, and reopens the new version.
+priv fn run_update_install_macos(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let bundle = match update_bundle_path(exe) {
+        .Some(b) => b,
+        .None => return Result<str, str>.Err("Updates can only be installed from the packaged Corti.app."),
+    }
+    let zip = std.path.join(root, "Corti.app.zip")
+    let extract = std.path.join(root, "extract")
+    let fresh = std.path.join(extract, "Corti.app")
+    let script = std.path.join(root, "apply.sh")
+    std.sys.Fs.make_dir_all(root) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    let _ = run_tool("/bin/rm", ["-rf", root.clone()], 30_000_000_000u64)
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("/usr/bin/curl", ["-fsSL", "--max-time", "180", "-o", zip.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("/usr/bin/ditto", ["-x", "-k", zip.clone(), extract.clone()], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    let fresh_bin = std.path.join(std.path.join(std.path.join(fresh, "Contents"), "MacOS"), "corti")
+    if !(std.sys.Fs.exists(fresh_bin) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain Corti.app.")
+    }
+    let _ = run_tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", fresh.clone()], 30_000_000_000u64)
+    let script_text = "#!/bin/sh\nset -eu\npid=$$1\nbundle=$$2\nnewapp=$$3\nwhile kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done\nrm -rf \"$$bundle.old\" \"$$bundle.new\"\nif [ -d \"$$bundle\" ]; then mv \"$$bundle\" \"$$bundle.old\"; fi\nif /usr/bin/ditto \"$$newapp\" \"$$bundle.new\" && mv \"$$bundle.new\" \"$$bundle\"; then\n  rm -rf \"$$bundle.old\"\n  /usr/bin/xattr -dr com.apple.quarantine \"$$bundle\" 2>/dev/null || true\n  /usr/bin/open \"$$bundle\"\nelse\n  rm -rf \"$$bundle.new\"\n  if [ -d \"$$bundle.old\" ]; then mv \"$$bundle.old\" \"$$bundle\"; fi\n  exit 1\nfi\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let pid = std.sys.Process.pid()
+    let args: Vec<str> = [script.clone(), "${pid}", bundle.clone(), fresh.clone()]
+    if !spawn_detached_checked("/bin/sh", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
+/// Windows update: downloads `Corti-windows-x64.zip`, unpacks `corti.exe` and launches a
+/// detached PowerShell helper that waits for this process to exit, swaps the exe, and starts it.
+priv fn run_update_install_windows(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let zip = std.path.join(root, "Corti-windows-x64.zip")
+    let extract = std.path.join(root, "extract-${pid}")
+    let fresh = std.path.join(extract, "corti.exe")
+    let script = std.path.join(root, "apply.ps1")
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("curl.exe", ["-fsSL", "--max-time", "180", "-o", zip.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("tar.exe", ["-xf", zip, "-C", extract], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    if !(std.sys.Fs.exists(fresh) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain corti.exe.")
+    }
+    let script_text = "param([int]$$TargetPid, [string]$$Exe, [string]$$NewExe)\n$$ErrorActionPreference = 'SilentlyContinue'\nwhile (Get-Process -Id $$TargetPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 150 }\n$$old = $$Exe + '.old'\nRemove-Item -LiteralPath $$old -Force -ErrorAction SilentlyContinue\nif (Test-Path -LiteralPath $$Exe) { Move-Item -LiteralPath $$Exe -Destination $$old -Force }\ntry {\n  Copy-Item -LiteralPath $$NewExe -Destination $$Exe -Force -ErrorAction Stop\n  Start-Process -FilePath $$Exe -WorkingDirectory (Split-Path -Parent $$Exe)\n  Remove-Item -LiteralPath $$old -Force -ErrorAction SilentlyContinue\n} catch {\n  if (Test-Path -LiteralPath $$old) { Move-Item -LiteralPath $$old -Destination $$Exe -Force -ErrorAction SilentlyContinue }\n  exit 1\n}\nexit 0\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.clone(), "-TargetPid", "${pid}", "-Exe", exe.clone(), "-NewExe", fresh.clone()]
+    if !spawn_detached_checked("powershell.exe", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
+/// Linux update: downloads `Corti-linux-x64.tar.gz`, unpacks `corti` and launches a detached
+/// shell helper that waits for this process to exit, swaps the executable, and restarts it.
+priv fn run_update_install_linux(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let archive = std.path.join(root, "Corti-linux-x64.tar.gz")
+    let extract = std.path.join(root, "extract-${pid}")
+    let fresh = std.path.join(extract, "corti")
+    let script = std.path.join(root, "apply.sh")
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("/usr/bin/curl", ["-fsSL", "--max-time", "180", "-o", archive.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("/usr/bin/tar", ["-xzf", archive, "-C", extract], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    if !(std.sys.Fs.exists(fresh) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain corti.")
+    }
+    let script_text = "#!/bin/sh\nset -eu\npid=$$1\nexe=$$2\nnew=$$3\nwhile kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done\nold=\"$$exe.old\"\nif cp \"$$new\" \"$$exe.new\" && chmod +x \"$$exe.new\"; then\n  if [ -f \"$$exe\" ]; then mv \"$$exe\" \"$$old\"; fi\n  if mv \"$$exe.new\" \"$$exe\"; then\n    rm -f \"$$old\"\n    \"$$exe\" >/dev/null 2>&1 &\n  else\n    if [ -f \"$$old\" ]; then mv \"$$old\" \"$$exe\"; fi\n    exit 1\n  fi\nelse\n  rm -f \"$$exe.new\"\n  exit 1\nfi\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let args: Vec<str> = [script.clone(), "${pid}", exe.clone(), fresh.clone()]
+    if !spawn_detached_checked("/bin/sh", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
+/// Downloads the release archive for this platform into `root`, unpacks it and starts the
+/// restart helper. Worker-safe (no `std.sys.Env`); callers on the UI thread pass `update_dir()`.
+pub fn run_update_install_in(url: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if url.len() == 0u64 { return Result<str, str>.Err("No update download URL.") }
+    let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
+    if on_windows() {
+        run_update_install_windows(url, exe, root)
+    } else if on_linux() {
+        run_update_install_linux(url, exe, root)
+    } else {
+        run_update_install_macos(url, exe, root)
+    }
+}
+
+/// Downloads the release archive for this platform, unpacks it and starts the restart helper.
+pub fn run_update_install(url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    run_update_install_in(url, update_dir())
+}
+
+priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env } {
+    if s.demo || s.update_installing { return }
+    if s.update_url.len() == 0u64 { s.notice = "No update download is available yet."; return }
+    s.update_installing = true
+    s.update_error = ""
+    s.notice = "Downloading update…"
+    SearchWorker.install_update(s.update_url, update_dir())
+    cmds.after(std.time.millis(150), Msg.SearchPoll)
+}

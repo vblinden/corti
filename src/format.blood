@@ -66,3 +66,20 @@ pub fn clean_playlist_description(raw: str) -> str {
     if chunk < decoded.len() { out.push(decoded[chunk..decoded.len()].clone()) }
     out.trim()
 }
+
+/// Formats a count with thousands separators (e.g. 1234567 -> "1,234,567").
+priv fn format_count(n: u64) -> str {
+    let digits = "${n}"
+    let out = ""
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64])
+    }
+    out
+}
+
+/// First four digits of a Spotify release date (the year), or "" when too short.
+priv fn release_year(date: str) -> str {
+    if date.len() >= 4u64 { date[0..4u64].clone() } else { "" }
+}

@@ -1,0 +1,376 @@
+/// Custom titlebar tabs, window chrome metrics, and the top bar.
+namespace corti
+
+/// Square icon button for the titlebar. `icon_kind`: 0 search, 1 playlist, 2 history.
+priv fn title_icon_button(p: Palette, key: str, label: str, active: bool, icon_kind: u8, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.elevated } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.elevated } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        border_w: 0.0
+        corners: .Rounded
+        radius: 6.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let ink = if active { p.text } else { p.muted }
+    v.stack(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, st, move msg)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if icon_kind == 0u8 {
+                lucide_search(ink, 16.0, "i", mut v)
+            } else if icon_kind == 1u8 {
+                lucide_playlist(ink, 16.0, "i", mut v)
+            } else {
+                lucide_history(ink, 16.0, "i", mut v)
+            }
+        }
+    }
+}
+
+/// The + button after the open tabs: opens the search/command palette.
+priv fn title_plus_button(p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 6.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.stack("newtab", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0) }) { mut v =>
+        v.button_box("hit", "New search", .Fill, .Fill, st, .OpenPalette)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("glyph", "+", tx)
+        }
+    }
+}
+
+/// Horizontal padding/gaps/icon/close budget around a tab title.
+priv const TAB_CHROME_W: f32 = 63.0
+
+priv const TAB_MIN_W: f32 = 56.0
+
+priv const TAB_GAP_W: f32 = 4.0
+
+/// Width reserved at the right of the custom top bar on Windows for the host-drawn
+/// minimize / maximize / close caption buttons (three 46pt buttons plus a gap).
+pub const WINDOWS_CAPTION_RESERVE: f32 = 150.0
+
+/// Right padding of the custom top bar: clear of the Windows caption buttons, compact on macOS.
+pub fn titlebar_right_reserve() -> f32 {
+    if on_windows() { WINDOWS_CAPTION_RESERVE } else { 14.0 }
+}
+
+/// Preferred width of a titlebar tab chip when there is room.
+priv fn tab_desired_width(raw_title: str) -> f32 {
+    let title = truncate(raw_title, 22)
+    72.0 + title.len().to_f32() * 7.2
+}
+
+/// Leading padding in the custom top bar. macOS leaves room for the native traffic lights;
+/// Windows draws the standard window frame above the client area, so the strip starts flush.
+priv fn titlebar_leading_pad(ui_sc: f32) -> f32 {
+    if on_windows() || on_linux() { 14.0 / ui_sc } else { 94.0 / ui_sc }
+}
+
+/// Logical width available for the open tab chips in the titlebar.
+priv fn titlebar_tab_avail(s: State) -> f32 {
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 860.0 }
+    let left_pad = titlebar_leading_pad(ui_sc)
+    // Three 28pt icon buttons, four 5pt gaps, the tab row's 10pt inset and the 28pt + button.
+    let controls = 142.0
+    let update_reserve = if s.update_version.len() > 0u64 { 140.0 } else { 0.0 }
+    let avail = win_w - left_pad - titlebar_right_reserve() - update_reserve - controls
+    if avail < 0.0 { 0.0 } else { avail }
+}
+
+/// Scene-space height of the custom 52pt top bar (compensated for UI zoom).
+pub fn win_titlebar_height(s: State) -> f32 {
+    52.0 / (s.ui_scale.to_f32() / 1000.0)
+}
+
+/// Horizontal extent of the interactive controls in the top bar's left group (scene units).
+priv fn titlebar_left_span(s: State) -> f32 {
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let left_pad = titlebar_leading_pad(ui_sc)
+    let widths = tab_widths(s)
+    let tabs_w = 0.0
+    for w in widths { tabs_w += w }
+    if widths.len() > 1u64 { tabs_w += (widths.len() - 1u64).to_f32() * TAB_GAP_W }
+    // Three 28pt icon buttons, four 5pt row gaps, the tab row's 10pt inset, tabs, 28pt + button.
+    left_pad + 3.0 * 28.0 + 4.0 * 5.0 + 10.0 + tabs_w + 28.0 + 6.0
+}
+
+/// Client (non-drag) rectangles inside the Windows unified titlebar, packed as
+/// `[x, y, w, h]` in scene points. Everything else in the bar drags the window.
+pub fn win_titlebar_client_rects(s: State) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let top_h = win_titlebar_height(s)
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 1000.0 }
+    let max_left = win_w - WINDOWS_CAPTION_RESERVE
+    let left_r = titlebar_left_span(s)
+    let clamped_left = if left_r > max_left { if max_left > 0.0 { max_left } else { 0.0 } } else { left_r }
+    out.push(0.0)
+    out.push(0.0)
+    out.push(clamped_left)
+    out.push(top_h)
+    if s.update_version.len() > 0u64 {
+        let chip_w = 200.0
+        let chip_x = win_w - WINDOWS_CAPTION_RESERVE - chip_w
+        let x = if chip_x > 0.0 { chip_x } else { 0.0 }
+        out.push(x)
+        out.push(0.0)
+        out.push(chip_w)
+        out.push(top_h)
+    }
+    out
+}
+
+/// Icon file for the Windows taskbar/window icon: `Corti.ico` beside the executable in the
+/// release zip, or `assets/AppIcon.ico` when running from a source checkout.
+pub fn windows_icon_path() -> str needs { std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() > 0u64 {
+        let dir = std.path.parent(exe) ?? ""
+        if dir.len() > 0u64 {
+            let beside = std.path.join(dir, "Corti.ico")
+            if std.sys.Fs.exists(beside) ?? false { return beside }
+        }
+    }
+    let asset = "assets/AppIcon.ico"
+    if std.sys.Fs.exists(asset) ?? false { return asset }
+    "Corti.ico"
+}
+
+/// Changes whenever the Windows titlebar rectangles or height need to be re-applied.
+@overflow(wrap)
+
+pub fn titlebar_chrome_key(s: State) -> u64 {
+    let key = std.f32.to_bits(s.window_w).to_u64()
+    let mixed = key ^ (s.ui_scale * 0x9E37_79B9_7F4A_7C15u64)
+    let tab_keys = 0u64
+    for t in s.tabs {
+        let bits = std.f32.to_bits(tab_desired_width(t.title)).to_u64()
+        tab_keys = tab_keys * 1_000_003u64 + bits + 17u64
+    }
+    let upd = if s.update_version.len() > 0u64 { 1u64 } else { 0u64 }
+    mixed ^ (tab_keys * 0xBF58_476D_1CE4_E5B9u64) ^ (upd << 63u64)
+}
+
+/// Computes the visible width of every open tab, shrinking them proportionally (down to a
+/// title-less chip) when the window is too narrow for their preferred widths.
+priv fn tab_widths(s: State) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let n = s.tabs.len()
+    if n == 0u64 { return out }
+    let desired: Vec<f32> = []
+    let total: f32 = 0.0
+    for t in s.tabs {
+        let w = tab_desired_width(t.title)
+        desired.push(w)
+        total += w
+    }
+    let gaps = if n > 1u64 { (n - 1u64).to_f32() * TAB_GAP_W } else { 0.0 }
+    let avail = titlebar_tab_avail(s)
+    if total + gaps <= avail {
+        for w in desired { out.push(w) }
+        return out
+    }
+    let target = if avail > gaps { avail - gaps } else { 0.0 }
+    let floor_total = n.to_f32() * TAB_MIN_W
+    if target >= floor_total {
+        let extra_target = target - floor_total
+        let extra_total = total - floor_total
+        let ratio = if extra_total > 0.0 { extra_target / extra_total } else { 0.0 }
+        for w in desired {
+            let shrunk = TAB_MIN_W + (w - TAB_MIN_W) * ratio
+            out.push(shrunk)
+        }
+    } else {
+        let each = target / n.to_f32()
+        for _ in 0..n { out.push(each) }
+    }
+    out
+}
+
+/// Cuts a tab title so it fits the text part of a chip of width `chip_w`.
+priv fn fit_tab_title(raw_title: str, chip_w: f32) -> str {
+    let text_w = chip_w - TAB_CHROME_W
+    if raw_title.len() == 0u64 { return "" }
+    if text_w <= 0.0 { return "" }
+    let max_chars = (text_w / 7.2).to_u64()
+    if max_chars == 0u64 { return "…" }
+    if raw_title.len() <= max_chars { return raw_title.clone() }
+    if max_chars <= 1u64 { return "…" }
+    truncate(raw_title, max_chars - 1u64)
+}
+
+/// Moves tab `from` to index `to`, keeping the active-tab selection on the same tab.
+priv fn reorder_tab(mut s: State, from: u64, to: u64) {
+    let n = s.tabs.len()
+    if from >= n || to >= n || from == to { return }
+    let tab = match s.tabs.try_remove(from) {
+        .Some(t) => t
+        .None => return
+    }
+    s.tabs.insert(to, move tab) catch { err => { let _ = err; return } }
+    match s.active_tab {
+        .Some(a) => {
+            if a == from {
+                s.active_tab = .Some(to)
+            } else if from < to && a > from && a <= to {
+                s.active_tab = .Some(a - 1u64)
+            } else if from > to && a >= to && a < from {
+                s.active_tab = .Some(a + 1u64)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// One open titlebar tab (search results or a playlist): raised pill with brand/kind icon, title
+/// and close ×.
+priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let tb = s.tabs[i]
+    let active = s.active_tab is .Some(a) && a == i
+    let title = fit_tab_title(tb.title, w)
+    let row_id = v.id_at("tabrow", i)
+    let tab_st = v.style(ui.Style {
+        bg: .Some(if active { p.elevated } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.elevated } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        border_w: if active { 1.0 } else { 0.0 }
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(if active { p.text } else { p.muted }) })
+    let close_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let pad_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.row_at("tabrow", i, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+        let show_close = v.hover_within(row_id)
+        v.stack("t", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("hit", title, .Fill, .Fill, tab_st, move Msg.ActivateTab(i))
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                match ev.kind {
+                    .End => if std.f32.abs(ev.dx) >= 4.0 { Option.Some(Msg.DragTab(i, ev.dx)) } else { Option.Some(Msg.ActivateTab(i)) }
+                    _ => Option.None
+                }
+            })
+            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0, right: 3.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                if tb.kind == 1u8 {
+                    if tb.key == spotify.LIKED_PLAYLIST_ID {
+                        liked_songs_cover(p, "pland", 18.0, mut v)
+                    } else if tb.key.starts_with("for-you:") {
+                        match find_for_you_mix(s, tb.key) {
+                            .Some(mix) => for_you_cover(mix, "pland", 18.0, mut v),
+                            .None => playlist_badge(p, 18.0, active, "pland", mut v),
+                        }
+                    } else if tb.key.starts_with("radio:") {
+                        radio_cover(tb.key, "pland", 18.0, mut v)
+                    } else if tb.key.starts_with("album:") && tb.image_url.len() > 0u64 && tb.key.len() > 6u64 {
+                        let aid = tb.key[6..].clone()
+                        let akey = "spotify:album:${aid}"
+                        cover_art("pland", akey, aid, 18.0, s.art, str_in(s.art_pending, akey), mut v)
+                    } else if !is_local_tab_key(tb.key) && !tb.key.starts_with("album:") && !tb.key.starts_with("artist:") {
+                        let tab_pl = spotify.Playlist { id: tb.key.clone(), name: tb.title.clone(), uri: "spotify:playlist:${tb.key}", image_url: tb.image_url.clone() }
+                        draw_playlist_tile(s, p, tab_pl, "pland", 18.0, active, mut v)
+                    } else {
+                        playlist_badge(p, 18.0, active, "pland", mut v)
+                    }
+                } else if tb.kind == 2u8 {
+                    let akey = artist_tab_art_key(tb.key)
+                    cover_art("art", akey, tb.title, 18.0, s.art, tb.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                } else if tb.tracks.len() > 0 {
+                    let tr = tb.tracks[0]
+                    cover_art("art", tr.uri, tr.id, 18.0, s.art, str_in(s.art_pending, tr.uri), mut v)
+                } else if active {
+                    brand_badge(p, 17.0, "brand", mut v)
+                } else {
+                    v.row("kic", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        tab_kind_icon(tb.kind, p.muted, "i", mut v)
+                    }
+                }
+                v.text_box("title", title, .Fill, .Fixed(18.0), tx)
+                v.stack("x", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v =>
+                    if show_close {
+                        v.button_box("hit", "Close tab", .Fill, .Fill, close_st, move Msg.CloseTab(i))
+                        v.row("xvis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.decorative()
+                            lucide_x(if active { p.muted } else { p.subtle }, 15.0, "glyph", mut v)
+                        }
+                    } else {
+                        v.rect("pad", ui.Box { w: .Fill, h: .Fill, style: pad_st })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Titlebar update pill shown when a newer GitHub release is available.
+priv fn update_chip(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        hover_bg: .Some(p.pressed)
+        pressed_bg: .Some(p.line)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let tag = if s.update_version.starts_with("v") { s.update_version.clone() } else { "v${s.update_version}" }
+    let label = if s.update_installing { "Installing…" } else { "Update to ${tag}" }
+    v.stack("updatebtn", ui.Box { w: .Hug, h: .Fixed(28.0) }) { mut v =>
+        v.button_box("hit", "Install update", .Fill, .Fill, st, Msg.InstallUpdate)
+        v.row("vis", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            lucide_download(p.accent, 14.0, "i", mut v)
+            v.text("label", label, tx)
+        }
+    }
+}
+
+priv fn draw_top(s: State, p: Palette, mut v: ui.View<Msg>) {
+    // Compensate for UI zoom so the custom titlebar keeps its physical 52 pt height and its
+    // macOS traffic-light leading inset.
+    let ui_sc = s.ui_scale.to_f32() / 1000.0
+    let top_h = 52.0 / ui_sc
+    let left_pad = titlebar_leading_pad(ui_sc)
+    v.row("top", ui.Box {
+        w: .Fill
+        h: .Fixed(top_h)
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets { left: left_pad, right: titlebar_right_reserve(), top: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        v.row("left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            title_icon_button(p, "palettebtn", "Search commands", false, 0u8, Msg.OpenPalette, mut v)
+            title_icon_button(p, "playlistsbtn", "Playlists", s.tab is .Playlists && s.active_tab is .None, 1u8, Msg.TabPlaylists, mut v)
+            title_icon_button(p, "historybtn", "History", s.tab is .History && s.active_tab is .None, 2u8, Msg.TabHistory, mut v)
+            v.row("opentabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: TAB_GAP_W, pad: ui.Insets { left: 10.0, right: 0.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                let widths = tab_widths(s)
+                for i in 0..s.tabs.len() {
+                    open_tab_chip(s, p, i, widths[i], mut v)
+                }
+            }
+            title_plus_button(p, mut v)
+        }
+        if s.update_version.len() > 0u64 {
+            update_chip(s, p, mut v)
+        }
+    }
+}

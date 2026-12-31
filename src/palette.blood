@@ -1,0 +1,563 @@
+/// Command palette entries, ranking, actions, and overlay drawing.
+namespace corti
+
+// ---------------------------------------------------------------------------------------------
+// Command palette
+// ---------------------------------------------------------------------------------------------
+
+priv struct PaletteAction {
+    pub code: u64
+    pub label: str
+    pub hint: str
+}
+
+priv fn open_palette(mut s: State) {
+    s.sort_menu_open = false
+    s.device_menu_open = false
+    s.track_menu_open = false
+    s.palette_open = true
+    s.palette_query = ""
+    s.palette_results = []
+    s.palette_playlists = []
+    s.palette_albums = []
+    s.palette_artists = []
+    s.palette_searching = false
+    s.palette_search_seq += 1
+    s.palette_selected = 0
+    s.search_is_palette = false
+}
+
+/// Combined, closeness-ranked palette search hits (songs + local/catalogue playlists), top 8.
+priv fn palette_ranked_hits(s: State, q: str) -> Vec<SearchHit> {
+    let ql = std.text.lower(q.trim())
+    let all: Vec<SearchHit> = []
+    for i in 0..s.palette_results.len() {
+        all.push(SearchHit { kind: 0u8, index: i, score: search_track_score(ql, s.palette_results[i]), order: i })
+    }
+    let matches = palette_playlist_matches(s, q)
+    for k in 0..matches.len() {
+        let pi = matches[k]
+        all.push(SearchHit { kind: 1u8, index: pi, score: search_playlist_score(ql, s.playlists[pi]), order: k })
+    }
+    for j in 0..s.palette_playlists.len() {
+        all.push(SearchHit { kind: 3u8, index: j, score: search_playlist_score(ql, s.palette_playlists[j]), order: j })
+    }
+    for k in 0..s.palette_albums.len() {
+        all.push(SearchHit { kind: 4u8, index: k, score: search_album_score(ql, s.palette_albums[k]), order: k })
+    }
+    for m in 0..s.palette_artists.len() {
+        all.push(SearchHit { kind: 5u8, index: m, score: search_artist_score(ql, s.palette_artists[m]), order: m })
+    }
+    all.sort_by { a, b => search_hit_order(a, b) }
+    let top: Vec<SearchHit> = []
+    for h in all {
+        if top.len() >= 8u64 { break }
+        top.push(h)
+    }
+    move top
+}
+
+/// Indices into `s.playlists` whose names match `q` (case-insensitive), e.g. Liked Songs.
+pub fn palette_playlist_matches(s: State, q: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let needle = std.text.lower(q)
+    if needle.len() == 0 { return out }
+    for i in 0..s.playlists.len() {
+        if std.text.lower(s.playlists[i].name).contains(needle) { out.push(i) }
+    }
+    out
+}
+
+/// Plays palette song `i` as the start of its result set and opens the matching search tab.
+priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if i >= s.palette_results.len() { return }
+    let query = s.palette_query.trim().clone()
+    record_recent_search(mut s, query)
+    let list = clone_tracks(s.palette_results)
+    let pls = clone_playlists(s.palette_playlists)
+    let albs = clone_albums(s.palette_albums)
+    let ars = clone_artists(s.palette_artists)
+    s.palette_open = false
+    let table = clone_tracks(list)
+    s.tracks = clone_tracks(list)
+    let tab_idx = ensure_search_tab(mut s, query, move table, move pls, move albs, move ars)
+    s.active_tab = .Some(tab_idx)
+    s.tab = .Search
+    s.phase = Phase.Results
+    s.notice = ""
+    s.queue_playlist_key = ""
+    s.queue_playlist_sort = 0u64
+    s.queue_playlist_filter = ""
+    play_track_list(mut s, list, i, mut cmds)
+}
+
+/// One selectable row in the command palette. `kind`: 0 song, 1 local playlist, 2 command,
+/// 3 Spotify catalogue playlist, 7 recently opened playlist/album/artist.
+priv struct PaletteEntry {
+    pub kind: u8
+    pub index: u64
+    pub label: str
+    pub hint: str
+    pub section: str
+}
+
+/// Unified palette entries for the current query: songs, playlists, then commands.
+pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    let q = s.palette_query.trim()
+    let has_q = q.len() > 0
+    if has_q {
+        let ranked = palette_ranked_hits(s, q)
+        for h in ranked {
+            if h.kind == 0u8 {
+                let t = s.palette_results[h.index]
+                out.push(PaletteEntry { kind: 0, index: h.index, label: t.name.clone(), hint: "${t.artists} - ${format_duration(t.duration_ms / 1000)}", section: "RESULTS" })
+            } else if h.kind == 1u8 {
+                let pl = s.playlists[h.index]
+                out.push(PaletteEntry { kind: 1, index: h.index, label: pl.name.clone(), hint: "Playlist", section: "RESULTS" })
+            } else if h.kind == 3u8 {
+                let pl = s.palette_playlists[h.index]
+                out.push(PaletteEntry { kind: 3, index: h.index, label: pl.name.clone(), hint: "Playlist", section: "RESULTS" })
+            } else if h.kind == 4u8 {
+                let al = s.palette_albums[h.index]
+                out.push(PaletteEntry { kind: 4, index: h.index, label: al.name.clone(), hint: "Album", section: "RESULTS" })
+            } else if h.kind == 5u8 {
+                let ar = s.palette_artists[h.index]
+                out.push(PaletteEntry { kind: 5, index: h.index, label: ar.name.clone(), hint: "Artist", section: "RESULTS" })
+            }
+        }
+    }
+    if !has_q {
+        let on = if s.recent_opens.len() > 10u64 { 10u64 } else { s.recent_opens.len() }
+        for r in 0..on {
+            let item = s.recent_opens[r]
+            if recent_open_valid(clone_recent_open(item)) {
+                let label = if item.name.len() > 0u64 { item.name.clone() } else { item.id.clone() }
+                out.push(PaletteEntry { kind: 7, index: r, label, hint: recent_open_hint(item.kind), section: "RECENTLY OPENED" })
+            }
+        }
+        let rn = if s.recent_searches.len() > 10u64 { 10u64 } else { s.recent_searches.len() }
+        for r in 0..rn {
+            out.push(PaletteEntry { kind: 6, index: r, label: s.recent_searches[r].clone(), hint: "Search", section: "RECENT SEARCHES" })
+        }
+    }
+    let acts = palette_actions(s)
+    let act_n = if has_q { if acts.len() > 6u64 { 6u64 } else { acts.len() } } else { if acts.len() > 12u64 { 12u64 } else { acts.len() } }
+    for k in 0..act_n {
+        let a = acts[k]
+        out.push(PaletteEntry { kind: 2, index: a.code, label: a.label.clone(), hint: a.hint.clone(), section: "COMMANDS" })
+    }
+    out
+}
+
+/// Reopens a playlist, album, or artist from the recent-open list.
+priv fn open_recent_item(mut s: State, item: RecentOpen) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    if item.kind == 1u8 {
+        let found: Option<u64> = .None
+        for i in 0..s.playlists.len() {
+            if s.playlists[i].id == item.id { found = .Some(i); break }
+        }
+        match found {
+            .Some(i) => open_playlist(mut s, i)
+            .None => {
+                if item.id != spotify.LIKED_PLAYLIST_ID {
+                    let uri = if item.uri.len() > 0u64 { item.uri.clone() } else { "spotify:playlist:${item.id}" }
+                    open_catalog_playlist(mut s, spotify.Playlist { id: item.id.clone(), name: item.name.clone(), uri, image_url: item.image_url.clone(), owner: item.subtitle.clone() })
+                }
+            }
+        }
+    } else if item.kind == 2u8 {
+        let uri = if item.uri.len() > 0u64 { item.uri.clone() } else { "spotify:album:${item.id}" }
+        open_album(mut s, spotify.Album { id: item.id.clone(), name: item.name.clone(), artists: item.subtitle.clone(), uri, image_url: item.image_url.clone() })
+    } else if item.kind == 3u8 {
+        let uri = if item.uri.len() > 0u64 { item.uri.clone() } else { "spotify:artist:${item.id}" }
+        open_artist(mut s, spotify.Artist { id: item.id.clone(), name: item.name.clone(), uri, image_url: item.image_url.clone(), genres: item.subtitle.clone() })
+    }
+}
+
+priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+    if kind != 2u8 && kind != 6u8 && kind != 7u8 && s.palette_query.trim().len() > 0u64 {
+        let searched = s.palette_query.trim().clone()
+        record_recent_search(mut s, searched)
+    }
+    if kind == 6u8 {
+        if index < s.recent_searches.len() {
+            s.palette_query = s.recent_searches[index].clone()
+            submit_palette_search(mut s, mut cmds)
+        }
+    } else if kind == 7u8 {
+        if index < s.recent_opens.len() {
+            let item = clone_recent_open(s.recent_opens[index])
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_recent_item(mut s, item)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+    } else if kind == 0u8 {
+        palette_play_track(mut s, index, mut cmds)
+    } else if kind == 1u8 {
+        s.palette_open = false
+        s.palette_results = []
+        s.palette_playlists = []
+        s.palette_albums = []
+        s.palette_artists = []
+        s.palette_searching = false
+        open_playlist(mut s, index)
+        cmds.after(std.time.millis(80), Msg.SearchPoll)
+    } else if kind == 3u8 {
+        if index < s.palette_playlists.len() {
+            let pl = s.palette_playlists[index].clone()
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_catalog_playlist(mut s, pl)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+    } else if kind == 4u8 {
+        if index < s.palette_albums.len() {
+            let al = s.palette_albums[index].clone()
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_album(mut s, al)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+    } else if kind == 5u8 {
+        if index < s.palette_artists.len() {
+            let ar = s.palette_artists[index].clone()
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_artist(mut s, ar)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
+        }
+    } else {
+        run_palette_action(mut s, index, mut cmds)
+    }
+}
+
+/// Enter on a search query: close the palette and show the results in a search-results tab,
+/// starting a background search when the inline preview has not landed yet.
+priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let q = s.palette_query.trim().clone()
+    if q.len() == 0 { return }
+    record_recent_search(mut s, q)
+    s.search_filter = 0u8
+    let preview = clone_tracks(s.palette_results)
+    let preview_pls = clone_playlists(s.palette_playlists)
+    let preview_albs = clone_albums(s.palette_albums)
+    let preview_ars = clone_artists(s.palette_artists)
+    s.palette_open = false
+    s.palette_query = ""
+    s.palette_search_seq += 1
+    s.palette_results = []
+    s.palette_playlists = []
+    s.palette_albums = []
+    s.palette_artists = []
+    s.palette_searching = false
+    s.search_is_palette = false
+    s.pending_query = q.clone()
+    if preview.len() > 0 || preview_pls.len() > 0 || preview_albs.len() > 0 || preview_ars.len() > 0 {
+        let table = clone_tracks(preview)
+        let table_pls = clone_playlists(preview_pls)
+        let table_albs = clone_albums(preview_albs)
+        let table_ars = clone_artists(preview_ars)
+        s.tracks = preview
+        let tab_idx = ensure_search_tab(mut s, q, move table, move table_pls, move table_albs, move table_ars)
+        s.tabs[tab_idx].loading = false
+        s.active_tab = .Some(tab_idx)
+        s.tab = .Search
+        s.phase = Phase.Results
+        s.notice = ""
+        session_save(s)
+        if s.art_pending.len() > 0 { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+        return
+    }
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 0u8 && s.tabs[j].key == q { existing = .Some(j); break }
+    }
+    let tab_idx = match existing {
+        .Some(ti) => {
+            s.tabs[ti].loading = true
+            s.tabs[ti].error = ""
+            ti
+        }
+        .None => {
+            s.tabs.push(OpenTab { kind: 0, key: q.clone(), title: q.clone(), loading: true })
+            s.tabs.len() - 1
+        }
+    }
+    s.active_tab = .Some(tab_idx)
+    s.tab = .Search
+    s.phase = Phase.Results
+    s.tracks = []
+    s.notice = ""
+    s.search_generation = SearchWorker.start(q, s.config.to_credentials())
+    s.searching = true
+    session_save(s)
+    cmds.after(std.time.millis(30), Msg.SearchPoll)
+}
+
+/// All palette commands matching `palette_query` (case-insensitive substring of label or hint).
+pub fn palette_actions(s: State) -> Vec<PaletteAction> {
+    let all: Vec<PaletteAction> = []
+    all.push(PaletteAction { code: 0, label: "Search", hint: "Go to the Search tab" })
+    all.push(PaletteAction { code: 1, label: "Playlists", hint: "Go to your Spotify playlists" })
+    all.push(PaletteAction { code: 2, label: "History", hint: "Go to recently played tracks" })
+    all.push(PaletteAction { code: 13, label: "Radios", hint: "Your generated radio stations" })
+    if s.user_token is .None {
+        all.push(PaletteAction { code: 3, label: "Connect Spotify", hint: "Authorize your account for playlists" })
+    } else {
+        all.push(PaletteAction { code: 3, label: "Reconnect Spotify", hint: "Re-authorize your account" })
+        all.push(PaletteAction { code: 4, label: "Refresh playlists", hint: "Reload playlists from Spotify" })
+        all.push(PaletteAction { code: 5, label: "Open Liked Songs", hint: "Your saved tracks" })
+    }
+    all.push(PaletteAction { code: 6, label: "Focus search", hint: "Jump to the search box" })
+    all.push(PaletteAction { code: 12, label: "Settings", hint: "Version and update controls" })
+    if s.update_version.len() > 0 {
+        all.push(PaletteAction { code: 11, label: "Install update ${s.update_version}", hint: "Download the new version and restart" })
+    }
+    all.push(PaletteAction { code: 10, label: "Check for updates", hint: "Look for a newer GitHub release" })
+    all.push(PaletteAction { code: 9, label: "Quit Corti", hint: "Close the app and stop playback" })
+    let q = std.text.lower(s.palette_query.trim())
+    if q.len() == 0 { return all }
+    let out: Vec<PaletteAction> = []
+    for a in all {
+        if std.text.lower(a.label).contains(q) || std.text.lower(a.hint).contains(q) {
+            out.push(PaletteAction { code: a.code, label: a.label.clone(), hint: a.hint.clone() })
+        }
+    }
+    out
+}
+
+priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+    s.palette_open = false
+    s.palette_query = ""
+    match code {
+        0u64 => s.tab = .Search
+        1u64 => {
+            s.tab = .Playlists
+            maybe_refresh_playlists(mut s)
+        }
+        2u64 => s.tab = .History
+        13u64 => {
+            s.tab = .Playlists
+            s.library_tab = 2u64
+            s.active_tab = .None
+        }
+        3u64 => {
+            s.tab = .Playlists
+            start_playlist_oauth(mut s)
+        }
+        4u64 => refresh_playlists(mut s)
+        5u64 => {
+            s.tab = .Playlists
+            if s.user_token is .Some(_) {
+                if s.playlists.len() > 0 && s.playlists[0].id == spotify.LIKED_PLAYLIST_ID {
+                    open_playlist(mut s, 0u64)
+                } else {
+                    maybe_refresh_playlists(mut s)
+                }
+            }
+        }
+        6u64 => {
+            open_palette(mut s)
+            cmds.focus(ui.key("root").child("shellwrap").child("palette").child("center").child("card").child("input").child("query"))
+        }
+        12u64 => enter_settings(mut s)
+        10u64 => {
+            check_for_updates(mut s, true)
+            cmds.after(std.time.millis(150), Msg.SearchPoll)
+        }
+        11u64 => install_update(mut s, mut cmds)
+        9u64 => {
+            if !s.demo && s.config.is_complete() && !s.engine_stopped {
+                player.Player.shutdown() catch { err => { let _ = err } }
+                s.engine_stopped = true
+            }
+            cmds.quit()
+        }
+        _ => {}
+    }
+}
+
+priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let entries = palette_entries(s)
+    let has_query = s.palette_query.trim().len() > 0
+    let selected = if entries.len() > 0 {
+        if s.palette_selected < entries.len() { s.palette_selected } else { entries.len() - 1 }
+    } else { 0u64 }
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, 0.55))
+        corners: .Rounded
+        radius: 10.0
+        overlay: true
+        blocks_input: true
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 14.0
+        pad: ui.Insets.all(12.0)
+        overlay: true
+        blocks_input: true
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pressed_bg: .Some(ui.Color.clear())
+        color: .Some(p.text)
+        caret_ink: .Some(p.accent)
+        font: ui.Font.sized(15.0, ui.FACE_REGULAR)
+        pad: ui.Insets { left: 0.0, right: 0.0, top: 11.0, bottom: 11.0 }
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 }
+    })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(p.elevated)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 }
+    })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 10.0, right: 8.0, top: 6.0, bottom: 2.0 } })
+    let foot_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let win_h = if s.window_h > 0.0 { s.window_h } else { 700.0 }
+    let avail_h = win_h - 170.0
+    let card_h = if avail_h < 320.0 { 320.0 } else if avail_h > 540.0 { 540.0 } else { avail_h }
+    v.stack("palette", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.PaletteClose)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, max_w: 640.0, h: .Fixed(card_h), style: card_st, gap: 4.0 }) { mut v =>
+            v.row("input", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.decorative()
+                lucide_search(p.muted, 17.0, "find", mut v)
+                v.field("query", "Search songs, playlists, liked songs…", s.palette_query, ui.FieldSpec { w: .Fill, h: .Fixed(42.0), style: field_st }, { move text => .PaletteQueryChanged(move text) })
+                if s.palette_searching {
+                    v.row("spsearch", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                    }
+                }
+                v.on_key(.Enter, ui.Mods {}, .PaletteRun)
+                v.on_key(.Down, ui.Mods {}, .PaletteDown)
+                v.on_key(.Up, ui.Mods {}, .PaletteUp)
+            }
+            if has_query && s.palette_searching && s.palette_results.len() == 0 && s.palette_playlists.len() == 0 && s.palette_albums.len() == 0 && s.palette_artists.len() == 0 {
+                v.row("ssearching", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 9.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.accent, 15.0, "spin", mut v)
+                    v.text("label", "Searching Spotify…", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
+                }
+            }
+            v.stack("palettebody", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if entries.len() == 0 && !(has_query && s.palette_searching) {
+                    v.row("emptyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets { left: 10.0, right: 10.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                        v.text("empty", "No matching songs, playlists or commands", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
+                    }
+                } else {
+                let plist_key = "palettelist_${s.palette_search_seq}"
+                v.scroll(plist_key, ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                let last_sec = ""
+                for i in 0..entries.len() {
+                    let e = entries[i]
+                    if e.section != last_sec {
+                        v.text("sec_${i}", e.section, sec_st)
+                        last_sec = e.section.clone()
+                    }
+                    let is_sel = i == selected
+                    let row_style = if is_sel { sel_st } else { row_st }
+                    v.row_ix(1000u64 + i, ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 10.0, style: row_style }) { mut v =>
+                        v.on_click(.PaletteClick(i))
+                        v.row("l", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            v.decorative()
+                            if is_sel {
+                                v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule }) })
+                            } else {
+                                v.rect("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Capsule }) })
+                            }
+                            if e.kind == 0u8 {
+                                let tr = s.palette_results[e.index]
+                                cover_art("art", tr.uri, tr.id, 28.0, s.art, str_in(s.art_pending, tr.uri), mut v)
+                            } else if e.kind == 1u8 || e.kind == 3u8 {
+                                let pentry = if e.kind == 1u8 { s.playlists[e.index] } else { s.palette_playlists[e.index] }
+                                draw_playlist_tile(s, p, pentry, "art", 28.0, is_sel, mut v)
+                            } else if e.kind == 4u8 {
+                                let al = s.palette_albums[e.index]
+                                let akey = album_art_key(al)
+                                cover_art("art", akey, al.id, 28.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                            } else if e.kind == 5u8 {
+                                let ar = s.palette_artists[e.index]
+                                let rkey = artist_art_key(ar)
+                                cover_art("art", rkey, ar.id, 28.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
+                            } else if e.kind == 6u8 {
+                                v.row("recenticon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.decorative()
+                                    lucide_history(p.muted, 15.0, "i", mut v)
+                                }
+                            } else if e.kind == 7u8 && e.index < s.recent_opens.len() {
+                                let item = s.recent_opens[e.index]
+                                if item.kind == 1u8 {
+                                    let pl = spotify.Playlist { id: item.id.clone(), name: item.name.clone(), uri: item.uri.clone(), image_url: item.image_url.clone() }
+                                    draw_playlist_tile(s, p, pl, "art", 28.0, is_sel, mut v)
+                                } else {
+                                    let akey = recent_open_art_key(clone_recent_open(item))
+                                    cover_art("art", akey, item.id.clone(), 28.0, s.art, item.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                                }
+                            } else {
+                                v.row("cmdicon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.decorative()
+                                    let mod_glyph = mod_key_label()
+                                    let mod_size = if on_windows() { 10.5 } else { 13.0 }
+                                    v.text("glyph", mod_glyph, v.style(ui.Style { font: ui.Font.sized(mod_size, ui.FACE_SEMIBOLD), color: .Some(p.muted) }))
+                                }
+                            }
+                            v.text_box("label", truncate(e.label, 48), .Fill, .Fixed(19.0), label_st)
+                        }
+                        v.text("hint", truncate(e.hint, 34), hint_st)
+                    }
+                }
+                }
+                }
+            }
+            v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 2.0 } }) { mut v =>
+                v.decorative()
+                v.text("keys", "↑↓ move - ↵ open - esc close", foot_st)
+                if has_query && !s.palette_searching && s.palette_results.len() > 0 {
+                    v.text("cnt", "${s.palette_results.len()} songs from Spotify", foot_st)
+                }
+            }
+        }
+        }
+    }
+}

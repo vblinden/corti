@@ -1,0 +1,530 @@
+/// Album-art queueing, texture upload, eviction, and playlist cover previews.
+namespace corti
+
+/// True while a search or artwork fetch is in flight (poll timer should keep running).
+priv fn art_active(s: State) -> bool {
+    s.searching || s.art_pending.len() > 0 || s.art_outbox.len() > 0
+}
+
+/// Requests artwork for one track if it is not already loaded, queued or in flight. Cached
+/// images are served from disk by the worker, so restoring a session does not refetch them.
+priv fn queue_art_job(mut s: State, uri: str, url: str) {
+    if s.demo || uri.len() == 0u64 || url.len() == 0u64 { return }
+    if s.art.contains(uri) || str_in(s.art_pending, uri) || str_in(s.art_failed, uri) { return }
+    for job in s.art_outbox {
+        if job.uri == uri { return }
+    }
+    s.art_pending.push(uri.clone())
+    s.art_queue.push(ArtRequest { uri: uri.clone(), url: url.clone() })
+}
+
+/// Backoff before retrying a failed artwork fetch (attempt 1, 2, 3).
+priv fn art_retry_delay_ns(attempt: u64) -> i64 {
+    if attempt <= 1u64 { 1_500_000_000i64 }
+    else if attempt == 2u64 { 3_000_000_000i64 }
+    else { 6_000_000_000i64 }
+}
+
+/// Sends due queued artwork requests to the worker up to the concurrency cap. Requests in a
+/// retry backoff stay queued until their `not_before_ns`.
+priv fn pump_art_queue(mut s: State) needs { SearchWorker, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    while s.art_inflight.len() < 6u64 && s.art_queue.len() > 0u64 {
+        let pick: Option<u64> = .None
+        for i in 0..s.art_queue.len() {
+            if s.art_queue[i].not_before_ns <= now {
+                pick = .Some(i)
+                break
+            }
+        }
+        let idx = match pick {
+            .Some(i) => i,
+            .None => break,
+        }
+        let req = match s.art_queue.try_remove(idx) {
+            .Some(r) => r,
+            .None => break,
+        }
+        let uri = req.uri.clone()
+        let url = req.url.clone()
+        s.art_inflight.push(req)
+        SearchWorker.fetch_art(uri, url)
+    }
+}
+
+/// Removes and returns the in-flight request for `uri`, if this outcome belonged to one of
+/// the app's queued artwork fetches.
+priv fn take_art_inflight(mut s: State, uri: str) -> Option<ArtRequest> {
+    let found: Option<ArtRequest> = .None
+    let kept: Vec<ArtRequest> = []
+    for req in s.art_inflight {
+        if req.uri == uri && found is .None {
+            found = .Some(req.clone())
+        } else {
+            kept.push(req.clone())
+        }
+    }
+    s.art_inflight = move kept
+    found
+}
+
+/// Track URIs currently visible in the active tab (plus now-playing) whose textures should
+/// not be evicted or have queued art dropped.
+priv fn active_art_keep(s: State) -> Vec<str> {
+    let keep: Vec<str> = []
+    if history_view_active(s) {
+        match s.history_vlist {
+            .Some(vl) => {
+                let at = vl.shown()
+                let n = s.history.len()
+                let end = if at.end < n { at.end } else { n }
+                let i = at.first
+                while i < end {
+                    if s.history[i].uri.len() > 0u64 { keep.push(s.history[i].uri.clone()) }
+                    i += 1u64
+                }
+            }
+            .None => {}
+        }
+    } else {
+        match s.active_tab {
+            .Some(ti) => {
+                if ti < s.tabs.len() {
+                    if s.tabs[ti].kind == 1u8 {
+                        match s.tabs[ti].vlist {
+                            .Some(vl) => {
+                                let at = vl.shown()
+                                let filtering = s.tabs[ti].filter.trim().len() > 0u64
+                                let n = if filtering { s.tabs[ti].filtered_cache.len() } else { s.tabs[ti].tracks.len() }
+                                let end = if at.end < n { at.end } else { n }
+                                let use_sorted = s.tabs[ti].sort != 0u64 && s.tabs[ti].sorted_cache.len() == s.tabs[ti].tracks.len()
+                                let i = at.first
+                                while i < end {
+                                    let tr = if filtering { s.tabs[ti].filtered_cache[i] } else if use_sorted { s.tabs[ti].sorted_cache[i] } else { s.tabs[ti].tracks[i] }
+                                    keep.push(tr.uri.clone())
+                                    i += 1u64
+                                }
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        for tr in s.tabs[ti].tracks { keep.push(tr.uri.clone()) }
+                        if s.tabs[ti].kind == 2u8 && s.tabs[ti].image_url.len() > 0u64 { keep.push(artist_tab_art_key(s.tabs[ti].key)) }
+                        for pl in s.tabs[ti].playlists { if pl.image_url.len() > 0u64 { keep.push(playlist_art_key(pl)) } }
+                        for al in s.tabs[ti].albums { if al.image_url.len() > 0u64 { keep.push(album_art_key(al)) } }
+                        for ar in s.tabs[ti].artists { if ar.image_url.len() > 0u64 { keep.push(artist_art_key(ar)) } }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    for pv in s.playlist_previews {
+        for t in pv.tracks {
+            if t.uri.len() > 0u64 { keep.push(t.uri.clone()) }
+        }
+    }
+    if s.palette_open {
+        for tr in s.palette_results {
+            if tr.uri.len() > 0u64 { keep.push(tr.uri.clone()) }
+        }
+        for pl in s.palette_playlists {
+            keep.push(playlist_art_key(pl))
+        }
+        for al in s.palette_albums {
+            if al.image_url.len() > 0u64 { keep.push(album_art_key(al)) }
+        }
+        for ar in s.palette_artists {
+            if ar.image_url.len() > 0u64 { keep.push(artist_art_key(ar)) }
+        }
+        if s.palette_query.trim().len() == 0u64 {
+            for item in s.recent_opens {
+                if item.image_url.len() > 0u64 { keep.push(recent_open_art_key(clone_recent_open(item))) }
+            }
+        }
+        let matches = palette_playlist_matches(s, s.palette_query.trim())
+        for k in 0..matches.len() {
+            keep.push(playlist_art_key(s.playlists[matches[k]]))
+        }
+    }
+    if library_view_active(s) {
+        for pl in s.playlists {
+            if pl.image_url.len() > 0u64 { keep.push(playlist_art_key(pl)) }
+        }
+    }
+    if s.now.uri.len() > 0u64 { keep.push(s.now.uri.clone()) }
+    move keep
+}
+
+/// Caps the queued (not yet sent) artwork backlog. Requests for rows that scrolled away are
+/// kept while the queue has room so fast scrolling still finishes their art; only when the
+/// backlog exceeds 128 entries do we drop the oldest off-screen requests.
+priv fn trim_art_queue(mut s: State) {
+    if s.art_queue.len() <= 128u64 { return }
+    let drop_n = s.art_queue.len() - 128u64
+    let dropped = 0u64
+    let keep = active_art_keep(s)
+    let kept: Vec<ArtRequest> = []
+    for req in s.art_queue {
+        let visible = str_in(keep, req.uri)
+        if !visible && dropped < drop_n {
+            s.art_pending = without_str(s.art_pending, req.uri)
+            dropped += 1u64
+        } else {
+            kept.push(req.clone())
+        }
+    }
+    s.art_queue = move kept
+}
+
+priv fn queue_tab_art(mut s: State, index: u64) {
+    if index >= s.tabs.len() { return }
+    let n = s.tabs[index].tracks.len()
+    for k in 0..n {
+        let uri = s.tabs[index].tracks[k].uri.clone()
+        let url = s.tabs[index].tracks[k].art_url.clone()
+        queue_art_job(mut s, uri, url)
+    }
+    let pn = s.tabs[index].playlists.len()
+    for k in 0..pn {
+        let pl = s.tabs[index].playlists[k]
+        if pl.image_url.len() > 0u64 { queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone()) }
+    }
+    let an = s.tabs[index].albums.len()
+    for k in 0..an {
+        let al = s.tabs[index].albums[k]
+        if al.image_url.len() > 0u64 { queue_art_job(mut s, album_art_key(al), al.image_url.clone()) }
+    }
+    let rn = s.tabs[index].artists.len()
+    for k in 0..rn {
+        let ar = s.tabs[index].artists[k]
+        if ar.image_url.len() > 0u64 { queue_art_job(mut s, artist_art_key(ar), ar.image_url.clone()) }
+    }
+    if s.tabs[index].kind == 2u8 && s.tabs[index].image_url.len() > 0u64 {
+        queue_art_job(mut s, artist_tab_art_key(s.tabs[index].key), s.tabs[index].image_url.clone())
+    }
+}
+
+/// Queues artwork only for the rows currently realized in a playlist's virtual window.
+priv fn queue_visible_tab_art(mut s: State, index: u64) {
+    if index >= s.tabs.len() { return }
+    if s.tabs[index].kind != 1u8 {
+        queue_tab_art(mut s, index)
+        return
+    }
+    let tab_key = s.tabs[index].key.clone()
+    let tab_img = s.tabs[index].image_url.clone()
+    if tab_img.len() > 0u64 && !is_local_tab_key(tab_key) && !tab_key.starts_with("album:") && !tab_key.starts_with("artist:") {
+        queue_art_job(mut s, "spotify:playlist:${tab_key}", tab_img)
+    }
+    let at = match s.tabs[index].vlist {
+        .Some(vl) => vl.shown(),
+        .None => return,
+    }
+    let filtering = s.tabs[index].filter.trim().len() > 0u64
+    let n = if filtering { s.tabs[index].filtered_cache.len() } else { s.tabs[index].tracks.len() }
+    let end = if at.end < n { at.end } else { n }
+    let use_sorted = s.tabs[index].sort != 0u64 && s.tabs[index].sorted_cache.len() == s.tabs[index].tracks.len()
+    let i = at.first
+    while i < end {
+        let tr = if filtering { s.tabs[index].filtered_cache[i] } else if use_sorted { s.tabs[index].sorted_cache[i] } else { s.tabs[index].tracks[i] }
+        queue_art_job(mut s, tr.uri.clone(), tr.art_url.clone())
+        i += 1u64
+    }
+}
+
+priv fn queue_visible_history_art(mut s: State) {
+    let at = match s.history_vlist {
+        .Some(vl) => vl.shown(),
+        .None => return,
+    }
+    let n = s.history.len()
+    let end = if at.end < n { at.end } else { n }
+    let i = at.first
+    while i < end {
+        let h = s.history[i]
+        if h.uri.len() > 0u64 && h.art_url.len() > 0u64 {
+            queue_art_job(mut s, h.uri.clone(), h.art_url.clone())
+        }
+        i += 1u64
+    }
+}
+
+priv fn queue_visible_active_art(mut s: State) {
+    match s.active_tab {
+        .Some(ti) => queue_visible_tab_art(mut s, ti),
+        .None => {
+            if history_view_active(s) {
+                queue_visible_history_art(mut s)
+            } else if library_view_active(s) {
+                for i in 0..s.playlists.len() {
+                    let pl = s.playlists[i]
+                    if pl.image_url.len() > 0u64 {
+                        queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Restores album art lazily for the active tab's visible tracks and now-playing only.
+priv fn queue_restored_tab_art(mut s: State) needs { SearchWorker, std.sys.Clock } {
+    if s.demo { return }
+    queue_visible_active_art(mut s)
+    queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
+    pump_art_queue(mut s)
+}
+
+/// Kicks off a background artwork fetch for the now-playing track when its art is not
+/// already cached, queued for upload, or in flight.
+priv fn maybe_fetch_now_art(mut s: State) {
+    queue_art_job(mut s, s.now.uri.clone(), s.now.art_url.clone())
+}
+
+/// The Metal host keeps only 256 image textures alive. Keep a little headroom and evict the
+/// oldest textures that are not currently visible (releasing their GPU slots) so long
+/// scrolling sessions never run out of texture slots and get stuck on fallback tiles.
+priv fn evict_old_art(mut s: State, host: u64) needs { ui.WindowHost } {
+    if s.art_order.len() <= 220u64 { return }
+    let keep = active_art_keep(s)
+    while s.art_order.len() > 220u64 {
+        let pick: Option<u64> = .None
+        for i in 0..s.art_order.len() {
+            if !str_in(keep, s.art_order[i]) {
+                pick = .Some(i)
+                break
+            }
+        }
+        let idx = match pick {
+            .Some(i) => i,
+            .None => break,
+        }
+        let evicted = match s.art_order.try_remove(idx) {
+            .Some(uri) => uri,
+            .None => break,
+        }
+        match s.art.remove(evicted) {
+            .Some(id) => {
+                if !id.is_none() {
+                    let _ = ui.WindowHost.release_image(host, id.raw.to_u64())
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Uploads decoded artwork queued by `poll_search` into textures for `host` (called by
+/// `main` between runner turns, where the window handle is reachable). Returns true when at
+/// least one texture was uploaded so `main` can invalidate the window and redraw immediately.
+/// Items stay queued when the host is not up yet or an upload fails, and are retried next turn.
+pub fn drain_art_uploads(mut s: State, host: u64) -> bool needs { ui.WindowHost } {
+    if host == 0u64 { return false }
+    let uploaded = false
+    while s.art_outbox.len() > 0 {
+        let job = try { s.art_outbox.pop()? } catch { std.NotFound { .. } => return uploaded }
+        let raw = ui.WindowHost.image(host, 0u64, job.px.rgba.view_of(), job.px.w, job.px.h)
+        let id = ui.ImageId { raw: raw.to_u32() }
+        if id.is_none() {
+            s.art_outbox.push(move job)
+            return uploaded
+        }
+        if s.art.contains(job.uri) {
+            // Duplicate outcome for an already-uploaded track: drop the extra texture.
+            let _ = ui.WindowHost.release_image(host, raw)
+        } else {
+            s.art.insert(job.uri.clone(), id)
+            s.art_order.push(job.uri.clone())
+            evict_old_art(mut s, host)
+        }
+        uploaded = true
+    }
+    uploaded
+}
+
+/// Finds a known album-art URL for `uri` in the current queue/tabs/results.
+priv fn lookup_art_url(s: State, uri: str) -> str {
+    if s.now.uri == uri && s.now.art_url.len() > 0 { return s.now.art_url.clone() }
+    for t in s.tracks {
+        if t.uri == uri && t.art_url.len() > 0 { return t.art_url.clone() }
+    }
+    for t in s.queue {
+        if t.uri == uri && t.art_url.len() > 0 { return t.art_url.clone() }
+    }
+    for tab in s.tabs {
+        for t in tab.tracks {
+            if t.uri == uri && t.art_url.len() > 0 { return t.art_url.clone() }
+        }
+    }
+    ""
+}
+
+/// Fills missing art URLs on older history entries from loaded tracks/queue.
+priv fn backfill_history_art(mut s: State) {
+    for i in 0..s.history.len() {
+        if s.history[i].art_url.len() == 0 && s.history[i].uri.len() > 0 {
+            let uri = s.history[i].uri.clone()
+            let url = lookup_art_url(s, uri)
+            if url.len() > 0 { s.history[i].art_url = move url }
+        }
+    }
+}
+
+/// Stable art-cache key for an album cover.
+priv fn album_art_key(a: spotify.Album) -> str {
+    if a.uri.len() > 0u64 { return a.uri.clone() }
+    "spotify:album:${a.id}"
+}
+
+/// Stable art-cache key for an artist image.
+priv fn artist_art_key(a: spotify.Artist) -> str {
+    if a.uri.len() > 0u64 { return a.uri.clone() }
+    "spotify:artist:${a.id}"
+}
+
+/// Stable art-cache key for an artist page tab (key is `artist:<id>`).
+priv fn artist_tab_art_key(tab_key: str) -> str {
+    "spotify:${tab_key}"
+}
+
+/// Art cache key for a playlist cover (uses its URI, falling back to its id).
+priv fn playlist_art_key(pl: spotify.Playlist) -> str {
+    if pl.uri.len() > 0u64 { return pl.uri.clone() }
+    "spotify:playlist:${pl.id}"
+}
+
+/// Queues the cached collage art for a ready playlist preview.
+priv fn queue_preview_art_for(mut s: State, id: str) {
+    let tracks: Vec<spotify.Track> = []
+    for i in 0..s.playlist_previews.len() {
+        if s.playlist_previews[i].key == id && s.playlist_previews[i].status == 1u8 {
+            for t in s.playlist_previews[i].tracks {
+                tracks.push(t.clone())
+            }
+            break
+        }
+    }
+    for t in tracks {
+        if t.uri.len() > 0u64 && t.art_url.len() > 0u64 {
+            queue_art_job(mut s, t.uri, t.art_url)
+        }
+    }
+}
+
+/// Starts loading the first four tracks' art for a playlist that has no cover image.
+priv fn ensure_playlist_preview(mut s: State, pl: spotify.Playlist) -> bool needs { SearchWorker } {
+    if pl.image_url.len() > 0u64 || pl.id.len() == 0u64 || pl.id == spotify.LIKED_PLAYLIST_ID { return false }
+    for i in 0..s.playlist_previews.len() {
+        if s.playlist_previews[i].key == pl.id {
+            queue_preview_art_for(mut s, pl.id)
+            return false
+        }
+    }
+    s.playlist_previews.push(PlaylistPreview { key: pl.id.clone(), status: 0u8 })
+    let token = match s.user_token {
+        .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }
+        .None => ""
+    }
+    SearchWorker.fetch_playlist_preview(s.config.to_credentials(), token, pl.id)
+    s.pending_previews += 1u64
+    true
+}
+
+/// Ensures previews/art for cover-less playlists currently shown in search results or palette.
+priv fn queue_needed_playlist_previews(mut s: State) -> bool needs { SearchWorker } {
+    let requested = false
+    if s.palette_open {
+        let entries = palette_entries(s)
+        for e in entries {
+            if e.kind == 1u8 && e.index < s.playlists.len() {
+                let pl = s.playlists[e.index]
+                if ensure_playlist_preview(mut s, pl) { requested = true }
+            } else if e.kind == 3u8 && e.index < s.palette_playlists.len() {
+                let pl = s.palette_playlists[e.index]
+                if ensure_playlist_preview(mut s, pl) { requested = true }
+            } else if e.kind == 7u8 && e.index < s.recent_opens.len() && s.recent_opens[e.index].kind == 1u8 {
+                let item = s.recent_opens[e.index]
+                let pl = spotify.Playlist { id: item.id.clone(), name: item.name.clone(), uri: item.uri.clone(), image_url: item.image_url.clone() }
+                if ensure_playlist_preview(mut s, pl) { requested = true }
+            }
+        }
+    }
+    if library_view_active(s) && s.library_tab == 0u64 {
+        let pls: Vec<spotify.Playlist> = []
+        for pl in s.playlists { pls.push(pl.clone()) }
+        for pl in pls {
+            if ensure_playlist_preview(mut s, pl) { requested = true }
+        }
+    }
+    match s.active_tab {
+        .Some(ti) => {
+            if ti < s.tabs.len() && s.tabs[ti].kind == 0u8 {
+                let pls: Vec<spotify.Playlist> = []
+                for p in s.tabs[ti].playlists { pls.push(p.clone()) }
+                for pl in pls {
+                    if ensure_playlist_preview(mut s, pl) { requested = true }
+                }
+            }
+        }
+        .None => {}
+    }
+    // Every open playlist/album tab shows its cover/collage in the titlebar chip, so load
+    // covers and previews for all of them, not just the active one.
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 {
+            let key = s.tabs[i].key.clone()
+            if key.starts_with("album:") {
+                let img = s.tabs[i].image_url.clone()
+                if img.len() > 0u64 && key.len() > 6u64 {
+                    let aid = key[6..].clone()
+                    queue_art_job(mut s, "spotify:album:${aid}", img)
+                }
+                continue
+            }
+            if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("artist:") || key == spotify.LIKED_PLAYLIST_ID { continue }
+            let img = s.tabs[i].image_url.clone()
+            if img.len() > 0u64 {
+                queue_art_job(mut s, "spotify:playlist:${key}", img)
+            } else {
+                let name = s.tabs[i].title.clone()
+                if name.len() > 0u64 {
+                    let pl = spotify.Playlist { id: key.clone(), name, uri: "spotify:playlist:${key}" }
+                    if ensure_playlist_preview(mut s, pl) { requested = true }
+                }
+            }
+        }
+    }
+    requested
+}
+
+/// Queues playlist cover images for the palette entries currently shown.
+priv fn queue_palette_playlist_art(mut s: State) {
+    if !s.palette_open { return }
+    let entries = palette_entries(s)
+    for e in entries {
+        if e.kind == 1u8 && e.index < s.playlists.len() {
+            let pl = s.playlists[e.index]
+            if pl.image_url.len() > 0u64 {
+                queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone())
+            }
+        } else if e.kind == 3u8 && e.index < s.palette_playlists.len() {
+            let pl = s.palette_playlists[e.index]
+            if pl.image_url.len() > 0u64 {
+                queue_art_job(mut s, playlist_art_key(pl), pl.image_url.clone())
+            }
+        } else if e.kind == 4u8 && e.index < s.palette_albums.len() {
+            let al = s.palette_albums[e.index]
+            if al.image_url.len() > 0u64 { queue_art_job(mut s, album_art_key(al), al.image_url.clone()) }
+        } else if e.kind == 5u8 && e.index < s.palette_artists.len() {
+            let ar = s.palette_artists[e.index]
+            if ar.image_url.len() > 0u64 { queue_art_job(mut s, artist_art_key(ar), ar.image_url.clone()) }
+        } else if e.kind == 7u8 && e.index < s.recent_opens.len() {
+            let item = s.recent_opens[e.index]
+            if item.image_url.len() > 0u64 {
+                let akey = recent_open_art_key(clone_recent_open(item))
+                queue_art_job(mut s, akey, item.image_url.clone())
+            }
+        }
+    }
+}

@@ -1,0 +1,671 @@
+/// Playlist library loading, tab opening, sorting, filtering, and catalogue pages.
+namespace corti
+
+/// Playlists tab: connects the Spotify account with Authorization Code + PKCE: arms the
+/// engine's loopback redirect listener, opens the browser, and the tick polls for the code.
+priv fn start_playlist_oauth(mut s: State) needs { std.sys.Process, std.sys.Random, player.Player } {
+    if s.demo { return }
+    if !s.config.is_complete() {
+        s.oauth_error = "Save your Spotify app credentials on the Search tab first."
+        return
+    }
+    let verifier = spotify.pkce_verifier() catch { err => { let _ = err; s.oauth_error = "Could not generate a sign-in verifier."; return } }
+    let challenge = spotify.pkce_challenge(verifier)
+    let port = redirect_port(s.config.redirect_uri)
+    player.Player.oauth_arm(port) catch { err => { s.oauth_error = err.message; return } }
+    s.oauth_verifier = move verifier
+    s.oauth_pending = true
+    s.oauth_error = ""
+    let url = spotify.auth_url(s.config.client_id, s.config.redirect_uri, challenge)
+    open_external_url(url)
+}
+
+/// Tick while waiting for the OAuth redirect: once the engine captured the code, exchange it
+/// (in the worker) together with the first playlists fetch.
+priv fn poll_oauth(mut s: State) needs { player.Player, SearchWorker } {
+    if s.demo { return }
+    let res = player.Player.oauth_poll() catch { err => { s.oauth_error = err.message; s.oauth_pending = false; return } }
+    if res.error.len() > 0 {
+        s.oauth_pending = false
+        s.oauth_error = "Spotify sign-in failed: ${res.error}"
+        player.Player.oauth_clear() catch { err => { let _ = err } }
+        return
+    }
+    if res.code.len() > 0 {
+        s.oauth_pending = false
+        s.oauth_error = ""
+        player.Player.oauth_clear() catch { err => { let _ = err } }
+        s.playlists_loading = true
+        s.playlists_error = ""
+        SearchWorker.complete_oauth(s.config.client_id.clone(), res.code, s.oauth_verifier.clone(), s.config.redirect_uri.clone())
+    }
+}
+
+priv fn refresh_playlists(mut s: State) needs { SearchWorker } {
+    if s.demo { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0 {
+            s.playlists_loading = true
+            s.playlists_error = ""
+            SearchWorker.fetch_playlists(tok.access_token)
+        }
+    }
+}
+
+priv fn maybe_refresh_playlists(mut s: State) needs { SearchWorker } {
+    if s.playlists_loading { return }
+    if s.playlists.len() == 0 && s.playlists_error.len() == 0 { refresh_playlists(mut s) }
+}
+
+/// True when the currently selected titlebar tab is the Liked Songs playlist.
+pub fn viewing_liked_songs(s: State) -> bool {
+    match s.active_tab {
+        .Some(ti) => ti < s.tabs.len() && s.tabs[ti].kind == 1u8 && s.tabs[ti].key == spotify.LIKED_PLAYLIST_ID,
+        .None => false,
+    }
+}
+
+/// Locally removes `uri` from any open Liked Songs tab's loaded track list.
+priv fn remove_liked_uri_from_open_tabs(mut s: State, uri: str) -> bool {
+    if uri.len() == 0u64 { return false }
+    let removed = false
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID && s.tabs[i].tracks.len() > 0u64 {
+            let kept: Vec<spotify.Track> = []
+            for t in s.tabs[i].tracks {
+                if t.uri != uri { kept.push(t.clone()) }
+            }
+            if kept.len() < s.tabs[i].tracks.len() {
+                s.tabs[i].tracks = move kept
+                s.tabs[i].sorted_sort = 0
+                s.tabs[i].sorted_len = 0
+                s.tabs[i].filtered_cache = []
+                s.tabs[i].filtered_filter = ""
+                s.tabs[i].filtered_sort = 0
+                s.tabs[i].filtered_len = 0
+                s.tabs[i].vlist = .None
+                s.tabs[i].vlist_len = 0u64
+                s.tabs[i].vlist_view = 0.0
+                let sel_key = "tab:1:${s.tabs[i].key}"
+                if s.selected_track_key == sel_key {
+                    s.selected_track_key = ""
+                    s.selected_track_index = 0u64
+                }
+                removed = true
+            }
+        }
+    }
+    removed
+}
+
+/// True when the signed-in user can add songs to this playlist (owned or collaborative).
+pub fn playlist_can_edit(p: spotify.Playlist, user_id: str) -> bool {
+    if p.id == spotify.LIKED_PLAYLIST_ID { return false }
+    if p.collaborative { return true }
+    if user_id.len() == 0u64 || p.owner_id.len() == 0u64 { return true }
+    p.owner_id == user_id
+}
+
+/// Friendly write-permission error text (prompts reconnecting when scopes are missing).
+priv fn mutation_error_message(err: spotify.Error) -> str {
+    match err {
+        .Api { status, .. } => if status == 401u16 || status == 403u16 {
+            "Spotify denied permission. Reconnect Spotify in Settings to allow library and playlist changes."
+        } else {
+            spotify.Error.message(err)
+        },
+        _ => spotify.Error.message(err),
+    }
+}
+
+/// Human label for a playlist sort mode.
+pub fn sort_mode_label(mode: u64) -> str {
+    match mode {
+        1u64 => "Title A-Z"
+        2u64 => "Title Z-A"
+        3u64 => "Artist A-Z"
+        4u64 => "Artist Z-A"
+        5u64 => "Album A-Z"
+        6u64 => "Album Z-A"
+        7u64 => "Recently added"
+        8u64 => "Oldest added"
+        9u64 => "Duration: short first"
+        10u64 => "Duration: long first"
+        _ => "Custom order"
+    }
+}
+
+/// Comparator for playlist sort modes. Mode 0 keeps the original order.
+priv fn sort_order(mode: u64, a: spotify.Track, b: spotify.Track) -> std.Ordering {
+    match mode {
+        1u64 => std.text.cmp(std.text.lower(a.name), std.text.lower(b.name))
+        2u64 => std.text.cmp(std.text.lower(b.name), std.text.lower(a.name))
+        3u64 => std.text.cmp(std.text.lower(a.artists), std.text.lower(b.artists))
+        4u64 => std.text.cmp(std.text.lower(b.artists), std.text.lower(a.artists))
+        5u64 => std.text.cmp(std.text.lower(a.album), std.text.lower(b.album))
+        6u64 => std.text.cmp(std.text.lower(b.album), std.text.lower(a.album))
+        7u64 => std.text.cmp(b.added_at, a.added_at)
+        8u64 => std.text.cmp(a.added_at, b.added_at)
+        9u64 => if a.duration_ms < b.duration_ms { .Less } else if a.duration_ms > b.duration_ms { .Greater } else { .Equal }
+        10u64 => if a.duration_ms > b.duration_ms { .Less } else if a.duration_ms < b.duration_ms { .Greater } else { .Equal }
+        _ => .Equal
+    }
+}
+
+/// Returns a stable sorted copy of `list` for a playlist sort mode. Mode 0 keeps custom order.
+pub fn sorted_tracks(list: Vec<spotify.Track>, mode: u64) -> Vec<spotify.Track> {
+    let out = clone_tracks(list)
+    if mode == 0u64 { return out }
+    out.sort_by { a, b => sort_order(mode, a, b) }
+    out
+}
+
+/// True when track `t` matches every word of the already-lowercased filter `query_l`
+/// against its title, artists, or album name.
+pub fn track_matches_filter(t: spotify.Track, query_l: str) -> bool {
+    if query_l.len() == 0u64 { return true }
+    let hay = std.text.lower("${t.name} ${t.artists} ${t.album}")
+    for tok in query_l.split(" ") {
+        let word = tok.trim()
+        if word.len() == 0u64 { continue }
+        if !hay.contains(word) { return false }
+    }
+    true
+}
+
+/// Filters `list` by title/artist/album (case-insensitive, all words must match), keeping order.
+pub fn filter_tracks(list: Vec<spotify.Track>, query: str) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    let q = std.text.lower(query.trim())
+    if q.len() == 0u64 { return clone_tracks(list) }
+    for t in list {
+        if track_matches_filter(t, q) { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn any_tab_loading(s: State) -> bool {
+    for t in s.tabs {
+        if t.loading { return true }
+    }
+    false
+}
+
+priv fn close_tab(mut s: State, i: u64) {
+    if i >= s.tabs.len() { return }
+    let _removed = s.tabs.try_remove(i)
+    match s.active_tab {
+        .Some(a) => {
+            if a == i {
+                if s.tabs.len() == 0 {
+                    s.active_tab = .None
+                } else if i >= s.tabs.len() {
+                    s.active_tab = .Some(s.tabs.len() - 1)
+                } else {
+                    s.active_tab = .Some(i)
+                }
+            } else if a > i {
+                s.active_tab = .Some(a - 1)
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Applies a cached playlist to a tab with no tracks yet, showing it immediately.
+priv fn apply_cached_playlist(mut s: State, index: u64, move cache: PlaylistCache) -> bool {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return false }
+    if s.tabs[index].tracks.len() > 0u64 { return false }
+    s.tabs[index].tracks = from_session_tracks(cache.tracks)
+    let loaded = s.tabs[index].tracks.len()
+    // Show the cached count until background sync reports the current one.
+    s.tabs[index].track_count = if cache.track_count > 0u64 { cache.track_count } else { loaded }
+    if s.tabs[index].description.len() == 0u64 { s.tabs[index].description = cache.description.clone() }
+    if s.tabs[index].owner.len() == 0u64 { s.tabs[index].owner = cache.owner.clone() }
+    if s.tabs[index].followers == 0u64 { s.tabs[index].followers = cache.followers }
+    if s.tabs[index].image_url.len() == 0u64 { s.tabs[index].image_url = cache.image_url.clone() }
+    // The cached tracks correspond to the cache's own snapshot, not a newer list snapshot.
+    s.tabs[index].snapshot_id = cache.snapshot_id.clone()
+    s.tabs[index].meta_loaded = true
+    s.tabs[index].loading = false
+    s.tabs[index].error = ""
+    s.tabs[index].tracks_loading = false
+    s.tabs[index].tracks_complete = true
+    s.tabs[index].tracks_next_offset = loaded
+    s.tabs[index].sorted_sort = 0u64
+    s.tabs[index].sorted_len = 0u64
+    s.tabs[index].sorted_cache = []
+    s.tabs[index].filtered_cache = []
+    s.tabs[index].filtered_filter = ""
+    s.tabs[index].filtered_sort = 0u64
+    s.tabs[index].filtered_len = 0u64
+    true
+}
+
+priv fn try_load_cached_playlist(mut s: State, index: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return false }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return false }
+    if s.tabs[index].tracks.len() > 0u64 { return false }
+    match load_playlist_cache(key) {
+        .Some(cache) => apply_cached_playlist(mut s, index, cache),
+        .None => false,
+    }
+}
+
+/// Writes the tab's complete track list to the per-playlist disk cache.
+priv fn save_playlist_cache_from_tab(s: State, index: u64) needs { std.sys.Env, std.sys.Fs } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if !s.tabs[index].tracks_complete { return }
+    let header_count = if s.tabs[index].track_count > 0u64 { s.tabs[index].track_count } else { s.tabs[index].tracks.len() }
+    let cache = PlaylistCache {
+        id: key
+        snapshot_id: s.tabs[index].snapshot_id.clone()
+        track_count: header_count
+        description: s.tabs[index].description.clone()
+        owner: s.tabs[index].owner.clone()
+        followers: s.tabs[index].followers
+        image_url: s.tabs[index].image_url.clone()
+        tracks: session_tracks(s.tabs[index].tracks)
+    }
+    save_playlist_cache(cache)
+}
+
+/// Asks the background worker to validate a playlist against Spotify; the cached tracks
+/// stay visible while that runs, and fresh tracks are downloaded only if it changed.
+priv fn maybe_sync_playlist(mut s: State, index: u64) needs { SearchWorker } {
+    if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if s.tabs[index].loading || s.tabs[index].tracks_loading { return }
+    if str_in(s.syncing_playlists, key) { return }
+    let token = match s.user_token {
+        .Some(tok) => if tok.access_token.len() > 0u64 { tok.access_token.clone() } else { "" }
+        .None => "",
+    }
+    if token.len() == 0u64 { return }
+    let known_snapshot = s.tabs[index].snapshot_id.clone()
+    let known_count = if s.tabs[index].track_count > 0u64 { s.tabs[index].track_count } else { s.tabs[index].tracks.len() }
+    s.syncing_playlists.push(key.clone())
+    SearchWorker.sync_playlist(s.config.to_credentials(), token, key, known_snapshot, known_count)
+}
+
+/// Fetches snapshot metadata once for a freshly opened playlist so its cache can be
+/// validated cheaply next time.
+priv fn request_playlist_snapshot(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if key == spotify.LIKED_PLAYLIST_ID { return }
+    if s.tabs[index].snapshot_id.len() > 0u64 { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.pending_meta += 1u64
+            SearchWorker.fetch_playlist_metadata(tok.access_token, key)
+        }
+    }
+}
+
+/// Opens (or focuses) a playlist as its own titlebar tab. Cached tracks appear immediately
+/// and the background worker checks for changes; a cache miss loads progressive pages.
+priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    if i >= s.playlists.len() { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() == 0 { return }
+        let id = s.playlists[i].id.clone()
+        let name = s.playlists[i].name.clone()
+        let image_url = s.playlists[i].image_url.clone()
+        record_recent_open(mut s, RecentOpen { kind: 1u8, id: id.clone(), name: name.clone(), uri: s.playlists[i].uri.clone(), image_url: image_url.clone(), subtitle: s.playlists[i].owner.clone() })
+        s.tab = .Playlists
+        s.playlists_error = ""
+        let existing: Option<u64> = .None
+        for j in 0..s.tabs.len() {
+            if s.tabs[j].kind == 1u8 && s.tabs[j].key == id { existing = .Some(j); break }
+        }
+        let owner = s.playlists[i].owner.clone()
+        let desc = s.playlists[i].description.clone()
+        let snapshot = s.playlists[i].snapshot_id.clone()
+        let existing_tab = existing is .Some(_)
+        let target: u64 = 0u64
+        match existing {
+            .Some(ti) => {
+                target = ti
+                s.active_tab = .Some(ti)
+                if s.tabs[ti].owner.len() == 0 { s.tabs[ti].owner = owner.clone() }
+                if s.tabs[ti].description.len() == 0 { s.tabs[ti].description = desc.clone() }
+                if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = image_url.clone() }
+                if s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.playlists[i].track_count }
+                if s.tabs[ti].followers == 0 { s.tabs[ti].followers = s.playlists[i].followers }
+                if s.tabs[ti].snapshot_id.len() == 0 { s.tabs[ti].snapshot_id = snapshot.clone() }
+                s.tabs[ti].meta_loaded = true
+            }
+            .None => {
+                let count = s.playlists[i].track_count
+                let flw = s.playlists[i].followers
+                let saved_sort = playlist_sort_for(s, id)
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true, sort: saved_sort, image_url: image_url.clone(), snapshot_id: snapshot.clone() })
+                target = s.tabs.len() - 1
+                s.active_tab = .Some(target)
+            }
+        }
+        s.pending_playlist_id = id
+        let had_tracks = s.tabs[target].tracks.len() > 0u64 || s.tabs[target].tracks_complete
+        let loaded_cache = try_load_cached_playlist(mut s, target)
+        if s.tabs[target].needs_refresh && !s.tabs[target].loading && !s.tabs[target].tracks_loading {
+            refresh_dirty_playlist_tab(mut s, target)
+        } else if existing_tab && (s.tabs[target].loading || s.tabs[target].tracks_loading) {
+            // Already loading tracks; the in-flight outcome will fill the tab.
+        } else if loaded_cache || had_tracks {
+            maybe_sync_playlist(mut s, target)
+        } else {
+            begin_tab_tracks_load(mut s, target, false)
+            request_playlist_snapshot(mut s, target)
+        }
+    }
+}
+
+/// True when at least one track lacks Spotify's added-at timestamp (e.g. tabs restored from
+/// sessions saved before date sorting existed).
+priv fn tracks_need_added_dates(list: Vec<spotify.Track>) -> bool {
+    for t in list {
+        if t.added_at.len() == 0 { return true }
+    }
+    false
+}
+
+/// Requests the playlist tab's next track page (offset stored on the tab).
+priv fn request_tab_tracks_chunk(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0 || is_local_tab_key(key) { return }
+    let offset = s.tabs[index].tracks_next_offset
+    if s.tabs[index].fetch_catalog {
+        SearchWorker.fetch_catalog_playlist(s.config.to_credentials(), key, offset)
+        s.pending_tracks += 1u64
+        return
+    }
+    match s.user_token {
+        .Some(tok) => {
+            if tok.access_token.len() > 0u64 {
+                SearchWorker.fetch_playlist_tracks(tok.access_token, key, offset)
+                s.pending_tracks += 1u64
+            } else {
+                s.tabs[index].tracks_loading = false
+                s.tabs[index].loading = false
+            }
+        }
+        .None => {
+            s.tabs[index].tracks_loading = false
+            s.tabs[index].loading = false
+        }
+    }
+}
+
+/// Starts (or restarts) progressive page loading for a playlist tab from offset 0.
+priv fn begin_tab_tracks_load(mut s: State, index: u64, catalog: bool) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    s.tabs[index].fetch_catalog = catalog
+    s.tabs[index].tracks_next_offset = 0
+    s.tabs[index].tracks_loading = true
+    s.tabs[index].tracks_complete = false
+    s.tabs[index].snapshot_id = ""
+    s.tabs[index].error = ""
+    if s.tabs[index].tracks.len() == 0 { s.tabs[index].loading = true }
+    request_tab_tracks_chunk(mut s, index)
+}
+
+/// Re-fetches a playlist tab's tracks so date sorting has `added_at` timestamps.
+priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorker } {
+    if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].key.len() == 0 { return }
+    if is_local_tab_key(s.tabs[index].key) || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") || s.tabs[index].tracks_loading { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0 {
+            s.tabs[index].fetch_catalog = false
+            s.tabs[index].tracks_next_offset = 0
+            s.tabs[index].tracks_loading = true
+            s.tabs[index].tracks_complete = false
+            request_tab_tracks_chunk(mut s, index)
+            request_playlist_snapshot(mut s, index)
+        }
+    }
+}
+
+/// Refreshes an open playlist tab from page 0 in the background when it has been marked
+/// dirty (e.g. a song was added to it). Existing rows stay visible until the fresh page lands.
+priv fn refresh_dirty_playlist_tab(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    if !s.tabs[index].needs_refresh { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if s.tabs[index].loading || s.tabs[index].tracks_loading { return }
+    let can_user = match s.user_token { .Some(tok) => tok.access_token.len() > 0u64, .None => false }
+    if key == spotify.LIKED_PLAYLIST_ID && !can_user {
+        s.tabs[index].needs_refresh = false
+        return
+    }
+    if !can_user && !s.config.is_complete() {
+        s.tabs[index].needs_refresh = false
+        return
+    }
+    s.tabs[index].needs_refresh = false
+    s.tabs[index].fetch_catalog = !can_user
+    s.tabs[index].tracks_next_offset = 0u64
+    s.tabs[index].tracks_loading = true
+    s.tabs[index].tracks_complete = false
+    s.tabs[index].snapshot_id = ""
+    s.tabs[index].error = ""
+    request_tab_tracks_chunk(mut s, index)
+    request_playlist_snapshot(mut s, index)
+}
+
+/// Marks any open tab for `playlist_id` dirty after a write; refreshes immediately if active.
+priv fn mark_playlist_tab_dirty(mut s: State, playlist_id: str) needs { SearchWorker } {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 && s.tabs[i].key == playlist_id {
+            let key = s.tabs[i].key.clone()
+            if is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { continue }
+            s.tabs[i].needs_refresh = true
+            let active = match s.active_tab { .Some(a) => a == i, .None => false }
+            if active { refresh_dirty_playlist_tab(mut s, i) }
+        }
+    }
+}
+
+/// Asks the worker for playlist metadata when a tab was restored without it (old sessions,
+/// or a catalogue result whose description/search metadata was incomplete).
+priv fn request_tab_meta(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 || s.tabs[index].meta_loaded { return }
+    if is_local_tab_key(s.tabs[index].key) || s.tabs[index].key.starts_with("album:") || s.tabs[index].key.starts_with("artist:") { return }
+    if s.tabs[index].key == spotify.LIKED_PLAYLIST_ID {
+        s.tabs[index].description = "Your saved tracks"
+        s.tabs[index].owner = "You"
+        if s.tabs[index].track_count == 0 { s.tabs[index].track_count = s.tabs[index].tracks.len() }
+        s.tabs[index].meta_loaded = true
+        return
+    }
+    if s.tabs[index].key.len() == 0 { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0 {
+            s.tabs[index].meta_loaded = true
+            s.pending_meta += 1u64
+            SearchWorker.fetch_playlist_metadata(tok.access_token, s.tabs[index].key.clone())
+        }
+    }
+}
+
+/// Refreshes metadata for restored playlist tabs and runs a background cache check on
+/// every restored playlist so Spotify-side edits (e.g. appended songs) land automatically.
+priv fn refresh_restored_playlist_meta(mut s: State) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].kind == 1u8 {
+            let key = s.tabs[i].key.clone()
+            if s.tabs[i].tracks.len() == 0u64 && key.len() > 0u64 && !is_local_tab_key(key) && !key.starts_with("album:") && !key.starts_with("artist:") {
+                let _ = try_load_cached_playlist(mut s, i)
+            }
+            request_tab_meta(mut s, i)
+            if (s.tabs[i].sort == 7u64 || s.tabs[i].sort == 8u64) && s.tabs[i].tracks.len() > 0 && tracks_need_added_dates(s.tabs[i].tracks) {
+                request_tab_tracks_refresh(mut s, i)
+            } else if s.tabs[i].tracks.len() > 0u64 || s.tabs[i].tracks_complete {
+                maybe_sync_playlist(mut s, i)
+            }
+        } else if s.tabs[i].kind == 2u8 && s.tabs[i].albums.len() == 0u64 && s.tabs[i].key.starts_with("artist:") {
+            // Restored artist tab saved before its page finished loading: fetch it again.
+            let key = s.tabs[i].key.clone()
+            let id = key[7..].clone()
+            let name = s.tabs[i].title.clone()
+            s.tabs[i].loading = true
+            s.tabs[i].error = ""
+            let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
+            SearchWorker.fetch_artist_page(s.config.to_credentials(), token, id, key, name)
+        }
+    }
+}
+
+/// Opens or focuses a catalogue playlist (from Spotify search results) as a playlist tab.
+priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    let id = pl.id.clone()
+    let name = pl.name.clone()
+    let owner = pl.owner.clone()
+    let desc = pl.description.clone()
+    if id.len() == 0 { return }
+    record_recent_open(mut s, RecentOpen { kind: 1u8, id: id.clone(), name: name.clone(), uri: pl.uri.clone(), image_url: pl.image_url.clone(), subtitle: owner.clone() })
+    s.tab = .Playlists
+    s.playlists_error = ""
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == id { existing = .Some(j); break }
+    }
+    let existing_tab = existing is .Some(_)
+    let target: u64 = 0u64
+    match existing {
+        .Some(ti) => {
+            target = ti
+            s.active_tab = .Some(ti)
+            if owner.len() > 0 { s.tabs[ti].owner = owner.clone() }
+            if desc.len() > 0 { s.tabs[ti].description = desc.clone() }
+            if pl.track_count > 0 { s.tabs[ti].track_count = pl.track_count }
+            if pl.followers > 0 { s.tabs[ti].followers = pl.followers }
+            if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = pl.image_url.clone() }
+            if s.tabs[ti].snapshot_id.len() == 0 { s.tabs[ti].snapshot_id = pl.snapshot_id.clone() }
+        }
+        .None => {
+            let saved_sort = playlist_sort_for(s, id)
+            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true, sort: saved_sort, image_url: pl.image_url.clone(), snapshot_id: pl.snapshot_id.clone() })
+            target = s.tabs.len() - 1
+            s.active_tab = .Some(target)
+        }
+    }
+    s.pending_playlist_id = id
+    let had_tracks = s.tabs[target].tracks.len() > 0u64 || s.tabs[target].tracks_complete
+    let loaded_cache = try_load_cached_playlist(mut s, target)
+    if s.tabs[target].needs_refresh && !s.tabs[target].loading && !s.tabs[target].tracks_loading {
+        refresh_dirty_playlist_tab(mut s, target)
+    } else if existing_tab && (s.tabs[target].loading || s.tabs[target].tracks_loading) {
+        // Already loading tracks; the in-flight outcome will fill the tab.
+    } else if loaded_cache || had_tracks {
+        maybe_sync_playlist(mut s, target)
+    } else if s.user_token is .Some(tok) && tok.access_token.len() > 0u64 {
+        begin_tab_tracks_load(mut s, target, false)
+        request_playlist_snapshot(mut s, target)
+    } else {
+        begin_tab_tracks_load(mut s, target, true)
+    }
+    session_save(s)
+}
+
+/// Opens (or focuses) an album search result as a playlist-like track tab.
+priv fn open_album(mut s: State, album: spotify.Album) needs { SearchWorker } {
+    if album.id.len() == 0u64 { return }
+    record_recent_open(mut s, RecentOpen { kind: 2u8, id: album.id.clone(), name: album.name.clone(), uri: album.uri.clone(), image_url: album.image_url.clone(), subtitle: album.artists.clone() })
+    let tab_key = "album:${album.id}"
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == tab_key { existing = .Some(j); break }
+    }
+    let target = match existing {
+        .Some(ti) => {
+            s.active_tab = .Some(ti)
+            if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = album.image_url.clone() }
+            ti
+        }
+        .None => {
+            let saved_sort = playlist_sort_for(s, tab_key)
+            s.tabs.push(OpenTab {
+                kind: 1
+                key: tab_key.clone()
+                title: album.name.clone()
+                description: if album.release_date.len() > 0u64 { "Album - ${album.release_date}" } else { "Album" }
+                owner: album.artists.clone()
+                followers: 0
+                track_count: album.track_count
+                meta_loaded: true
+                loading: true
+                sort: saved_sort
+                image_url: album.image_url.clone()
+            })
+            let ti = s.tabs.len() - 1
+            s.active_tab = .Some(ti)
+            ti
+        }
+    }
+    s.tab = .Playlists
+    s.pending_playlist_id = tab_key.clone()
+    if s.tabs[target].tracks.len() == 0u64 {
+        s.tabs[target].loading = true
+        s.tabs[target].error = ""
+        let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
+        SearchWorker.fetch_album_tracks(s.config.to_credentials(), token, album.id, tab_key)
+    }
+}
+
+/// Opens (or focuses) an artist page tab: header, popular tracks, and albums/singles.
+priv fn open_artist(mut s: State, artist: spotify.Artist) needs { SearchWorker } {
+    if artist.id.len() == 0u64 { return }
+    record_recent_open(mut s, RecentOpen { kind: 3u8, id: artist.id.clone(), name: artist.name.clone(), uri: artist.uri.clone(), image_url: artist.image_url.clone(), subtitle: artist.genres.clone() })
+    let tab_key = "artist:${artist.id}"
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 2u8 && s.tabs[j].key == tab_key { existing = .Some(j); break }
+    }
+    let should_fetch = true
+    let target: u64 = 0u64
+    match existing {
+        .Some(ti) => {
+            target = ti
+            s.active_tab = .Some(ti)
+            if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = artist.image_url.clone() }
+            if s.tabs[ti].loading || (s.tabs[ti].tracks.len() > 0 && s.tabs[ti].albums.len() > 0) {
+                should_fetch = false
+            } else {
+                s.tabs[ti].loading = true
+                s.tabs[ti].error = ""
+            }
+        }
+        .None => {
+            s.tabs.push(OpenTab {
+                kind: 2
+                key: tab_key.clone()
+                title: artist.name.clone()
+                description: artist.genres.clone()
+                owner: ""
+                followers: artist.followers
+                track_count: 0
+                meta_loaded: true
+                loading: true
+                sort: 0u64
+                image_url: artist.image_url.clone()
+            })
+            target = s.tabs.len() - 1
+            s.active_tab = .Some(target)
+        }
+    }
+    s.tab = .Search
+    s.error = ""
+    if should_fetch {
+        s.pending_playlist_id = tab_key.clone()
+        let token = match s.user_token { .Some(t) => if t.access_token.len() > 0u64 { t.access_token.clone() } else { "" }, .None => "" }
+        SearchWorker.fetch_artist_page(s.config.to_credentials(), token, artist.id, tab_key, artist.name)
+    }
+}

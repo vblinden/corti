@@ -1,0 +1,819 @@
+/// Search results, open playlist/album/artist tabs, and history.
+namespace corti
+
+/// Two-thirds of the logical window width, used as the collapsed header-description cap.
+priv fn header_desc_max_width(s: State) -> f32 {
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 860.0 }
+    win_w * 2.0 / 3.0
+}
+
+/// True when this tab's header description is expanded to the full content width.
+priv fn header_desc_expanded(s: State, tab_key: str) -> bool {
+    s.header_desc_open_key.len() > 0u64 && s.header_desc_open_key == tab_key
+}
+
+/// Clickable playlist/album/artist header description: collapsed to at most 2/3 of the
+/// window width, expanded to the full content width with the complete text.
+priv fn draw_header_description(s: State, p: Palette, key: str, tab_key: str, text: str, text_style: ui.StyleId, mut v: ui.View<Msg>) {
+    let expanded = header_desc_expanded(s, tab_key)
+    let max_w = if expanded { 0.0 } else { header_desc_max_width(s) }
+    let hit_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 6.0
+    })
+    v.col(key, ui.Box { w: if expanded { .Fill } else { .Hug }, max_w, h: .Hug, style: hit_st }) { mut v =>
+        v.on_click(.ToggleHeaderDesc)
+        v.text_box("text", text, .Fill, .Hug, text_style)
+    }
+}
+
+/// The base view under the icon buttons (no open tab selected).
+priv fn draw_base_view(s: State, p: Palette, mut v: ui.View<Msg>) {
+    match s.tab {
+        .Search => draw_body(s, p, mut v)
+        .Playlists => draw_playlists_tab(s, p, mut v)
+        .History => draw_history_tab(s, p, mut v)
+        .Settings => {
+            draw_settings(s, p, mut v)
+        }
+    }
+}
+
+/// Artist page: header with image/name/followers/genres, popular tracks, albums and singles.
+priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
+    let t = s.tabs[tab_idx]
+    let playing = s.now.state is .Playing
+    let sel_key = "tab:2:${t.key}"
+    let cover_key = artist_tab_art_key(t.key)
+    let eyebrow_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.accent), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let sec_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
+    let genre_text = t.description.replace(", ", " - ")
+    let meta = ""
+    if genre_text.len() > 0u64 { meta.push(genre_text) }
+    if t.followers > 0u64 {
+        if meta.len() > 0u64 { meta.push(" - ") }
+        meta.push("${format_count(t.followers)} followers")
+    }
+    if meta.len() == 0u64 { meta.push("Artist") }
+    let album_rows: Vec<u64> = []
+    let single_rows: Vec<u64> = []
+    for k in 0..t.albums.len() {
+        if t.albums[k].album_type == "single" {
+            single_rows.push(k)
+        } else {
+            album_rows.push(k)
+        }
+    }
+    v.scroll("artistpage", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 10.0 } }) { mut v =>
+        v.row("ahead", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center, pad: ui.Insets { left: 26.0, right: 26.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+            cover_art("cover", cover_key, t.key, 104.0, s.art, t.image_url.len() > 0u64 && str_in(s.art_pending, cover_key), mut v)
+            v.col("atext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("eyebrow", "ARTIST", eyebrow_st)
+                v.text_box("name", truncate(t.title, 90), .Fill, .Fixed(38.0), name_st)
+                draw_header_description(s, p, "meta", t.key, meta, meta_st, mut v)
+            }
+            v.col("aright", ui.Box { w: .Hug, h: .Fixed(104.0), align: .End, justify: .Start }) { mut v =>
+                flat_button_sm(p, "artistradiobtn", "Start artist radio", Msg.ArtistRadio(tab_idx), false, mut v)
+            }
+        }
+        if t.tracks.len() > 0u64 {
+            v.row("sect_pop", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 6.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("label", "POPULAR", sec_st)
+                v.text("count", if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }, count_st)
+            }
+            v.col("poplist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                let queue_matches = s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue.len() == t.tracks.len()
+                for i in 0..t.tracks.len() {
+                    let tr = t.tracks[i]
+                    let current = if queue_matches { i == s.queue_index } else { s.now.uri.len() > 0u64 && s.now.uri == tr.uri }
+                    let selected = s.selected_track_key == sel_key && s.selected_track_index == i
+                    draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, i), mut v)
+                }
+            }
+        }
+        if album_rows.len() > 0u64 {
+            v.row("sect_alb", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 6.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("label", "ALBUMS", sec_st)
+                v.text("count", if album_rows.len() == 1u64 { "1 album" } else { "${album_rows.len()} albums" }, count_st)
+            }
+            v.col("alblist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                for k in album_rows {
+                    let al = t.albums[k]
+                    let akey = album_art_key(al)
+                    let year = release_year(al.release_date)
+                    let ameta = if year.len() > 0u64 { "${year} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
+                    let label = if al.album_type == "compilation" { "Compilation" } else { "Album" }
+                    v.row("alb${k}", ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabAlbum(tab_idx, k))
+                        cover_art("art", akey, al.id, 46.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), title_st)
+                            v.text_box("meta", truncate(ameta, 120), .Fill, .Fixed(17.0), row_meta_st)
+                        }
+                        v.text_box("type", label, .Fixed(86.0), .Fixed(18.0), type_st)
+                    }
+                }
+            }
+        }
+        if single_rows.len() > 0u64 {
+            v.row("sect_sng", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 6.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("label", "SINGLES & EPS", sec_st)
+                v.text("count", if single_rows.len() == 1u64 { "1 release" } else { "${single_rows.len()} releases" }, count_st)
+            }
+            v.col("snglist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+                for k in single_rows {
+                    let al = t.albums[k]
+                    let akey = album_art_key(al)
+                    let year = release_year(al.release_date)
+                    let ameta = if year.len() > 0u64 { "${year} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
+                    let label = if al.track_count > 3u64 { "EP" } else { "Single" }
+                    v.row("sng${k}", ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabAlbum(tab_idx, k))
+                        cover_art("art", akey, al.id, 46.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), title_st)
+                            v.text_box("meta", truncate(ameta, 120), .Fill, .Fixed(17.0), row_meta_st)
+                        }
+                        v.text_box("type", label, .Fixed(86.0), .Fixed(18.0), type_st)
+                    }
+                }
+            }
+        }
+        if t.tracks.len() == 0u64 && t.albums.len() == 0u64 {
+            v.col("aempty", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 20.0, bottom: 20.0 } }) { mut v =>
+                v.text("msg", "No tracks or albums found for this artist.", meta_st)
+            }
+        }
+    }
+}
+
+/// Content of one open titlebar tab: search results or playlist tracks.
+priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
+    let t = s.tabs[tab_idx]
+    if t.loading {
+        let msg = if t.kind == 1u8 { "Loading tracks…" } else if t.kind == 2u8 { "Loading artist…" } else { "Searching Spotify…" }
+        v.col("tabload", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            v.decorative()
+            lucide_loader(p.accent, 20.0, "spin", mut v)
+            v.text("msg", msg, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
+        }
+        return
+    }
+    if (t.kind == 1u8 || t.kind == 2u8) && t.error.len() > 0 {
+        v.col("taberr", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0 } }) { mut v =>
+            v.text("msg", t.error, v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.danger) }))
+        }
+        return
+    }
+    if t.kind == 2u8 {
+        draw_artist_tab(s, p, tab_idx, mut v)
+        return
+    }
+    if t.kind == 1u8 {
+        let owner_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
+        let desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.text.with_alpha(0.86)) })
+        let italic_face = if s.italic_face_ready { FACE_ITALIC } else { ui.FACE_REGULAR }
+        let no_desc_st = v.style(ui.Style { font: ui.Font.sized(12.5, italic_face), color: .Some(p.subtle) })
+        let stat_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+        let track_n = if t.track_count > 0 { t.track_count } else { t.tracks.len() }
+        let track_label = if track_n == 1u64 { "1 track" } else { "${track_n} tracks" }
+        let stats = if t.followers > 0 { "${track_label} - ${t.followers} followers" } else { track_label }
+        v.row("plmeta", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start, pad: ui.Insets { left: 26.0, right: 26.0, top: 10.0, bottom: 10.0 } }) { mut v =>
+            if t.key == spotify.LIKED_PLAYLIST_ID {
+                liked_songs_cover(p, "plcover", 46.0, mut v)
+            } else if t.key.starts_with("for-you:") {
+                match find_for_you_mix(s, t.key) {
+                    .Some(mix) => for_you_cover(mix, "plcover", 46.0, mut v),
+                    .None => playlist_badge(p, 46.0, true, "plcover", mut v),
+                }
+            } else if t.key.starts_with("radio:") {
+                radio_cover(t.key, "plcover", 46.0, mut v)
+            } else if t.key.starts_with("album:") && t.image_url.len() > 0u64 && t.key.len() > 6u64 {
+                let aid = t.key[6..].clone()
+                let akey = "spotify:album:${aid}"
+                cover_art("plcover", akey, aid, 46.0, s.art, str_in(s.art_pending, akey), mut v)
+            } else if !is_local_tab_key(t.key) && !t.key.starts_with("album:") && !t.key.starts_with("artist:") {
+                let header_pl = spotify.Playlist { id: t.key.clone(), name: t.title.clone(), uri: "spotify:playlist:${t.key}", image_url: t.image_url.clone() }
+                draw_playlist_tile(s, p, header_pl, "plcover", 46.0, true, mut v)
+            } else {
+                playlist_badge(p, 46.0, true, "plcover", mut v)
+            }
+            v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                let desc = clean_playlist_description(t.description).replace("\n", " ").trim()
+                if desc.len() > 0 {
+                    draw_header_description(s, p, "desc", t.key, desc, desc_st, mut v)
+                } else {
+                    v.text_box("desc", "No description", .Fill, .Fixed(18.0), no_desc_st)
+                }
+                if t.owner.len() > 0 {
+                    v.text_box("author", truncate("by ${t.owner}", 100), .Fill, .Fixed(18.0), owner_st)
+                }
+                v.text_box("stats", truncate(stats, 80), .Fill, .Fixed(17.0), stat_st)
+            }
+        }
+    }
+    if t.tracks.len() == 0 && t.playlists.len() == 0 && t.albums.len() == 0 && t.artists.len() == 0 {
+        draw_tab_gate(p, "tabempty", Msg.CloseTab(tab_idx), "No tracks", "This tab has no playable tracks.", "Close tab", mut v)
+        return
+    }
+    let playing = s.now.state is .Playing
+    let shown_tracks: Vec<spotify.Track> = if t.kind == 1u8 { [] } else { sorted_tracks(clone_tracks(t.tracks), t.sort) }
+    let search_order: Vec<SearchHit> = if t.kind == 0u8 {
+        let expected = t.tracks.len() + t.playlists.len() + t.albums.len() + t.artists.len()
+        if expected > 0u64 && t.search_hits.len() == expected {
+            t.search_hits.clone()
+        } else {
+            rank_search_results(t.key, clone_tracks(t.tracks), clone_playlists(t.playlists), clone_albums(t.albums), clone_artists(t.artists))
+        }
+    } else { [] }
+    let sel_key = "tab:${t.kind}:${t.key}"
+    let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let filtering = t.kind == 1u8 && t.filter.trim().len() > 0u64
+    let visible_n = if filtering { s.tabs[tab_idx].filtered_cache.len() } else { t.tracks.len() }
+    let active_filter = if s.search_filter <= 3u8 { s.search_filter } else { 0u8 }
+    let filter_count = if active_filter == 0u8 {
+        t.tracks.len()
+    } else if active_filter == 1u8 {
+        t.playlists.len()
+    } else if active_filter == 2u8 {
+        t.albums.len()
+    } else {
+        t.artists.len()
+    }
+    let head_label = if t.kind == 1u8 { "TRACKS" } else { "SEARCH RESULTS" }
+    let head_count = if t.kind == 1u8 {
+        if filtering {
+            if t.tracks_loading && t.track_count > t.tracks.len() {
+                "${visible_n} of ${t.tracks.len()} loaded"
+            } else {
+                "${visible_n} of ${t.tracks.len()} tracks"
+            }
+        } else if t.tracks_loading && t.track_count > t.tracks.len() {
+            "${t.tracks.len()} of ${t.track_count} tracks"
+        } else if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }
+    } else if active_filter == 0u8 {
+        if filter_count == 1u64 { "1 song" } else { "${filter_count} songs" }
+    } else if active_filter == 1u8 {
+        if filter_count == 1u64 { "1 playlist" } else { "${filter_count} playlists" }
+    } else if active_filter == 2u8 {
+        if filter_count == 1u64 { "1 album" } else { "${filter_count} albums" }
+    } else if filter_count == 1u64 { "1 artist" } else { "${filter_count} artists" }
+    let sort_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
+    let sort_tx = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let filter_box_st = v.style(ui.Style { bg: .Some(p.inset), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 7.0, pad: ui.Insets.xy(9.0, 1.0) })
+    let filter_tx_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(p.text), caret_ink: .Some(p.accent), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 6.0 } })
+    let pl_row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let pl_title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let pl_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let pl_type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
+    v.row("tabhead", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("label", head_label, lab_st)
+        v.row("headright", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if t.kind == 0u8 && s.searching && t.key == s.pending_query {
+                v.row("searchspin", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.accent, 14.0, "spin", mut v)
+                }
+            }
+            if t.tracks_loading {
+                v.row("loadspin", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.subtle, 13.0, "s", mut v)
+                }
+            }
+            if t.kind == 1u8 {
+                v.row("filterbox", ui.Box { w: .Fixed(190.0), h: .Fixed(28.0), style: filter_box_st }) { mut v =>
+                    v.field("filter", "Filter songs…", t.filter, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style: filter_tx_st }, { move text => .TabFilterChanged(tab_idx, move text) })
+                }
+            }
+            v.text("count", head_count, count_st)
+            if t.kind == 1u8 {
+                v.stack("sortbtn", ui.Box { w: .Hug, h: .Fixed(28.0) }) { mut v =>
+                    v.button_box("hit", "Sort playlist", .Fill, .Fill, sort_st, Msg.ToggleSortMenu)
+                    v.row("vis", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 9.0, right: 7.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.decorative()
+                        lucide_arrow_up_down(p.muted, 14.0, "i", mut v)
+                        v.text("label", sort_mode_label(t.sort), sort_tx)
+                        lucide_chevron_down(p.muted, 13.0, "chev", mut v)
+                    }
+                }
+            }
+        }
+    }
+    if t.kind == 0u8 {
+        search_filter_pills(p, active_filter, mut v)
+    }
+    if t.kind == 1u8 {
+        let total = if filtering { s.tabs[tab_idx].filtered_cache.len() } else { t.tracks.len() }
+        if total == 0u64 && filtering {
+            let none_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+            let hint_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+            v.col("nofilter", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+                v.text("msg", "No songs match \"${truncate(t.filter.trim(), 40)}\"", none_st)
+                v.text("hint", "Try a different title, artist or album.", hint_st)
+            }
+        } else {
+        let fallback_end = if total < 20u64 { total } else { 20u64 }
+        let at = match t.vlist {
+            .Some(vl) => vl.shown(),
+            .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
+        }
+        let cache_ready = t.sort != 0u64 && s.tabs[tab_idx].sorted_cache.len() == t.tracks.len()
+        let queue_matches = s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue_playlist_filter == t.filter && s.queue.len() == total
+        v.stack("results", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.list("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
+                for i in at.first..at.end {
+                    if i >= total { break }
+                    let tr = if filtering { s.tabs[tab_idx].filtered_cache[i] } else if t.sort == 0u64 || !cache_ready { t.tracks[i] } else { s.tabs[tab_idx].sorted_cache[i] }
+                    let current = if queue_matches { i == s.queue_index } else { s.now.uri.len() > 0 && s.now.uri == tr.uri }
+                    let selected = s.selected_track_key == sel_key && s.selected_track_index == i
+                    draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, i), mut v)
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
+                .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollTrackList(dy, e.rect.h)),
+                _ => ui.Reply.Pass,
+            })
+            draw_track_scrollbar(s, p, tab_idx, mut v)
+        }
+        }
+    } else {
+        let shown_hits: Vec<SearchHit> = []
+        for hit in search_order {
+            if hit.kind == active_filter { shown_hits.push(hit) }
+        }
+        if shown_hits.len() == 0u64 {
+            let empty_title = if active_filter == 0u8 {
+                "No songs found"
+            } else if active_filter == 1u8 {
+                "No playlists found"
+            } else if active_filter == 2u8 {
+                "No albums found"
+            } else {
+                "No artists found"
+            }
+            let empty_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+            let empty_hint_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+            v.col("filterempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+                v.text("msg", empty_title, empty_st)
+                v.text("hint", "Try another category or start a new search.", empty_hint_st)
+            }
+        } else {
+        v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+            for hi in 0..shown_hits.len() {
+                let hit = shown_hits[hi]
+                if hit.kind == 0u8 {
+                    if hit.index < shown_tracks.len() {
+                        let tr = shown_tracks[hit.index]
+                        let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                        let selected = s.selected_track_key == sel_key && s.selected_track_index == hit.index
+                        draw_track_row(p, hit.index, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickTabTrack(tab_idx, hit.index), mut v)
+                    }
+                } else if hit.kind == 1u8 && hit.index < t.playlists.len() {
+                    let pl = t.playlists[hit.index]
+                    let meta = if pl.owner.len() > 0 { "${pl.track_count} tracks - ${pl.owner}" } else { "${pl.track_count} tracks" }
+                    v.row_ix(1000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabPlaylist(tab_idx, hit.index))
+                        draw_playlist_tile(s, p, pl, "ic", 46.0, false, mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), pl_title_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
+                        }
+                        v.text_box("type", "Playlist", .Fixed(60.0), .Fixed(18.0), pl_type_st)
+                    }
+                } else if hit.kind == 2u8 && hit.index < t.albums.len() {
+                    let al = t.albums[hit.index]
+                    let akey = album_art_key(al)
+                    let meta = if al.artists.len() > 0u64 { "${al.artists} - ${al.track_count} tracks" } else { "${al.track_count} tracks" }
+                    v.row_ix(2000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabAlbum(tab_idx, hit.index))
+                        cover_art("art", akey, al.id, 46.0, s.art, al.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(al.name, 90), .Fill, .Fixed(21.0), pl_title_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), pl_meta_st)
+                        }
+                        v.text_box("type", "Album", .Fixed(60.0), .Fixed(18.0), pl_type_st)
+                    }
+                } else if hit.kind == 3u8 && hit.index < t.artists.len() {
+                    let ar = t.artists[hit.index]
+                    let rkey = artist_art_key(ar)
+                    v.row_ix(3000u64 + hit.index, ui.Box { style: pl_row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(move Msg.OpenTabArtist(tab_idx, hit.index))
+                        cover_art("art", rkey, ar.id, 46.0, s.art, ar.image_url.len() > 0u64 && str_in(s.art_pending, rkey), mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(ar.name, 90), .Fill, .Fixed(21.0), pl_title_st)
+                            v.text_box("meta", "Artist", .Fill, .Fixed(17.0), pl_meta_st)
+                        }
+                        v.text_box("type", "Artist", .Fixed(60.0), .Fixed(18.0), pl_type_st)
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+/// Search-result category pills: Songs (default), Playlists, Albums, Artists.
+priv fn search_filter_pills(p: Palette, selected: u8, mut v: ui.View<Msg>) {
+    v.row("searchfilters", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 22.0, right: 26.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+        library_tab_pill(p, "sf_songs", "Songs", selected == 0u8, Msg.SetSearchFilter(0u8), mut v)
+        library_tab_pill(p, "sf_playlists", "Playlists", selected == 1u8, Msg.SetSearchFilter(1u8), mut v)
+        library_tab_pill(p, "sf_albums", "Albums", selected == 2u8, Msg.SetSearchFilter(2u8), mut v)
+        library_tab_pill(p, "sf_artists", "Artists", selected == 3u8, Msg.SetSearchFilter(3u8), mut v)
+    }
+}
+
+/// Thin custom scrollbar for the virtualized playlist track list.
+priv fn draw_track_scrollbar(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
+    if tab_idx >= s.tabs.len() { return }
+    let count = if s.tabs[tab_idx].filter.trim().len() > 0u64 { s.tabs[tab_idx].filtered_cache.len() } else { s.tabs[tab_idx].tracks.len() }
+    let offset_pts = match s.tabs[tab_idx].vlist {
+        .Some(vl) => ui.engine.points(vl.offset()),
+        .None => 0.0,
+    }
+    draw_scrollbar_ui(s, p, count, offset_pts, mut v)
+}
+
+priv fn draw_history_scrollbar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let count = s.history.len()
+    let offset_pts = match s.history_vlist {
+        .Some(vl) => ui.engine.points(vl.offset()),
+        .None => 0.0,
+    }
+    draw_scrollbar_ui(s, p, count, offset_pts, mut v)
+}
+
+/// Shared slim scrollbar for virtualized track lists (playlist tabs and History).
+priv fn draw_scrollbar_ui(s: State, p: Palette, count: u64, offset_pts: f32, mut v: ui.View<Msg>) {
+    if count == 0u64 { return }
+    let view_h = track_list_view_h(s)
+    let content_h = count.to_f32() * 62.0
+    if content_h <= view_h + 1.0 { return }
+    let max_off = content_h - view_h
+    let ratio = if max_off > 0.0 { offset_pts / max_off } else { 0.0 }
+    let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    let raw_thumb = view_h * view_h / content_h
+    let thumb_h = if raw_thumb < 28.0 { 28.0 } else { raw_thumb }
+    let travel = view_h - thumb_h
+    let thumb_y = if travel > 0.0 { r * travel } else { 0.0 }
+    let track_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule })
+    let thumb_st = v.style(ui.Style { bg: .Some(p.subtle), corners: .Capsule })
+    v.col("scrollarea", ui.Box { w: .Fill, h: .Fill, align: .End, pad: ui.Insets { left: 0.0, right: 2.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        v.stack("bar", ui.Box { w: .Fixed(10.0), h: .Fill }) { mut v =>
+            v.col("rail", ui.Box { w: .Fill, h: .Fill, align: .End }) { mut v =>
+                v.rect("track", ui.Box { w: .Fixed(6.0), h: .Fill, style: track_st })
+            }
+            v.col("thumbpos", ui.Box { w: .Fill, h: .Fill, align: .End, gap: 0.0 }) { mut v =>
+                v.spacer("top", .Fill, .Fixed(thumb_y))
+                v.rect("thumb", ui.Box { w: .Fixed(6.0), h: .Fixed(thumb_h), style: thumb_st })
+            }
+        }
+        let dragging = s.scrollbar_dragging
+        let grab_off = s.scrollbar_grab_offset
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel), |move e| match e.kind {
+            .Down { .. } => {
+                let bar_h = e.rect.h
+                let actual_thumb = bar_h * bar_h / content_h
+                let actual_thumb_h = if actual_thumb < 28.0 { 28.0 } else { actual_thumb }
+                let travel_actual = bar_h - actual_thumb_h
+                let local_y = e.y
+                let on_thumb = local_y >= thumb_y && local_y <= thumb_y + thumb_h
+                let grab = if on_thumb && thumb_h > 0.0 {
+                    ((local_y - thumb_y) / thumb_h) * actual_thumb_h
+                } else {
+                    actual_thumb_h * 0.5
+                }
+                let raw = if travel_actual > 0.0 { (local_y - grab) / travel_actual } else { 0.0 }
+                let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                ui.Reply.Send(Msg.ScrollbarGrab(clamped, bar_h, grab))
+            }
+            .Move { .. } => {
+                if dragging {
+                    let bar_h = e.rect.h
+                    let actual_thumb = bar_h * bar_h / content_h
+                    let actual_thumb_h = if actual_thumb < 28.0 { 28.0 } else { actual_thumb }
+                    let travel_actual = bar_h - actual_thumb_h
+                    let local_y = e.y
+                    let raw = if travel_actual > 0.0 { (local_y - grab_off) / travel_actual } else { 0.0 }
+                    let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+                    ui.Reply.Send(Msg.ScrollbarMove(clamped, bar_h))
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            .Up { .. } | .Cancel => {
+                if dragging { ui.Reply.Send(Msg.ScrollbarRelease) } else { ui.Reply.Pass }
+            }
+            _ => ui.Reply.Pass,
+        })
+    }
+}
+
+/// Playlist sort dropdown overlay (anchored top-right below the track-list header).
+priv fn draw_sort_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let active_sort = match s.active_tab {
+        .Some(ti) => if ti < s.tabs.len() && s.tabs[ti].kind == 1u8 { s.tabs[ti].sort } else { 0u64 },
+        .None => 0u64
+    }
+    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 10.0, pad: ui.Insets.all(6.0), overlay: true, blocks_input: true })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero() })
+    let sel_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.elevated), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero() })
+    let row_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let sel_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 8.0, right: 8.0, top: 2.0, bottom: 2.0 } })
+    v.stack("sortmenu", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseSortMenu)
+        v.decorative()
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 0.0, right: 18.0, top: 92.0, bottom: 0.0 } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(232.0), h: .Hug, style: card_st, gap: 1.0 }) { mut v =>
+                v.text("title", "SORT PLAYLIST", head_st)
+                for m in 0..11u64 {
+                    let selected = m == active_sort
+                    let rs = if selected { sel_st } else { row_st }
+                    let ts = if selected { sel_tx } else { row_tx }
+                    v.row_ix(1000u64 + m, ui.Box { w: .Fill, h: .Fixed(25.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 7.0, right: 8.0, top: 0.0, bottom: 0.0 }, style: rs }) { mut v =>
+                        v.on_click(move Msg.SetTabSort(m))
+                        if selected {
+                            lucide_circle_check(p.accent, 14.0, "chk", mut v)
+                        } else {
+                            v.row("sp", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0) }) { mut v =>
+                                v.decorative()
+                            }
+                        }
+                        v.text_box("label", sort_mode_label(m), .Fill, .Fixed(17.0), ts)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_ready(p: Palette, mut v: ui.View<Msg>) {
+    let h_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Capsule
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let chip_tx = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(p.muted) })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        corners: .Rounded
+        radius: 14.0
+        border_w: 1.0
+        border: .Some(p.line)
+    })
+    v.col("ready", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 12.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+        v.stack("badge", ui.Box { w: .Fixed(72.0), h: .Fixed(72.0) }) { mut v =>
+            v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
+            v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                lucide_playlist(p.muted, 30.0, "i", mut v)
+            }
+        }
+        v.text("hint", "You're in", h_st)
+        let mod_k = mod_key_label()
+        v.text("sub", "Open the command palette with ${mod_k}K to search songs, artists, playlists and Liked Songs.", b_st)
+        v.row("tips", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("tip1", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+                v.text("t", "${mod_k}K  Search Spotify", chip_tx)
+            }
+            v.row("tip2", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+                v.text("t", "Click a track to play", chip_tx)
+            }
+        }
+    }
+}
+
+priv fn draw_failed(message: str, p: Palette, mut v: ui.View<Msg>) {
+    let card_st = card_style(p, mut v)
+    let h_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let badge_st = v.style(ui.Style { bg: .Some(p.danger_soft), corners: .Capsule })
+    v.col("failed", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 18.0 } }) { mut v =>
+        v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 580.0, gap: 10.0 }) { mut v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                v.stack("badge", ui.Box { w: .Fixed(38.0), h: .Fixed(38.0) }) { mut v =>
+                    v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
+                    v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        lucide_alert(p.danger, 18.0, "i", mut v)
+                    }
+                }
+                v.text("h", "Search failed", h_st)
+            }
+            v.text("msg", message, b_st)
+            v.text("hint", "Check your Client ID and Client Secret in ~/.config/corti/config, then try again.", b_st)
+        }
+    }
+}
+
+priv fn draw_results(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if s.tracks.len() == 0 {
+        draw_no_results(s, p, mut v)
+        return
+    }
+    let playing = s.now.state is .Playing
+    let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 2.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+    let count_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let active_filter = if s.search_filter <= 3u8 { s.search_filter } else { 0u8 }
+    let head_count = if active_filter == 0u8 {
+        if s.tracks.len() == 1u64 { "1 song" } else { "${s.tracks.len()} songs" }
+    } else if active_filter == 1u8 {
+        "0 playlists"
+    } else if active_filter == 2u8 {
+        "0 albums"
+    } else {
+        "0 artists"
+    }
+    v.row("resultshead", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 }
+        align: .Center
+        justify: .SpaceBetween
+    }) { mut v =>
+        v.text("label", "SEARCH RESULTS", lab_st)
+        v.text("count", head_count, count_st)
+    }
+    search_filter_pills(p, active_filter, mut v)
+    if active_filter != 0u8 {
+        let empty_title = if active_filter == 1u8 {
+            "No playlists found"
+        } else if active_filter == 2u8 {
+            "No albums found"
+        } else {
+            "No artists found"
+        }
+        let empty_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+        let empty_hint_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+        v.col("filterempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+            v.text("msg", empty_title, empty_st)
+            v.text("hint", "Switch back to Songs to see the matching tracks.", empty_hint_st)
+        }
+        return
+    }
+    v.scroll("results", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+        for i in 0..s.tracks.len() {
+            let tr = s.tracks[i]
+            let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+            let selected = s.selected_track_key == "search-base" && s.selected_track_index == i
+            draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickBaseTrack(i), mut v)
+        }
+    }
+}
+
+priv fn draw_track_row(p: Palette, index: u64, tr: spotify.Track, current: bool, selected: bool, playing: bool, art: Map<str, ui.ImageId>, art_loading: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let row_st = if current {
+        v.style(ui.Style {
+            bg: .Some(p.elevated)
+            hover_bg: .Some(p.elevated)
+            pressed_bg: .Some(p.pressed)
+            corners: .Rounded
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 7.0)
+        })
+    } else if selected {
+        v.style(ui.Style {
+            bg: .Some(p.pressed)
+            hover_bg: .Some(p.pressed)
+            pressed_bg: .Some(p.pressed)
+            corners: .Rounded
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 7.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.hover)
+            pressed_bg: .Some(p.pressed)
+            corners: .Rounded
+            radius: 8.0
+            pad: ui.Insets.xy(10.0, 7.0)
+        })
+    }
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(if current { p.accent } else { p.text }) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let dur_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
+    let meta = "${tr.artists} - ${tr.album}"
+    let more_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 6.0, pad: ui.Insets.zero() })
+    let menu_tr_right = clone_track(tr)
+    let menu_tr_button = clone_track(tr)
+    v.row_ix(index, ui.Box { w: .Fill, h: .Fixed(62.0) }) { mut v =>
+        v.stack("hit", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("content", ui.Box { style: row_st, w: .Fill, h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                v.on_click(move msg)
+                cover_art("art", tr.uri, tr.id, 46.0, art, art_loading, mut v)
+                v.col("texts", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("title", truncate(tr.name, 120), .Fill, .Fixed(21.0), title_st)
+                    v.text_box("meta", truncate(meta, 160), .Fill, .Fixed(17.0), meta_st)
+                }
+                if current {
+                    v.row("eq", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        if playing {
+                            lucide_volume(p.accent, 14.0, false, "i", mut v)
+                        } else {
+                            lucide_play(p.accent, 14.0, "i", mut v)
+                        }
+                    }
+                }
+                v.stack("more", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+                    v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: more_st }) { mut v =>
+                        v.decorative()
+                        lucide_more(p.subtle, 17.0, "dots", mut v)
+                    }
+                    v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+                        .Down { button, .. } => if button is .Left {
+                            ui.Reply.Send(Msg.OpenTrackMenuAt(clone_track(menu_tr_button), e.rect.x + e.x, e.rect.y + e.y))
+                        } else { ui.Reply.Pass },
+                        _ => ui.Reply.Pass,
+                    })
+                }
+                v.text_box("dur", format_duration(tr.duration_ms / 1000), .Fixed(42.0), .Fixed(18.0), dur_st)
+            }
+            v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+                .Down { button, .. } => if button is .Right {
+                    ui.Reply.Send(Msg.OpenTrackMenuAt(clone_track(menu_tr_right), e.rect.x + e.x, e.rect.y + e.y))
+                } else { ui.Reply.Pass },
+                _ => ui.Reply.Pass,
+            })
+        }
+    }
+}
+
+priv fn draw_no_results(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let badge_st = v.style(ui.Style { bg: .Some(p.surface), corners: .Capsule, border_w: 1.0, border: .Some(p.line) })
+    v.col("noresults", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+        v.stack("badge", ui.Box { w: .Fixed(58.0), h: .Fixed(58.0) }) { mut v =>
+            v.rect("bg", ui.Box { w: .Fill, h: .Fill, style: badge_st })
+            v.row("gl", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                lucide_search(p.subtle, 24.0, "i", mut v)
+            }
+        }
+        v.text("hint", "No tracks found for \"${truncate(s.query.trim(), 40)}\"", st)
+        v.text("sub", "Try another spelling, or search for the artist instead.", sub_st)
+    }
+}
+
+/// History tab: recently played tracks (newest first), persisted across launches.
+priv fn draw_history_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if !s.config.is_complete() || !(s.account is .Ready) {
+        draw_tab_gate(p, "histgate", Msg.TabSearch, "Finish setup first", "Corti needs its Spotify keys and Soloist connected before you can play tracks. Finish those steps on the Search tab.", "Go to Search", mut v)
+        return
+    }
+    if s.history.len() == 0 {
+        draw_tab_gate(p, "histempty", Msg.TabSearch, "Nothing played yet", "Tracks you play will show up here, newest first.", "Find something to play", mut v)
+        return
+    }
+    let lab_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(p.subtle) })
+    let playing = s.now.state is .Playing
+    v.row("histhead", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 10.0 } }) { mut v =>
+        v.text("label", "RECENTLY PLAYED", lab_st)
+        v.text("count", "${s.history.len()} tracks", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) }))
+    }
+    let total = s.history.len()
+    let fallback_end = if total < 20u64 { total } else { 20u64 }
+    let at = match s.history_vlist {
+        .Some(vl) => vl.shown(),
+        .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
+    }
+    v.stack("histresults", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.list("histlist", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
+            for i in at.first..at.end {
+                if i >= total { break }
+                let h = s.history[i]
+                let tr = spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() }
+                let current = s.now.uri.len() > 0 && s.now.uri == tr.uri
+                let selected = s.selected_track_key == "history" && s.selected_track_index == i
+                draw_track_row(p, i, tr, current, selected, playing, s.art, str_in(s.art_pending, tr.uri), move Msg.ClickHistoryTrack(i), mut v)
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move e| match e.kind {
+            .Wheel { dy, .. } => ui.Reply.Send(Msg.ScrollHistoryList(dy, e.rect.h)),
+            _ => ui.Reply.Pass,
+        })
+        draw_history_scrollbar(s, p, mut v)
+    }
+}

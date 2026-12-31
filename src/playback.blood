@@ -1,0 +1,374 @@
+/// Queue playback, player snapshots, media keys, and Spotify Connect devices.
+namespace corti
+
+/// Pulls a player snapshot into `s`. Without credentials the setup card stays; while the Spotify
+/// account is not ready the sign-in card stays on screen; once it becomes ready the app returns to
+/// the catalogue (or its last results).
+fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env, std.sys.Fs } {
+    s.account = snap.account
+    s.account_error = snap.error
+    let prev = s.now.clone()
+    let keep_paused_restore = s.restore_paused_ready && prev.uri.len() > 0u64
+    let keep_restored = keep_paused_restore || (s.restore_volume_pending && snap.now.uri.len() == 0 && snap.now.name.len() == 0 && prev.uri.len() > 0)
+    s.now = snap.now
+    if keep_restored {
+        s.now = prev.clone()
+        if keep_paused_restore {
+            // Before the user resumes after a relaunch, keep the saved paused row and position
+            // even if Soloist restored its own Spotify session at 0:00.
+            s.now.state = .Paused
+            s.now.position_ms = s.restore_position_ms
+        }
+        if s.restore_volume_pending { s.now.volume = s.restore_volume }
+    }
+    // Between a click and Soloist's event the engine reports the new URI with no metadata
+    // yet (or a track event without duration): never let the now-playing row or its
+    // progress line collapse. Same URI keeps the previous reading; a track we searched for
+    // fills from the result list; otherwise the row still renders (progress at 0:00).
+    if s.now.uri.len() > 0 && s.now.uri == prev.uri && s.now.name.len() == 0 && prev.name.len() > 0 {
+        s.now.name = prev.name
+        s.now.artist = prev.artist
+        s.now.album = prev.album
+        if s.now.duration_ms == 0u64 { s.now.duration_ms = prev.duration_ms }
+        if s.restore_volume_pending { s.now.volume = s.restore_volume }
+    }
+    if s.now.uri.len() > 0 && s.now.uri == prev.uri && s.now.art_url.len() == 0 && prev.art_url.len() > 0 {
+        s.now.art_url = prev.art_url.clone()
+    }
+    if (s.now.uri.len() > 0 || s.now.name.len() > 0) && (s.now.name.len() == 0 || s.now.artist.len() == 0 || s.now.duration_ms == 0u64) {
+        for t in s.tracks {
+            if t.uri == s.now.uri {
+                if s.now.name.len() == 0 { s.now.name = t.name.clone() }
+                if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
+                if s.now.album.len() == 0 { s.now.album = t.album.clone() }
+                if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                if s.now.art_url.len() == 0 && t.art_url.len() > 0 { s.now.art_url = t.art_url.clone() }
+                break
+            }
+        }
+        for tab in s.tabs {
+            for t in tab.tracks {
+                if t.uri == s.now.uri {
+                    if s.now.name.len() == 0 { s.now.name = t.name.clone() }
+                    if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
+                    if s.now.album.len() == 0 { s.now.album = t.album.clone() }
+                    if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                    if s.now.art_url.len() == 0 && t.art_url.len() > 0 { s.now.art_url = t.art_url.clone() }
+                }
+            }
+        }
+        for t in s.queue {
+            if t.uri == s.now.uri {
+                if s.now.name.len() == 0 { s.now.name = t.name.clone() }
+                if s.now.artist.len() == 0 { s.now.artist = t.artists.clone() }
+                if s.now.album.len() == 0 { s.now.album = t.album.clone() }
+                if s.now.duration_ms == 0u64 { s.now.duration_ms = t.duration_ms }
+                if s.now.art_url.len() == 0 && t.art_url.len() > 0 { s.now.art_url = t.art_url.clone() }
+                break
+            }
+        }
+    }
+    if s.now.uri.len() > 0 {
+        let matched_queue_pos = s.now.queue_active && s.now.queue_pos < s.queue.len() && s.queue[s.now.queue_pos].uri == s.now.uri
+        if matched_queue_pos {
+            s.queue_index = s.now.queue_pos
+        } else if !(s.queue_index < s.queue.len() && s.queue[s.queue_index].uri == s.now.uri) {
+            for j in 0..s.queue.len() {
+                if s.queue[j].uri == s.now.uri { s.queue_index = j; break }
+            }
+        }
+    }
+    if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
+        s.queue = []
+        s.queue_index = 0
+        cancel_queue_radios(mut s)
+    }
+    record_history(mut s)
+    s.soloist_version = snap.soloist_version
+    s.soloist_expiry_days = snap.soloist_expiry_days
+    s.soloist_key_saved = snap.soloist_key_saved
+    if s.soloist_version.len() > 0 { s.soloist_found = true }
+    if !s.config.is_complete() {
+        s.phase = .Welcome
+        return
+    }
+    if s.account is .Ready {
+        if s.phase is .SignIn || s.phase is .Welcome || s.phase is .Loading { s.phase = if s.tracks.len() == 0 { .Ready } else { .Results } }
+    } else if s.account is .Connecting {
+        s.phase = .Loading
+    } else {
+        s.phase = .SignIn
+    }
+}
+
+priv fn refresh_from_player(mut s: State) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    // Demo mode never touches the real engine. Without credentials there is nothing to sign in
+    // to: stay on the setup card and never start the engine either.
+    if s.demo { return }
+    if !s.config.is_complete() {
+        s.phase = Phase.Welcome
+        return
+    }
+    let snap = player.Player.snapshot() catch {
+        err => { set_account_error(mut s, err.message); return }
+    }
+    apply_snapshot(mut s, snap)
+    // Automatically refresh a Soloist build before its 90-day expiry.
+    if !s.demo && !s.soloist_downloading && !s.soloist_auto_attempted && s.soloist_expiry_days > 0u64 && s.soloist_expiry_days <= SOLOIST_AUTO_UPDATE_DAYS {
+        s.soloist_auto_pending = true
+    }
+    maybe_fetch_now_art(mut s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Updates (GitHub releases)
+// ---------------------------------------------------------------------------------------------
+
+/// Name Corti's own Soloist device advertises in Spotify Connect.
+priv fn local_device_name(s: State) -> str {
+    let n = s.config.soloist_device.trim()
+    if n.len() > 0u64 { n.clone() } else { "Corti" }
+}
+
+priv fn device_is_local(s: State, d: spotify.Device) -> bool {
+    std.text.eq_ignore_ascii_case(d.name, local_device_name(s))
+}
+
+/// True when Spotify playback is active on another Connect device, not this computer.
+priv fn active_device_is_remote(s: State) -> bool {
+    let any_active = false
+    for d in s.devices {
+        if d.is_active {
+            any_active = true
+            if !device_is_local(s, d) { return true }
+        }
+    }
+    if any_active { return false }
+    !s.now.is_active && s.now.uri.len() > 0u64 && !(s.now.state is .Stopped)
+}
+
+/// Refreshes Spotify Connect devices for the picker.
+priv fn refresh_devices(mut s: State) needs { SearchWorker } {
+    s.devices_error = ""
+    s.devices_auth_needed = false
+    if s.demo {
+        s.devices_loading = false
+        s.devices = []
+        s.devices_error = "Device selection is unavailable in demo mode."
+        return
+    }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.devices_loading = true
+            s.devices = []
+            SearchWorker.fetch_devices(tok.access_token)
+            return
+        }
+    }
+    s.devices_loading = false
+    s.devices = []
+    s.devices_error = "Connect Spotify to choose a playback device."
+    s.devices_auth_needed = true
+}
+
+/// Transfers Spotify playback to device `i` in the current list.
+priv fn select_device(mut s: State, i: u64) needs { SearchWorker } {
+    if i >= s.devices.len() { return }
+    let dev = s.devices[i]
+    if dev.is_restricted {
+        s.devices_error = "Spotify marks ${dev.name} as unavailable for remote control."
+        return
+    }
+    if dev.id.len() == 0u64 {
+        s.devices_error = "Spotify did not provide an id for ${dev.name}."
+        return
+    }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.device_target_id = dev.id.clone()
+            s.device_target_name = dev.name.clone()
+            s.device_transferring = true
+            s.devices_error = ""
+            s.devices_auth_needed = false
+            SearchWorker.transfer_playback(tok.access_token, dev.id, false)
+            return
+        }
+    }
+    s.devices_error = "Connect Spotify to choose a playback device."
+    s.devices_auth_needed = true
+}
+
+/// Applies one packed native media command: low byte = code (1 play, 2 pause, 3 toggle,
+/// 4 next, 5 previous, 6 seek), upper bits = seek position in ms. Returns true if handled.
+pub fn apply_media_command(mut s: State, packed: u64, mut cmds: ui.Cmds<Msg>) -> bool needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if packed == 0u64 || s.demo { return false }
+    let code = packed & 0xFFu64
+    let value = packed >> 8u64
+    match code {
+        1u64 => {
+            // Play: only start if not already playing.
+            if s.now.state is .Playing { return true }
+            media_toggle(mut s, mut cmds)
+            true
+        }
+        2u64 => {
+            // Pause: only pause if currently playing.
+            if !(s.now.state is .Playing) { return true }
+            media_toggle(mut s, mut cmds)
+            true
+        }
+        3u64 => {
+            media_toggle(mut s, mut cmds)
+            true
+        }
+        4u64 => {
+            player.Player.next() catch { err => { s.notice = err.message; return true } }
+            s.notice = ""
+            refresh_from_player(mut s)
+            session_save(s)
+            cmds.after(std.time.millis(350), Msg.Tick)
+            true
+        }
+        5u64 => {
+            player.Player.previous() catch { err => { s.notice = err.message; return true } }
+            s.notice = ""
+            refresh_from_player(mut s)
+            session_save(s)
+            cmds.after(std.time.millis(350), Msg.Tick)
+            true
+        }
+        6u64 => {
+            let dur = s.now.duration_ms
+            let target = if dur > 0u64 && value > dur { dur } else { value }
+            s.now.position_ms = target
+            player.Player.seek(target) catch { err => { s.notice = err.message; return true } }
+            s.notice = ""
+            session_save(s)
+            cmds.after(std.time.millis(350), Msg.Tick)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn media_toggle(mut s: State, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if s.restore_paused_ready && s.queue.len() > 0 {
+        resume_paused_session(mut s, mut cmds)
+        return
+    }
+    player.Player.toggle() catch { err => { s.notice = err.message; return } }
+    s.notice = ""
+    refresh_from_player(mut s)
+    session_save(s)
+    cmds.after(std.time.millis(350), Msg.Tick)
+}
+
+priv fn handle_media_keys(mut s: State, mut cmds: ui.Cmds<Msg>) needs { MediaControl, player.Player, std.sys.Env, std.sys.Fs } {
+    let packed = MediaControl.poll()
+    let _ = apply_media_command(mut s, packed, mut cmds)
+}
+
+/// Publishes the current track to the system media controls (macOS Now Playing / Windows SMTC:
+/// title, artist, album, artwork, progress) so media keys and system flyouts stay attached to
+/// Corti.
+priv fn publish_now_playing(mut s: State) needs { MediaControl, std.sys.Env } {
+    if s.demo { return }
+    let playing = if s.now.state is .Playing { 1u64 } else { 0u64 }
+    let art_path = if s.now.uri.len() > 0 && s.now.art_url.len() > 0 {
+        art_cache_path(art_cache_dir(), s.now.uri, s.now.art_url)
+    } else { "" }
+    let sig = "${s.now.uri}|${s.now.name}|${s.now.artist}|${s.now.album}|${s.now.duration_ms}|${s.now.position_ms}|${playing}|${art_path}|${s.now.art_url}"
+    if sig == s.media_published { return }
+    let tb = std.bytes.of_str(s.now.name)
+    let arb = std.bytes.of_str(s.now.artist)
+    let alb = std.bytes.of_str(s.now.album)
+    let apb = std.bytes.of_str(art_path)
+    let urlb = std.bytes.of_str(s.now.art_url)
+    let _ = MediaControl.update(tb.view_of(), arb.view_of(), alb.view_of(), s.now.duration_ms, s.now.position_ms, playing, apb.view_of(), urlb.view_of())
+    s.media_published = move sig
+}
+
+/// Records a row click for selection/double-click detection (same row within 400 ms).
+priv fn register_track_click(mut s: State, key: str, index: u64) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let same = s.selected_track_key == key && s.selected_track_index == index
+    let quick = same && (now == 0i64 || (now >= s.selection_click_ns && now - s.selection_click_ns <= 400_000_000i64))
+    s.selected_track_key = key.clone()
+    s.selected_track_index = index
+    s.selection_click_ns = now
+    quick
+}
+
+/// Sends `list` as the play queue with `i` selected, then refreshes the snapshot.
+priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if i >= list.len() { return }
+    let uris: Vec<str> = []
+    for t in list { uris.push(t.uri.clone()) }
+    // Optimistic now-playing: the clicked row's metadata shows immediately, so the card and
+    // its progress line never blank out between the click and the engine's first event.
+    let picked = list[i]
+    s.now = player.NowPlaying {
+        state: .Playing
+        name: picked.name.clone()
+        artist: picked.artists.clone()
+        album: picked.album.clone()
+        uri: picked.uri.clone()
+        duration_ms: picked.duration_ms
+        position_ms: 0
+        art_url: picked.art_url.clone()
+    }
+    player.Player.play_tracks(uris, i) catch { err => { s.notice = err.message; return } }
+    cancel_queue_radios(mut s)
+    s.queue = clone_tracks(list)
+    s.queue_index = i
+    s.restore_paused_ready = false
+    s.restore_position_ms = 0u64
+    s.restore_seek_ms = 0u64
+    s.notice = ""
+    refresh_from_player(mut s)
+    session_save(s)
+    cmds.after(std.time.millis(500), Msg.Tick)
+}
+
+/// Sends the whole result list as the play queue with `i` selected, then refreshes the snapshot.
+priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    let list = s.tracks.clone()
+    s.queue_playlist_key = ""
+    s.queue_playlist_sort = 0u64
+    s.queue_playlist_filter = ""
+    play_track_list(mut s, list, i, mut cmds)
+}
+
+priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if tab >= s.tabs.len() { return }
+    let filtering = s.tabs[tab].filter.trim().len() > 0u64
+    let sort = s.tabs[tab].sort
+    let n = s.tabs[tab].tracks.len()
+    // Reuse the tab's cached sorted/filtered order instead of re-cloning and re-sorting the
+    // whole playlist on every play click.
+    let list = if filtering && s.tabs[tab].filtered_filter == s.tabs[tab].filter && s.tabs[tab].filtered_sort == sort && s.tabs[tab].filtered_len == n {
+        clone_tracks(s.tabs[tab].filtered_cache)
+    } else if !filtering && sort != 0u64 && s.tabs[tab].sorted_sort == sort && s.tabs[tab].sorted_cache.len() == n {
+        clone_tracks(s.tabs[tab].sorted_cache)
+    } else {
+        let filtered = sorted_tracks(clone_tracks(s.tabs[tab].tracks), sort)
+        if filtering { filter_tracks(filtered, s.tabs[tab].filter) } else { filtered }
+    }
+    if i >= list.len() { return }
+    s.queue_playlist_key = s.tabs[tab].key.clone()
+    s.queue_playlist_sort = sort
+    s.queue_playlist_filter = s.tabs[tab].filter.clone()
+    play_track_list(mut s, list, i, mut cmds)
+}
+
+priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+    if i >= s.history.len() { return }
+    let list: Vec<spotify.Track> = []
+    for h in s.history {
+        list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() })
+    }
+    s.queue_playlist_key = ""
+    s.queue_playlist_sort = 0u64
+    s.queue_playlist_filter = ""
+    play_track_list(mut s, list, i, mut cmds)
+}

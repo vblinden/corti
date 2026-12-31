@@ -1,0 +1,175 @@
+/// Small clone, list, and notice helpers shared across Corti's UI state.
+namespace corti
+
+priv fn str_in(list: Vec<str>, needle: str) -> bool {
+    for x in list {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn without_str(list: Vec<str>, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in list {
+        if x != needle { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Copies a list of strings.
+priv fn clone_strings(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in list { out.push(item.clone()) }
+    out
+}
+
+priv fn clone_albums(list: Vec<spotify.Album>) -> Vec<spotify.Album> {
+    let out: Vec<spotify.Album> = []
+    for a in list {
+        out.push(spotify.Album { id: a.id.clone(), name: a.name.clone(), artists: a.artists.clone(), uri: a.uri.clone(), track_count: a.track_count, release_date: a.release_date.clone(), album_type: a.album_type.clone(), image_url: a.image_url.clone() })
+    }
+    out
+}
+
+priv fn clone_artists(list: Vec<spotify.Artist>) -> Vec<spotify.Artist> {
+    let out: Vec<spotify.Artist> = []
+    for a in list {
+        out.push(spotify.Artist { id: a.id.clone(), name: a.name.clone(), uri: a.uri.clone(), image_url: a.image_url.clone(), followers: a.followers, genres: a.genres.clone() })
+    }
+    out
+}
+
+priv fn clone_saved_radio(r: SavedRadio) -> SavedRadio {
+    let tracks: Vec<SessionTrack> = []
+    for t in r.tracks {
+        tracks.push(SessionTrack { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone(), artist_id: t.artist_id.clone(), album_id: t.album_id.clone() })
+    }
+    SavedRadio { key: r.key.clone(), title: r.title.clone(), description: r.description.clone(), kind: r.kind, tracks, saved_ns: r.saved_ns, saved_text: r.saved_text.clone() }
+}
+
+priv fn clone_ai_call(c: AiCall) -> AiCall {
+    AiCall {
+        time_ns: c.time_ns
+        time_text: c.time_text.clone()
+        provider: c.provider.clone()
+        model: c.model.clone()
+        purpose: c.purpose.clone()
+        ok: c.ok
+        summary: c.summary.clone()
+        cost_text: c.cost_text.clone()
+        mix_count: c.mix_count
+        track_count: c.track_count
+        prompt_tokens: c.prompt_tokens
+        completion_tokens: c.completion_tokens
+        total_tokens: c.total_tokens
+    }
+}
+
+pub fn track_id_from_uri(uri: str) -> str {
+    if uri.starts_with("spotify:track:") { return uri[14..].clone() }
+    ""
+}
+
+/// Best-effort bare Spotify track id for Web API writes.
+priv fn track_api_id(t: spotify.Track) -> str {
+    let from_uri = track_id_from_uri(t.uri)
+    if from_uri.len() > 0u64 { return from_uri }
+    if t.id.starts_with("spotify:track:") { return t.id[14..].clone() }
+    if t.id.starts_with("spotify:") { return "" }
+    t.id.clone()
+}
+
+/// Best-effort Spotify track URI for playlist writes.
+priv fn track_api_uri(t: spotify.Track) -> str {
+    if t.uri.starts_with("spotify:track:") { return t.uri.clone() }
+    let id = track_api_id(t)
+    if id.len() > 0u64 { return "spotify:track:${id}" }
+    ""
+}
+
+/// First artist name from the comma-joined `Track.artists` string.
+priv fn first_artist_name(artists: str) -> str {
+    for part in artists.split(",") {
+        let name = part.trim()
+        if name.len() > 0u64 { return name.clone() }
+    }
+    ""
+}
+
+/// True when a notice is about connecting/reconnecting Spotify and should show an action button.
+pub fn notice_wants_connect(notice: str) -> bool {
+    notice.contains("Reconnect Spotify") || notice.contains("Connect Spotify")
+}
+
+/// True when a notice is an error/failure message (red alert icon, longer lifetime).
+pub fn notice_is_error(notice: str) -> bool {
+    let lower = std.text.lower(notice)
+    lower.contains("failed") || lower.contains("could not") || lower.contains("cannot") || lower.contains("disconnected") || lower.contains("unexpectedly") || lower.contains("stopped") || lower.contains("error") || lower.contains("no update") || lower.contains("not available") || lower.contains("denied") || lower.contains("reconnect spotify") || lower.contains("connect spotify")
+}
+
+pub fn clone_track(t: spotify.Track) -> spotify.Track {
+    spotify.Track {
+        id: t.id.clone()
+        name: t.name.clone()
+        artists: t.artists.clone()
+        album: t.album.clone()
+        duration_ms: t.duration_ms
+        uri: t.uri.clone()
+        art_url: t.art_url.clone()
+        added_at: t.added_at.clone()
+        artist_id: t.artist_id.clone()
+        album_id: t.album_id.clone()
+    }
+}
+
+priv fn resize_tracks(list: Vec<spotify.Track>, max: u64) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for i in 0..list.len() {
+        if out.len() >= max { break }
+        out.push(clone_track(list[i]))
+    }
+    out
+}
+
+priv fn track_key(t: spotify.Track) -> str {
+    if t.uri.len() > 0u64 { return t.uri.clone() }
+    t.id.clone()
+}
+
+priv fn push_unique_track(mut out: Vec<spotify.Track>, t: spotify.Track, max: u64) {
+    if out.len() >= max { return }
+    let key = track_key(t)
+    if key.len() == 0u64 { return }
+    for x in out {
+        if track_key(x) == key { return }
+    }
+    out.push(clone_track(t))
+}
+
+priv fn unique_tracks(list: Vec<spotify.Track>, max: u64) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in list { push_unique_track(mut out, t, max) }
+    out
+}
+
+priv fn clone_for_you_mix(m: ForYouMix) -> ForYouMix {
+    let cols: Vec<str> = []
+    for c in m.colors { cols.push(c.clone()) }
+    ForYouMix { key: m.key.clone(), name: m.name.clone(), description: m.description.clone(), tracks: clone_tracks(m.tracks), ai: m.ai, colors: cols, icon: m.icon.clone() }
+}
+
+priv fn clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in list {
+        out.push(spotify.Track { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone(), artist_id: t.artist_id.clone(), album_id: t.album_id.clone() })
+    }
+    out
+}
+
+priv fn clone_playlists(list: Vec<spotify.Playlist>) -> Vec<spotify.Playlist> {
+    let out: Vec<spotify.Playlist> = []
+    for p in list {
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative, snapshot_id: p.snapshot_id.clone() })
+    }
+    out
+}

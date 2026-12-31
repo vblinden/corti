@@ -1,0 +1,265 @@
+/// Now-playing bar, transport controls, and the Connect device picker.
+namespace corti
+
+priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let np = s.now
+    // A track is on screen whenever anything is loaded (URI or title) and playback is not
+    // stopped — URI-only moments during a switch keep the row and progress line mounted.
+    let has_track = !(np.state is .Stopped) && (np.uri.len() > 0 || np.name.len() > 0)
+    let playing = np.state is .Playing
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.line)
+        corners: .Rounded
+        radius: 12.0
+        pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 12.0 }
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(if has_track { p.text } else { p.muted }) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let title = if has_track {
+        if np.name.len() > 0 { truncate(np.name, 70) } else { "Loading…" }
+    } else {
+        "Nothing playing"
+    }
+    let sub = if has_track {
+        if np.artist.len() > 0 { truncate(np.artist, 80) } else { truncate(np.album, 80) }
+    } else {
+        "Pick a track above to start listening"
+    }
+    v.col("nowwrap", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 12.0 } }) { mut v =>
+        v.col("nowbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            v.row("nowrow", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                cover_art("art", np.uri, if has_track { np.uri } else { "quiet" }, 46.0, s.art, has_track && str_in(s.art_pending, np.uri), mut v)
+                v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("title", title, .Fill, .Fixed(21.0), title_st)
+                    v.text_box("sub", sub, .Fill, .Fixed(17.0), sub_st)
+                }
+                device_button(s, p, mut v)
+                volume_control(np, p, mut v)
+                v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    transport_button(p, "prev", 0u8, "Previous track", move Msg.PrevTrack, false, mut v)
+                    transport_button(p, "play", if playing { 2u8 } else { 1u8 }, if playing { "Pause" } else { "Play" }, move Msg.TogglePlay, true, mut v)
+                    transport_button(p, "next", 3u8, "Next track", move Msg.NextTrack, false, mut v)
+                }
+            }
+            // Always mounted with the track row: hiding it on a transient duration of 0
+            // collapsed the bar and made the whole player jump while switching songs.
+            if has_track { draw_progress(np, p, mut v) }
+        }
+    }
+}
+
+/// Small device-picker button in the now-playing bar.
+priv fn device_button(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let open = s.device_menu_open
+    let st = v.style(ui.Style {
+        bg: .Some(if open { p.elevated } else { ui.Color.clear() })
+        hover_bg: .Some(if open { p.elevated } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    v.stack("devicebtn", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+        v.button_box("hit", if active_device_is_remote(s) { "Playing on another device" } else { "Choose playback device" }, .Fill, .Fill, st, Msg.ToggleDevices)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            let remote = active_device_is_remote(s)
+            lucide_monitor(if open || remote { p.accent } else { p.muted }, 16.0, "i", mut v)
+        }
+    }
+}
+
+/// Spotify Connect device picker overlay anchored above the now-playing bar.
+priv fn draw_device_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let scrim_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let card_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 10.0, pad: ui.Insets.all(6.0), overlay: true, blocks_input: true })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(p.subtle), pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 } })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero() })
+    let active_st = v.style(ui.Style { bg: .Some(p.elevated), hover_bg: .Some(p.elevated), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero() })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let name_active_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.accent) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 6.0 } })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.danger), pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 6.0 } })
+    v.stack("devicemenu", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseDevices)
+        v.decorative()
+        v.col("anchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, right: 18.0, top: 0.0, bottom: 120.0 } }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(300.0), h: .Hug, style: card_st, gap: 2.0 }) { mut v =>
+                v.text("title", "PLAYBACK DEVICE", head_st)
+                if s.device_transferring {
+                    v.row("switching", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                        v.text("name", truncate("Switching to ${s.device_target_name}…", 32), name_st)
+                    }
+                } else if s.devices_loading {
+                    v.row("loading", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 16.0, "spin", mut v)
+                        v.text("name", "Looking for devices…", name_st)
+                    }
+                } else if s.devices_error.len() > 0u64 {
+                    v.text("error", truncate(s.devices_error, 120), err_st)
+                    v.row("actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+                        v.decorative()
+                        if s.devices_auth_needed {
+                            let label = if s.user_token is .None { "Connect Spotify" } else { "Reconnect Spotify" }
+                            flat_button(p, "devconnect", label, Msg.PlaylistConnect, true, mut v)
+                        } else {
+                            flat_button(p, "devretry", "Try again", Msg.RefreshDevices, false, mut v)
+                        }
+                    }
+                } else if s.devices.len() == 0u64 {
+                    v.text("empty", "No devices found. Open Spotify on your phone or computer, or start playing on Corti.", body_st)
+                } else {
+                    for i in 0..s.devices.len() {
+                        let d = s.devices[i]
+                        let active = d.is_active
+                        let rs = if active { active_st } else { row_st }
+                        let ns = if active { name_active_st } else { name_st }
+                        v.row_ix(1000u64 + i, ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 }, style: rs }) { mut v =>
+                            v.on_click(move Msg.SelectDevice(i))
+                            v.row("ic", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                                v.decorative()
+                                lucide_device_kind(d.kind, if active { p.accent } else { p.muted }, 16.0, "i", mut v)
+                            }
+                            let display_name = if device_is_local(s, d) { "This computer" } else { d.name.clone() }
+                            v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                                v.text_box("name", truncate(display_name, 34), .Fill, .Fixed(18.0), ns)
+                                let sub = if active { "Active device" } else if d.kind.len() > 0u64 { d.kind } else { "Spotify Connect" }
+                                v.text_box("kind", truncate(sub, 28), .Fill, .Fixed(14.0), sub_st)
+                            }
+                            if active { lucide_circle_check(p.accent, 15.0, "ok", mut v) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Thin progress line plus elapsed / total time. Uses `v.vp()` (no relayout on resize) so the
+/// filled width tracks the window width.
+priv fn draw_progress(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
+    let vw = v.vp().w
+    let usable = if vw > 140.0 { vw - 60.0 } else { 60.0 }
+    let dur = np.duration_ms.to_f32()
+    let raw = if dur > 0.0 { np.position_ms.to_f32() / dur } else { 0.0 }
+    let frac = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    let fill_w = usable * frac
+    let trackbg_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    let time_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle) })
+    let dur_ms = np.duration_ms
+    v.col("progress", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+        // 16 pt hit area (the visible track is 4 pt): press or drag anywhere to seek.
+        v.stack("seek", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v =>
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                match ev.kind {
+                    .End | .Cancel => .None,
+                    _ => if dur_ms == 0u64 { .None } else { .Some(Msg.SeekTo((ev.ratio_x() * dur_ms.to_f32()).to_u64())) }
+                }
+            })
+            v.row("barwrap", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.stack("track", ui.Box { w: .Fill, h: .Fixed(4.0) }) { mut v =>
+                    v.rect("trackbg", ui.Box { w: .Fill, h: .Fill, style: trackbg_st })
+                    v.row("fillrow", ui.Box { w: .Fill, h: .Fill, justify: .Start, align: .Center }) { mut v =>
+                        v.decorative()
+                        v.rect("fill", ui.Box { w: .Fixed(fill_w), h: .Fill, style: fill_st })
+                    }
+                }
+            }
+        }
+        v.row("times", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("pos", format_duration(np.position_ms / 1000), time_st)
+            v.text("dur", format_duration(np.duration_ms / 1000), time_st)
+        }
+    }
+}
+
+/// Horizontal volume slider for the now-playing bar: speaker icon + draggable track (click or
+/// drag maps to 0-100 via `VolumeSet`).
+priv fn volume_control(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
+    let vol = if np.volume > 100u64 { 100u64 } else { np.volume }
+    let ratio = vol.to_f32() * 0.01
+    let width = 78.0
+    let fill_w = width * ratio
+    let trackbg_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule })
+    let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    v.row("volrow", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.decorative()
+        lucide_volume(p.muted, 15.0, vol == 0u64, "vicon", mut v)
+        v.stack("vol", ui.Box { w: .Fixed(width), h: .Fixed(20.0) }) { mut v =>
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                match ev.kind {
+                    .End | .Cancel => .None,
+                    _ => .Some(Msg.VolumeSet((ev.ratio_x() * 100.0).to_u64()))
+                }
+            })
+            v.row("barwrap", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.stack("track", ui.Box { w: .Fill, h: .Fixed(4.0) }) { mut v =>
+                    v.rect("trackbg", ui.Box { w: .Fill, h: .Fill, style: trackbg_st })
+                    v.row("fillrow", ui.Box { w: .Fill, h: .Fill, justify: .Start, align: .Center }) { mut v =>
+                        v.decorative()
+                        v.rect("fill", ui.Box { w: .Fixed(fill_w), h: .Fill, style: fill_st })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn transport_button(p: Palette, key: str, icon_kind: u8, label: str, move msg: Msg, primary: bool, mut v: ui.View<Msg>) {
+    let side: f32 = if primary { 40.0 } else { 36.0 }
+    let icon_size: f32 = if primary { 19.0 } else { 17.0 }
+    // Primary play/pause: a quiet light-gray rounded tile layered on the dark now-playing bar
+    // (OpenCode's send button feel), not a loud accent circle.
+    let gray_bg = ui.Color.from_rgb(0xd6d6dau32, 1.0)
+    let gray_hover = ui.Color.from_rgb(0xe8e8ecu32, 1.0)
+    let gray_pressed = ui.Color.from_rgb(0xb9b9c0u32, 1.0)
+    let st = if primary {
+        v.style(ui.Style {
+            bg: .Some(gray_bg)
+            hover_bg: .Some(gray_hover)
+            pressed_bg: .Some(gray_pressed)
+            corners: .Rounded
+            radius: 10.0
+            pad: ui.Insets.zero()
+            font: ui.Font.sized(0.0, 0u8)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(p.hover)
+            pressed_bg: .Some(p.pressed)
+            corners: .Rounded
+            radius: 10.0
+            pad: ui.Insets.zero()
+            font: ui.Font.sized(0.0, 0u8)
+        })
+    }
+    let ink = if primary { p.bg } else { p.text }
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, st, move msg)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if icon_kind == 0u8 {
+                lucide_skip_back(ink, icon_size, "i", mut v)
+            } else if icon_kind == 1u8 {
+                lucide_play(ink, icon_size, "i", mut v)
+            } else if icon_kind == 2u8 {
+                lucide_pause(ink, icon_size, "i", mut v)
+            } else {
+                lucide_skip_forward(ink, icon_size, "i", mut v)
+            }
+        }
+    }
+}

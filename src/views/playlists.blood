@@ -1,0 +1,317 @@
+/// Your Library playlists, For You, and Radios views.
+namespace corti
+
+/// Draws a playlist tile: real cover image when available, else a 2x2 collage of the first
+/// four track album arts, else the generic playlist badge.
+priv fn draw_playlist_tile(s: State, p: Palette, pl: spotify.Playlist, key: str, side: f32, selected: bool, mut v: ui.View<Msg>) {
+    if pl.id == spotify.LIKED_PLAYLIST_ID {
+        liked_songs_cover(p, key, side, mut v)
+        return
+    }
+    if pl.image_url.len() > 0u64 {
+        let akey = playlist_art_key(pl)
+        cover_art(key, akey, pl.id, side, s.art, str_in(s.art_pending, akey), mut v)
+        return
+    }
+    let pv_idx: Option<u64> = .None
+    for i in 0..s.playlist_previews.len() {
+        if s.playlist_previews[i].key == pl.id {
+            pv_idx = .Some(i)
+            break
+        }
+    }
+    let drew = false
+    match pv_idx {
+        .Some(pi) => {
+            if s.playlist_previews[pi].status == 1u8 && s.playlist_previews[pi].tracks.len() > 0u64 {
+                let tracks = s.playlist_previews[pi].tracks.clone()
+                if tracks.len() == 1u64 {
+                    let tr = tracks[0]
+                    cover_art(key, tr.uri, tr.id, side, s.art, str_in(s.art_pending, tr.uri), mut v)
+                } else {
+                    let cell = side * 0.5
+                    let outer_st = v.style(ui.Style { bg: .Some(if selected { p.pressed } else { p.elevated }), corners: .Rounded, radius: side * 0.18, clip_children: true })
+                    v.col(key, ui.Box { w: .Fixed(side), h: .Fixed(side), gap: 0.0, style: outer_st }) { mut v =>
+                        for r in 0..2u64 {
+                            v.row("r${r}", ui.Box { w: .Fill, h: .Fixed(cell), gap: 0.0 }) { mut v =>
+                                for c in 0..2u64 {
+                                    let idx = r * 2u64 + c
+                                    if idx < tracks.len() {
+                                        let tr = tracks[idx]
+                                        if tr.uri.len() > 0u64 {
+                                            cover_art("c${idx}", tr.uri, tr.id, cell, s.art, str_in(s.art_pending, tr.uri), mut v)
+                                        } else {
+                                            v.spacer("e${idx}", .Fixed(cell), .Fixed(cell))
+                                        }
+                                    } else {
+                                        v.spacer("e${idx}", .Fixed(cell), .Fixed(cell))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                drew = true
+            }
+        }
+        .None => {}
+    }
+    if !drew {
+        let bg = if selected { p.pressed } else { p.elevated }
+        let pl_st = v.style(ui.Style { bg: .Some(bg), corners: .Rounded, radius: side * 0.18 })
+        v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: pl_st }) { mut v =>
+            v.decorative()
+            lucide_playlist(if selected { p.accent } else { p.muted }, side * 0.57, "i", mut v)
+        }
+    }
+}
+
+/// Centered empty-state / gate card with one action button.
+priv fn draw_tab_gate(p: Palette, page: str, move msg: Msg, title: str, detail: str, button: str, mut v: ui.View<Msg>) {
+    let card_st = card_style(p, mut v)
+    let h_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.col(page, ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, right: 24.0, top: 12.0, bottom: 24.0 } }) { mut v =>
+        v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 540.0, gap: 12.0 }) { mut v =>
+            v.text("h", title, h_st)
+            v.text_box("d", detail, .Fill, .Hug, b_st)
+            v.row("act", ui.Box { w: .Hug, h: .Hug, gap: 10.0 }) { mut v =>
+                flat_button(p, "btn", button, move msg, true, mut v)
+            }
+        }
+    }
+}
+
+/// Playlists tab: connect card (OAuth), playlist list, or one playlist's tracks.
+/// Compact Spotify-style filter pill used for the Your Library sections.
+priv fn library_tab_pill(p: Palette, key: str, label: str, active: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(if active { p.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.accent_soft } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        border_w: 1.0
+        border: .Some(if active { p.accent } else { p.line })
+        corners: .Capsule
+        radius: 13.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let tx = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(if active { p.accent } else { p.muted }) })
+    let w: f32 = 24.0 + label.len().to_f32() * 6.5
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(26.0) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, pill_st, move msg)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 9.0, right: 9.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.text("label", label, tx)
+        }
+    }
+}
+
+priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if !s.config.is_complete() || !(s.account is .Ready) {
+        draw_tab_gate(p, "plgate", Msg.TabSearch, "Finish setup first", "Corti needs its Spotify keys and Soloist connected before playlists can load. Finish those steps on the Search tab.", "Go to Search", mut v)
+        return
+    }
+    let connected = s.user_token is .Some(_)
+    if !connected {
+        let card_st = card_style(p, mut v)
+        let h_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+        let b_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+        let code_st = v.style(ui.Style { bg: .Some(p.inset), border_w: 1.0, border: .Some(p.line), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(14.0, 11.0) })
+        let line_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(p.text) })
+        let err_box = v.style(ui.Style { bg: .Some(p.danger_soft), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xf87171u32, 0.22)), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(12.0, 9.0) })
+        let err_tx = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger) })
+        let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.subtle) })
+        let label = if s.oauth_pending { "Waiting for browser…" } else { "Connect Spotify" }
+        v.col("plconnect", ui.Box { h: .Fill, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 26.0, right: 26.0, top: 12.0, bottom: 24.0 } }) { mut v =>
+            v.col("card", ui.Box { style: card_st, w: .Fill, max_w: 600.0, gap: 14.0 }) { mut v =>
+                v.text("h", "Connect your playlists", h_st)
+                v.text_box("lead", "Corti can list your Spotify playlists and play their tracks. One browser approval is needed; add this Redirect URI to your Spotify app (dashboard → your app → Edit settings → Redirect URIs):", .Fill, .Hug, b_st)
+                v.col("code", ui.Box { style: code_st, w: .Fill, h: .Hug }) { mut v =>
+                    v.text("uri", s.config.redirect_uri, line_st)
+                }
+                if s.oauth_error.len() > 0 {
+                    v.row("errow", ui.Box { style: err_box, w: .Fill, h: .Hug }) { mut v =>
+                        v.text("err", s.oauth_error, err_tx)
+                    }
+                }
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                    if s.oauth_pending {
+                        v.text("wait", "Approve access in the browser tab that opened…", hint_st)
+                    } else {
+                        flat_button(p, "connect", label, Msg.PlaylistConnect, true, mut v)
+                        v.text("hint", "Opens in your browser - Read-only playlist access", hint_st)
+                    }
+                }
+            }
+        }
+        return
+    }
+    // Connected: Spotify-style library with Playlists as the main tab and For You as an extra.
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let msg_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted), pad: ui.Insets { left: 10.0, right: 8.0, top: 4.0, bottom: 6.0 } })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger), pad: ui.Insets { left: 10.0, right: 8.0, top: 4.0, bottom: 6.0 } })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    v.col("libhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 18.0 } }) { mut v =>
+        v.row("libtop", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("title", "Your Library", title_st)
+            if s.library_tab == 1u64 {
+                flat_button_sm(p, "refresh", "Generate now", Msg.PlaylistsRefresh, false, mut v)
+            }
+        }
+        v.row("libtabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            library_tab_pill(p, "libtabplaylists", "Playlists", s.library_tab == 0u64, Msg.LibraryTab(0u64), mut v)
+            library_tab_pill(p, "libtabforyou", "For You", s.library_tab == 1u64, Msg.LibraryTab(1u64), mut v)
+            library_tab_pill(p, "libtabradios", "Radios", s.library_tab == 2u64, Msg.LibraryTab(2u64), mut v)
+        }
+    }
+    if s.library_tab == 0u64 {
+        v.scroll("plists", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+            if s.playlists_loading {
+                v.row("plspinrow", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .End, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 2.0 } }) { mut v =>
+                    v.row("plspin", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 13.0, "spin", mut v)
+                    }
+                }
+            }
+            if s.liked_auth_needed {
+                v.row("likedwarn", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 10.0, right: 6.0, top: 0.0, bottom: 6.0 } }) { mut v =>
+                    v.text("msg", "Reconnect Spotify to load Liked Songs", msg_st)
+                    flat_button(p, "reconnect", "Reconnect", Msg.PlaylistConnect, true, mut v)
+                }
+            }
+            if s.playlists_error.len() > 0 {
+                let err_row_st = v.style(ui.Style { bg: .Some(p.danger_soft), border_w: 1.0, border: .Some(ui.Color.from_rgb(0xf87171u32, 0.22)), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
+                v.col("plerr", ui.Box { w: .Fill, h: .Hug, style: err_row_st, gap: 6.0 }) { mut v =>
+                    v.text("h", "Playlists failed", v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.danger) }))
+                    v.text_box("d", truncate(s.playlists_error, 160), .Fill, .Hug, err_st)
+                    v.row("act", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                        flat_button(p, "retry", "Try again", Msg.PlaylistsRefresh, true, mut v)
+                    }
+                }
+            } else if s.playlists_loading && s.playlists.len() == 0 {
+                v.row("plloading", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.accent, 15.0, "spin", mut v)
+                    v.text("msg", "Loading your playlists…", msg_st)
+                }
+            } else if s.playlists.len() == 0 {
+                v.row("plnone", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, style: row_st }) { mut v =>
+                    v.text("msg", "No playlists were returned for this Spotify account.", msg_st)
+                    flat_button_sm(p, "refresh", "Refresh", Msg.PlaylistsRefresh, false, mut v)
+                }
+            } else {
+                for i in 0..s.playlists.len() {
+                    let pl = s.playlists[i]
+                    let meta = if pl.id == spotify.LIKED_PLAYLIST_ID {
+                        if s.liked_auth_needed { "Reconnect to load Liked Songs" } else { "${pl.track_count} liked songs - You" }
+                    } else {
+                        "${pl.track_count} tracks - ${pl.owner}"
+                    }
+                    v.row_ix(i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(.OpenPlaylist(i))
+                        draw_playlist_tile(s, p, pl, "pic", 46.0, false, mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(pl.name, 90), .Fill, .Fixed(21.0), name_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+                        }
+                    }
+                }
+            }
+        }
+    } else if s.library_tab == 2u64 {
+        draw_radios_content(s, p, mut v)
+    } else {
+        v.scroll("foryouscroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+            if s.for_you_ai_loading {
+                v.row("foryoustatus", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
+                    v.row("aistatus", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.decorative()
+                        lucide_loader(p.accent, 12.0, "spin", mut v)
+                        v.text("msg", "Curating AI mixes…", sub_st)
+                    }
+                }
+            }
+            if s.for_you_error.len() > 0 {
+                v.row("foryouerr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0, style: row_st }) { mut v =>
+                    v.text_box("msg", truncate(s.for_you_error, 110), .Fill, .Fixed(20.0), err_st)
+                    if s.for_you_auth_needed {
+                        let label = if s.user_token is .None { "Connect Spotify" } else { "Reconnect Spotify" }
+                        flat_button(p, "connect", label, Msg.PlaylistConnect, true, mut v)
+                    } else {
+                        flat_button(p, "retry", "Try again", Msg.PlaylistsRefresh, false, mut v)
+                    }
+                }
+            } else if s.for_you_loading && s.for_you.len() == 0 {
+                v.row("foryouload", ui.Box { w: .Fill, h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    lucide_loader(p.accent, 15.0, "spin", mut v)
+                    v.text("msg", "Loading your For You mixes…", msg_st)
+                }
+            } else if s.for_you.len() == 0 {
+                v.text_box("foryouempty", "Play some music on Spotify to build your For You mixes.", .Fill, .Hug, msg_st)
+            } else {
+                for i in 0..s.for_you.len() {
+                    let mix = s.for_you[i]
+                    let meta = "${mix.tracks.len()} tracks - ${mix.description}"
+                    v.row_ix(2000u64 + i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                        v.on_click(.OpenForYou(i))
+                        for_you_cover(mix, "pic", 46.0, mut v)
+                        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", truncate(mix.name, 90), .Fill, .Fixed(21.0), name_st)
+                            v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+                        }
+                    }
+                }
+            }
+            if s.for_you_ai_error.len() > 0 {
+                v.text_box("aierr", truncate("AI curation failed: ${s.for_you_ai_error} Showing local mixes.", 160), .Fill, .Hug, err_st)
+            }
+        }
+    }
+}
+
+/// Radios library section: every generated song/artist radio, newest first (~/.cache/corti/radios.json).
+priv fn draw_radios_content(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let when_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle), text_align: .Some(.Right) })
+    let empty_title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let empty_sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    if s.radios.len() == 0u64 {
+        v.col("radiosempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+            v.text("title", "No radios yet", empty_title_st)
+            v.text_box("detail", "Start a song or artist radio from a track menu and it will show up here.", .Fill, .Hug, empty_sub_st)
+        }
+        return
+    }
+    v.scroll("radioslist", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+        for i in 0..s.radios.len() {
+            let r = s.radios[i]
+            let meta = "${r.tracks.len()} tracks - ${r.description}"
+            v.row_ix(3000u64 + i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.on_click(.OpenRadio(i))
+                radio_cover(r.key, "pic", 46.0, mut v)
+                v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("name", truncate(r.title, 90), .Fill, .Fixed(21.0), name_st)
+                    v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+                }
+                if r.saved_text.len() > 0u64 {
+                    v.text_box("when", r.saved_text, .Fixed(124.0), .Fixed(18.0), when_st)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,379 @@
+/// Local and AI-curated For You mixes, cover colors, and curation prompts.
+namespace corti
+
+priv fn pad2_int(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "${v}" }
+}
+
+/// Formats a USD amount compactly, keeping up to six decimals for tiny AI calls.
+pub fn format_usd(v: f64) -> str {
+    if v <= 0.0 { return "$0.00" }
+    let micros = (v * 1_000_000.0 + 0.5).to_u64()
+    if micros == 0u64 { return "<$0.000001" }
+    let whole = micros / 1_000_000u64
+    let frac = micros % 1_000_000u64
+    let padded = "000000${frac}"
+    let n = padded.len()
+    let frac_s = padded[n - 6u64..n].clone()
+    while frac_s.len() > 2u64 && frac_s.ends_with("0") {
+        frac_s = frac_s[0..frac_s.len() - 1u64].clone()
+    }
+    let out: str = "$"
+    out.push("${whole}.${frac_s}")
+    out
+}
+
+priv fn format_ai_cost(cost_available: bool, cost: f64, estimated: bool, list_available: bool, list_cost: f64, allowance_available: bool, allowance: f64) -> str {
+    let shown = 0.0
+    let shown_available = false
+    let used_estimated = false
+    if cost_available && cost > 0.0 {
+        shown = cost
+        shown_available = true
+        used_estimated = estimated
+    } else if list_available {
+        shown = list_cost
+        shown_available = true
+    } else if allowance_available && allowance > 0.0 {
+        shown = allowance
+        shown_available = true
+    } else if cost_available {
+        shown = cost
+        shown_available = true
+        used_estimated = estimated
+    }
+    if !shown_available { return "" }
+    let usd = format_usd(shown)
+    if used_estimated { return "~${usd}" }
+    usd
+}
+
+pub fn format_ai_time(ns: i64) -> str needs { std.sys.Clock } {
+    if ns <= 0i64 { return "" }
+    let ts = std.time.Timestamp { ns }
+    let dt = std.time.local(ts) catch { err => { let _ = err; std.time.utc(ts) } }
+    let y = dt.date.year
+    let month = dt.date.month.to_u64()
+    let day = dt.date.day.to_u64()
+    let hour = dt.time.hour.to_u64()
+    let minute = dt.time.minute.to_u64()
+    "${y}-${pad2_int(month)}-${pad2_int(day)} ${pad2_int(hour)}:${pad2_int(minute)}"
+}
+
+priv fn build_for_you_candidates(short: Vec<spotify.Track>, medium: Vec<spotify.Track>, long: Vec<spotify.Track>, recent: Vec<spotify.Track>, history: Vec<spotify.Track>) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in short { push_unique_track(mut out, t, 200u64) }
+    for t in medium { push_unique_track(mut out, t, 200u64) }
+    for t in long { push_unique_track(mut out, t, 200u64) }
+    for t in recent { push_unique_track(mut out, t, 200u64) }
+    for t in history { push_unique_track(mut out, t, 200u64) }
+    out
+}
+
+/// Builds the deterministic local For You mixes (always available, no AI key needed).
+pub fn build_for_you_mixes(history: Vec<spotify.Track>, short: Vec<spotify.Track>, medium: Vec<spotify.Track>, long: Vec<spotify.Track>, recent: Vec<spotify.Track>) -> Vec<ForYouMix> {
+    let out: Vec<ForYouMix> = []
+    let short_u = unique_tracks(short, 50u64)
+    if short_u.len() > 0u64 {
+        out.push(ForYouMix { key: "for-you:on-repeat", name: "On Repeat", description: "Your top tracks from the last 4 weeks.", tracks: short_u, ai: false, colors: normalize_mix_colors([], 0u64), icon: "history" })
+    }
+    let med_u = unique_tracks(medium, 50u64)
+    if med_u.len() > 0u64 {
+        out.push(ForYouMix { key: "for-you:top-songs", name: "Your Top Songs", description: "Your top tracks from the last 6 months.", tracks: med_u, ai: false, colors: normalize_mix_colors([], 1u64), icon: "star" })
+    }
+    let long_u = unique_tracks(long, 50u64)
+    if long_u.len() > 0u64 {
+        out.push(ForYouMix { key: "for-you:all-time", name: "All-Time Favorites", description: "Your top tracks from the past year.", tracks: long_u, ai: false, colors: normalize_mix_colors([], 2u64), icon: "heart" })
+    }
+    let recent_u = unique_tracks(recent, 50u64)
+    if recent_u.len() > 0u64 {
+        out.push(ForYouMix { key: "for-you:recent", name: "Recently Played", description: "Tracks you played recently on Spotify.", tracks: recent_u, ai: false, colors: normalize_mix_colors([], 3u64), icon: "play" })
+    }
+    let hist_u = unique_tracks(history, 50u64)
+    if hist_u.len() > 0u64 {
+        out.push(ForYouMix { key: "for-you:history", name: "Corti History", description: "Tracks you played recently in Corti.", tracks: hist_u, ai: false, colors: normalize_mix_colors([], 4u64), icon: "sparkles" })
+    }
+    out
+}
+
+/// Normalizes a `#rrggbb` color string; returns "" when invalid.
+pub fn normalize_hex_color(raw: str) -> str {
+    let t = raw.trim()
+    let hex = if t.starts_with("#") { t[1..].clone() } else { t.clone() }
+    if hex.len() != 6u64 { return "" }
+    for i in 0..6u64 {
+        let b = hex.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return "" }
+    }
+    "#${std.text.lower(hex)}"
+}
+
+/// Fallback three-color palettes for For You mix covers: (top, bottom, accent).
+pub fn fallback_mix_colors(index: u64) -> (str, str, str) {
+    let i = index % 5u64
+    if i == 0u64 { return ("#4b3dd6", "#a7a8f2", "#b8ecdf") }
+    if i == 1u64 { return ("#0f6f7a", "#5fd0bd", "#e2ffd0") }
+    if i == 2u64 { return ("#7b2d6b", "#e38bb8", "#ffe1c4") }
+    if i == 3u64 { return ("#1c4b94", "#78aaf5", "#d8ecff") }
+    ("#8a4a1f", "#e9a76d", "#ffecb8")
+}
+
+/// Validates up to three AI colors, filling missing/invalid slots from the fallback palette.
+pub fn normalize_mix_colors(raw: Vec<str>, fallback_index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in raw {
+        if out.len() >= 3u64 { break }
+        let h = normalize_hex_color(c)
+        if h.len() > 0u64 { out.push(h) }
+    }
+    let (f0, f1, f2) = fallback_mix_colors(fallback_index)
+    if out.len() == 0u64 {
+        out.push(f0)
+        out.push(f1)
+        out.push(f2)
+    } else if out.len() == 1u64 {
+        out.push(f1)
+        out.push(f2)
+    } else if out.len() == 2u64 {
+        out.push(f2)
+    }
+    out
+}
+
+/// Lowercases and validates a mix cover icon name, falling back when unsupported.
+pub fn normalize_mix_icon(raw: str, fallback: str) -> str {
+    let icon = std.text.lower(raw.trim())
+    if icon == "heart" || icon == "sparkles" || icon == "music" || icon == "playlist" || icon == "history" || icon == "play" || icon == "user" || icon == "speaker" || icon == "sliders" || icon == "search" || icon == "star" || icon == "sun" || icon == "zap" || icon == "waves" {
+        icon
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Parses a normalized `#rrggbb` string into a ui.Color with the given alpha.
+pub fn color_from_hex(hex: str, alpha: f32) -> ui.Color {
+    let h = normalize_hex_color(hex)
+    if h.len() != 7u64 { return ui.Color.clear() }
+    let r = hex_digit(h.byte(1)) * 16u32 + hex_digit(h.byte(2))
+    let g = hex_digit(h.byte(3)) * 16u32 + hex_digit(h.byte(4))
+    let b = hex_digit(h.byte(5)) * 16u32 + hex_digit(h.byte(6))
+    ui.Color.from_rgb((r << 16u32) | (g << 8u32) | b, alpha)
+}
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_u32() + 10u32 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_u32() + 10u32 }
+    0u32
+}
+
+/// Returns the three cover colors for a mix (validating stored values, hashing the key for
+/// deterministic fallbacks when older cached mixes have none).
+pub fn mix_cover_colors(mix: ForYouMix) -> (str, str, str) {
+    let idx = hash_text(mix.key) % 5u64
+    let cols = normalize_mix_colors(mix.colors, idx)
+    (cols[0].clone(), cols[1].clone(), cols[2].clone())
+}
+
+/// Maps the AI's chosen track ids onto the candidate tracks and makes displayable mixes.
+pub fn build_ai_mixes(raw: Vec<ai.Mix>, candidates: Vec<spotify.Track>) -> Vec<ForYouMix> {
+    let out: Vec<ForYouMix> = []
+    for m in raw {
+        if out.len() >= 4u64 { break }
+        let picked: Vec<spotify.Track> = []
+        for id in m.track_ids {
+            if picked.len() >= 50u64 { break }
+            let tid = id.trim()
+            if tid.len() == 0u64 { continue }
+            for c in candidates {
+                if (c.id == tid || c.uri == tid) && track_key(c).len() > 0u64 {
+                    let key = track_key(c)
+                    let dup: bool = for p in picked { if track_key(p) == key { break true } } else { false }
+                    if !dup { picked.push(clone_track(c)) }
+                    break
+                }
+            }
+        }
+        if picked.len() == 0u64 { continue }
+        let name = truncate(m.name.trim(), 40u64)
+        let desc_raw = m.description.trim()
+        let desc = if desc_raw.len() > 0u64 { truncate(desc_raw, 100u64) } else { "Curated by AI from your listening." }
+        let idx = out.len()
+        let colors = normalize_mix_colors(m.colors, idx)
+        let icon = normalize_mix_icon(m.icon, "sparkles")
+        out.push(ForYouMix { key: "for-you:ai-${idx}", name, description: desc, tracks: picked, ai: true, colors, icon })
+    }
+    out
+}
+
+priv fn rebuild_for_you(mut s: State) {
+    let all: Vec<ForYouMix> = []
+    for m in s.for_you_ai { all.push(clone_for_you_mix(m)) }
+    for m in s.for_you_local { all.push(clone_for_you_mix(m)) }
+    s.for_you = move all
+}
+
+priv fn ai_configured(s: State) -> bool {
+    s.config.to_ai_config().is_configured()
+}
+
+priv fn track_section(title: str, list: Vec<spotify.Track>) -> str {
+    let out: str = "\n${title}:\n"
+    let n = if list.len() > 50u64 { 50u64 } else { list.len() }
+    if n == 0u64 { out.push("- (none)\n"); return out }
+    for i in 0..n {
+        let t = list[i]
+        let tid = if t.id.len() > 0u64 { t.id.clone() } else { track_id_from_uri(t.uri) }
+        if tid.len() == 0u64 { continue }
+        let name = truncate(t.name.trim(), 60u64)
+        let artists = truncate(t.artists.trim(), 40u64)
+        let album = truncate(t.album.trim(), 40u64)
+        out.push("- ${tid} | ${name} | ${artists} | ${album}\n")
+    }
+    out
+}
+
+pub fn build_for_you_prompt(short: Vec<spotify.Track>, medium: Vec<spotify.Track>, long: Vec<spotify.Track>, recent: Vec<spotify.Track>, history: Vec<spotify.Track>) -> str {
+    let out: str = "Create up to 4 personalized mixes for me from this listening snapshot. Use only track ids from the candidate list and make the mixes feel distinct.\n"
+    out.push(track_section("TOP TRACKS - LAST 4 WEEKS", short))
+    out.push(track_section("TOP TRACKS - LAST 6 MONTHS", medium))
+    out.push(track_section("TOP TRACKS - PAST YEAR", long))
+    out.push(track_section("RECENTLY PLAYED ON SPOTIFY", recent))
+    out.push(track_section("RECENTLY PLAYED IN CORTI", history))
+    out
+}
+
+priv fn start_ai_curation(mut s: State) needs { SearchWorker } {
+    if s.demo { s.for_you_ai_loading = false; return }
+    let cfg = s.config.to_ai_config()
+    if !cfg.is_configured() {
+        s.for_you_ai_loading = false
+        s.for_you_ai_error = ""
+        return
+    }
+    if s.for_you_prompt.len() == 0u64 {
+        s.for_you_ai_loading = false
+        return
+    }
+    s.for_you_ai_loading = true
+    s.for_you_ai_error = ""
+    s.for_you_ai_force = false
+    SearchWorker.curate_for_you(cfg, s.for_you_prompt)
+}
+
+priv fn refresh_for_you(mut s: State, force_ai: bool) needs { SearchWorker } {
+    if s.demo { return }
+    s.for_you_error = ""
+    s.for_you_auth_needed = false
+    s.for_you_loaded = false
+    s.for_you_ai_loading = false
+    s.for_you_ai_error = ""
+    if force_ai {
+        s.for_you_ai_force = true
+        s.for_you_ai_cached = false
+    }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.for_you_loading = true
+            SearchWorker.fetch_for_you(tok.access_token)
+            return
+        }
+    }
+    s.for_you_loading = false
+    s.for_you_local = []
+    s.for_you_candidates = []
+    s.for_you_prompt = ""
+    s.for_you_ai_force = false
+    if !force_ai && !s.for_you_ai_cached {
+        s.for_you_ai = []
+    }
+    rebuild_for_you(mut s)
+    s.for_you_error = "Connect Spotify to load For You mixes."
+    s.for_you_auth_needed = true
+}
+
+priv fn maybe_refresh_for_you(mut s: State) needs { SearchWorker } {
+    if s.demo || s.for_you_loading || s.for_you_loaded { return }
+    if s.for_you_error.len() > 0u64 || s.for_you_auth_needed { return }
+    refresh_for_you(mut s, false)
+}
+
+priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWorker } {
+    if s.demo { s.ai_save_msg = "AI settings are disabled in demo mode."; return }
+    if config_save(s.config) {
+        s.file_config = s.config.clone()
+        s.show_ai_key = false
+        s.ai_save_msg = if ai_configured(s) {
+            "Saved. OpenCode API will curate For You mixes and plan radio."
+        } else {
+            "Saved. Add an OpenCode API key to turn on AI curation."
+        }
+        s.for_you_ai_error = ""
+        s.for_you_ai = []
+        s.for_you_ai_cached = false
+        s.for_you_ai_force = false
+        ai_mix_cache_clear()
+        rebuild_for_you(mut s)
+        if ai_configured(s) && s.for_you_prompt.len() > 0u64 && !s.for_you_ai_loading {
+            start_ai_curation(mut s)
+        } else if !ai_configured(s) {
+            s.for_you_ai_loading = false
+        }
+    } else {
+        s.ai_save_msg = "Could not save the config file."
+    }
+}
+
+priv fn open_for_you_mix(mut s: State, i: u64) {
+    if i >= s.for_you.len() { return }
+    let mix = clone_for_you_mix(s.for_you[i])
+    if mix.tracks.len() == 0u64 || mix.key.len() == 0u64 { return }
+    s.tab = .Playlists
+    s.playlists_error = ""
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == mix.key { existing = .Some(j); break }
+    }
+    let ti: u64 = 0u64
+    let owner = if mix.ai { "Corti AI" } else { "Corti" }
+    match existing {
+        .Some(idx) => {
+            ti = idx
+            s.tabs[idx].title = mix.name.clone()
+            s.tabs[idx].description = mix.description.clone()
+            s.tabs[idx].owner = owner.clone()
+            s.tabs[idx].track_count = mix.tracks.len()
+            s.tabs[idx].meta_loaded = true
+            s.tabs[idx].loading = false
+            s.tabs[idx].error = ""
+            s.tabs[idx].tracks = clone_tracks(mix.tracks)
+            s.active_tab = .Some(idx)
+        }
+        .None => {
+            s.tabs.push(OpenTab {
+                kind: 1
+                key: mix.key.clone()
+                title: mix.name.clone()
+                tracks: clone_tracks(mix.tracks)
+                description: mix.description.clone()
+                owner: owner.clone()
+                followers: 0
+                track_count: mix.tracks.len()
+                meta_loaded: true
+                loading: false
+            })
+            ti = s.tabs.len() - 1u64
+            s.active_tab = .Some(ti)
+        }
+    }
+    let _ = ti
+}
+
+/// Finds a For You mix by its tab key (used for its header and titlebar tab cover).
+priv fn find_for_you_mix(s: State, key: str) -> Option<ForYouMix> {
+    for m in s.for_you {
+        if m.key == key { return .Some(clone_for_you_mix(m)) }
+    }
+    .None
+}

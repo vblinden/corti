@@ -1,0 +1,775 @@
+/// Apply finished background-worker outcomes on the UI thread.
+namespace corti
+
+/// Takes the worker's next outcome if it has landed: artwork outcomes queue decoded pixels
+/// for texture upload (by `main` between turns) and clear their pending mark; search
+/// outcomes apply unless superseded by a newer search. Re-arms the short poll timer while
+/// anything is in flight. A non-blocking shared-slot read, so this never stalls the UI turn.
+/// Drains up to 32 finished worker outcomes per turn (artwork results arrive one per
+/// image) and re-arms the timer while anything is still in flight.
+priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
+    let processed = 0u64
+    let more = true
+    while more && processed < 32u64 {
+        if poll_search_step(mut s, mut cmds) {
+            processed += 1u64
+        } else {
+            more = false
+        }
+    }
+    if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+    if s.syncing_playlists.len() > 0u64 { cmds.after(std.time.millis(120), Msg.SearchPoll) }
+    if s.update_checking || s.update_installing || s.soloist_downloading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+    if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
+    if s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+}
+
+/// Processes one worker outcome (if any) and reports whether one was consumed.
+priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
+    match SearchWorker.poll() {
+        .Some(outcome) => {
+            if outcome.art_uri.len() > 0 {
+                let uri = outcome.art_uri.clone()
+                let failed_req = take_art_inflight(mut s, uri)
+                if outcome.art.rgba.len() > 0 {
+                    s.art_outbox.push(ArtJob { uri: uri.clone(), px: outcome.art })
+                    s.art_pending = without_str(s.art_pending, uri)
+                } else {
+                    // Image CDNs can throttle bursts while scrolling fast. Retry visible rows
+                    // with backoff while keeping their spinner alive, instead of giving up on
+                    // the first failure.
+                    let retrying = false
+                    match failed_req {
+                        .Some(req) => {
+                            if req.attempts < 3u64 {
+                                let next_attempt = req.attempts + 1u64
+                                let delay = art_retry_delay_ns(next_attempt)
+                                s.art_queue.push(ArtRequest { uri: req.uri, url: req.url, attempts: next_attempt, not_before_ns: std.time.wall_ns() + delay })
+                                retrying = true
+                            }
+                        }
+                        .None => {}
+                    }
+                    if !retrying {
+                        s.art_failed.push(uri.clone())
+                        s.art_pending = without_str(s.art_pending, uri)
+                    }
+                }
+                return true
+            }
+            if outcome.user_token is .Some(tok) {
+                adopt_user_token(mut s, tok)
+            }
+            if outcome.kind == 9u64 {
+                s.for_you_loading = false
+                s.for_you_loaded = true
+                match outcome.error {
+                    .Some(err) => {
+                        s.for_you_error = spotify.Error.message(err)
+                        s.for_you_auth_needed = match err {
+                            .Api { status, .. } => status == 403u16 || status == 401u16,
+                            _ => false,
+                        }
+                    }
+                    .None => {
+                        s.for_you_error = ""
+                        s.for_you_auth_needed = false
+                        let hist = history_tracks(s)
+                        s.for_you_candidates = build_for_you_candidates(outcome.for_you_top_short, outcome.for_you_top_medium, outcome.for_you_top_long, outcome.for_you_recent, hist)
+                        s.for_you_prompt = build_for_you_prompt(outcome.for_you_top_short, outcome.for_you_top_medium, outcome.for_you_top_long, outcome.for_you_recent, hist)
+                        s.for_you_local = build_for_you_mixes(hist, outcome.for_you_top_short, outcome.for_you_top_medium, outcome.for_you_top_long, outcome.for_you_recent)
+                        if ai_configured(s) && s.for_you_candidates.len() > 0u64 {
+                            let need_ai = s.for_you_ai_force || !s.for_you_ai_cached || s.for_you_ai.len() == 0u64
+                            if need_ai {
+                                s.for_you_ai_error = ""
+                                start_ai_curation(mut s)
+                            } else {
+                                s.for_you_ai_loading = false
+                            }
+                        } else {
+                            s.for_you_ai_loading = false
+                            s.for_you_ai_force = false
+                            if !ai_configured(s) {
+                                s.for_you_ai = []
+                                s.for_you_ai_cached = false
+                            }
+                        }
+                        rebuild_for_you(mut s)
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 10u64 {
+                s.for_you_ai_loading = false
+                let provider = outcome.ai_provider.clone()
+                let model = outcome.ai_model.clone()
+                let pt = outcome.ai_prompt_tokens
+                let ct = outcome.ai_completion_tokens
+                let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
+                let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_list_cost_available, outcome.ai_list_cost_usd, outcome.ai_allowance_available, outcome.ai_allowance_usd)
+                s.for_you_ai_force = false
+                if outcome.ai_error.len() > 0u64 {
+                    let err = outcome.ai_error.clone()
+                    s.for_you_ai_error = err.clone()
+                    rebuild_for_you(mut s)
+                    record_ai_call(mut s, AiCall {
+                        provider
+                        model
+                        purpose: "For You"
+                        ok: false
+                        summary: truncate(err, 140)
+                        cost_text
+                        prompt_tokens: pt
+                        completion_tokens: ct
+                        total_tokens: tt
+                    })
+                } else {
+                    s.for_you_ai_error = ""
+                    s.for_you_ai = build_ai_mixes(outcome.ai_mixes, s.for_you_candidates)
+                    s.for_you_ai_cached = s.for_you_ai.len() > 0u64
+                    if s.for_you_ai_cached { ai_mix_cache_save(s) }
+                    let mix_count = s.for_you_ai.len()
+                    let track_count = 0u64
+                    for m in s.for_you_ai { track_count += m.tracks.len() }
+                    rebuild_for_you(mut s)
+                    let summary = "${mix_count} mixes - ${track_count} tracks"
+                    record_ai_call(mut s, AiCall {
+                        provider
+                        model
+                        purpose: "For You"
+                        ok: true
+                        summary
+                        cost_text
+                        mix_count
+                        track_count
+                        prompt_tokens: pt
+                        completion_tokens: ct
+                        total_tokens: tt
+                    })
+                }
+                return true
+            }
+            if outcome.kind == 23u64 {
+                if outcome.ai_attempted {
+                    let provider = outcome.ai_provider.clone()
+                    let model = outcome.ai_model.clone()
+                    let purpose: str = if outcome.ai_purpose.len() > 0u64 { outcome.ai_purpose.clone() } else if outcome.radio_kind == 2u64 { "Continue playing" } else { "Radio" }
+                    let pt = outcome.ai_prompt_tokens
+                    let ct = outcome.ai_completion_tokens
+                    let tt = if outcome.ai_total_tokens > 0u64 { outcome.ai_total_tokens } else { pt + ct }
+                    let cost_text = format_ai_cost(outcome.ai_cost_available, outcome.ai_cost_usd, outcome.ai_cost_estimated, outcome.ai_list_cost_available, outcome.ai_list_cost_usd, outcome.ai_allowance_available, outcome.ai_allowance_usd)
+                    let spotify_failed = outcome.error is .Some(_)
+                    let ok = outcome.ai_error.len() == 0u64
+                    let summary: str = if !ok {
+                        "AI failed; used search fallback"
+                    } else if spotify_failed {
+                        "Radio plan ready; Spotify request failed"
+                    } else if purpose == "Continue playing" {
+                        "Continue playing - ${outcome.tracks.len()} tracks"
+                    } else {
+                        "Radio - ${outcome.tracks.len()} tracks"
+                    }
+                    let track_count = if ok && !spotify_failed { outcome.tracks.len() } else { 0u64 }
+                    record_ai_call(mut s, AiCall {
+                        provider
+                        model
+                        purpose
+                        ok
+                        summary
+                        cost_text
+                        track_count
+                        prompt_tokens: pt
+                        completion_tokens: ct
+                        total_tokens: tt
+                    })
+                }
+                apply_radio_outcome(mut s, move outcome, mut cmds)
+                return true
+            }
+            if outcome.kind == 7u64 {
+                s.devices_loading = false
+                match outcome.error {
+                    .Some(err) => {
+                        s.devices_error = spotify.Error.message(err)
+                        s.devices_auth_needed = err is .Api { status: 403u16, .. }
+                        s.devices = []
+                    }
+                    .None => {
+                        s.devices_error = ""
+                        s.devices_auth_needed = false
+                        s.devices = outcome.devices
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 8u64 {
+                s.device_transferring = false
+                match outcome.error {
+                    .Some(err) => {
+                        s.devices_error = spotify.Error.message(err)
+                        s.devices_auth_needed = err is .Api { status: 403u16, .. }
+                    }
+                    .None => {
+                        s.devices_error = ""
+                        s.devices_auth_needed = false
+                        let target = s.device_target_id.clone()
+                        for j in 0..s.devices.len() {
+                            s.devices[j].is_active = s.devices[j].id == target
+                        }
+                        s.device_menu_open = false
+                        if s.device_target_name.len() > 0u64 {
+                            s.notice = "Switched playback to ${s.device_target_name}"
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 6u64 {
+                s.update_checking = false
+                let manual = s.update_manual
+                s.update_manual = false
+                if outcome.update_error.len() > 0u64 {
+                    s.update_error = outcome.update_error.clone()
+                    if manual && !(s.tab is .Settings) { s.notice = "Update check failed: ${outcome.update_error}" }
+                    return true
+                }
+                if is_newer_version(outcome.update_version, APP_VERSION) {
+                    if outcome.update_url.len() > 0u64 {
+                        s.update_error = ""
+                        s.update_version = outcome.update_version.clone()
+                        s.update_url = outcome.update_url.clone()
+                        s.update_page_url = outcome.update_page_url.clone()
+                        if !(s.tab is .Settings) { s.notice = "Update available: ${outcome.update_version}. Use the Update button in the titlebar." }
+                    } else {
+                        s.update_error = "Release ${outcome.update_version} has no app download."
+                        if manual && !(s.tab is .Settings) { s.notice = s.update_error.clone() }
+                    }
+                } else {
+                    s.update_error = ""
+                    s.update_version = ""
+                    s.update_url = ""
+                    s.update_page_url = ""
+                    if manual && !(s.tab is .Settings) { s.notice = "Corti ${APP_VERSION} is up to date." }
+                }
+                return true
+            }
+            if outcome.kind == 19u64 {
+                s.soloist_downloading = false
+                if outcome.update_error.len() > 0u64 {
+                    s.notice = outcome.update_error.clone()
+                } else {
+                    let root = if outcome.update_root.len() > 0u64 { outcome.update_root.clone() } else { soloist_install_dir() }
+                    let bin = std.path.join(root, soloist_binary_name())
+                    s.config.soloist_path = bin.clone()
+                    s.soloist_found = true
+                    let saved = config_save(s.config)
+                    if saved { s.file_config = s.config.clone() }
+                    s.notice = if saved { "Soloist updated." } else { "Soloist updated, but saving its path failed." }
+                    player.Player.reconfigure() catch { err => { let _ = err } }
+                    refresh_from_player(mut s)
+                }
+                return true
+            }
+            if outcome.kind == 18u64 {
+                if outcome.update_error.len() > 0u64 {
+                    s.update_installing = false
+                    s.update_error = outcome.update_error.clone()
+                    s.notice = outcome.update_error.clone()
+                } else {
+                    s.notice = "Installing update and restarting…"
+                    session_save(s)
+                    cmds.quit()
+                }
+                return true
+            }
+            if outcome.kind == 5u64 {
+                if s.pending_meta > 0 { s.pending_meta -= 1u64 }
+                let pid = outcome.playlist_id.clone()
+                match outcome.error {
+                    .Some(_) => {
+                        for j in 0..s.tabs.len() {
+                            if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { s.tabs[j].meta_loaded = false }
+                        }
+                    }
+                    .None => {
+                        if outcome.playlist_info is .Some(info) {
+                            for j in 0..s.tabs.len() {
+                                if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid {
+                                    s.tabs[j].description = info.description.clone()
+                                    s.tabs[j].owner = info.owner.clone()
+                                    s.tabs[j].track_count = info.track_count
+                                    s.tabs[j].followers = info.followers
+                                    if info.snapshot_id.len() > 0u64 { s.tabs[j].snapshot_id = info.snapshot_id.clone() }
+                                    s.tabs[j].meta_loaded = true
+                                    save_playlist_cache_from_tab(s, j)
+                                }
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 4u64 || outcome.kind == 2u64 {
+                s.playlists_loading = false
+                match outcome.error {
+                    .Some(err) => { s.playlists_error = spotify.Error.message(err) }
+                    .None => {
+                        s.playlists_error = ""
+                        s.liked_auth_needed = outcome.liked_error is .Some(err) && err is .Api { status: 403u16, .. }
+                        // Liked Songs is not a playlist object in the Web API: present it as a
+                        // synthetic first entry whose tracks come from /v1/me/tracks.
+                        let list: Vec<spotify.Playlist> = [spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: outcome.liked_total, owner: "You", description: "Your saved tracks" }]
+                        for p in outcome.playlists {
+                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative, snapshot_id: p.snapshot_id.clone() })
+                        }
+                        s.playlists = move list
+                        if outcome.user_id.len() > 0u64 { s.user_id = outcome.user_id.clone() }
+                    }
+                }
+                if outcome.kind == 4u64 {
+                    if s.device_menu_open { refresh_devices(mut s) }
+                    s.for_you_loaded = false
+                    s.for_you_auth_needed = false
+                    s.for_you_error = ""
+                    if s.tab is .Playlists { maybe_refresh_for_you(mut s) }
+                }
+                return true
+            }
+            if outcome.kind == 11u64 {
+                if s.pending_previews > 0 { s.pending_previews -= 1u64 }
+                let pid = outcome.playlist_id.clone()
+                let failed = outcome.error is .Some(_)
+                let tracks = outcome.tracks
+                if !failed {
+                    for t in tracks {
+                        if t.uri.len() > 0u64 && t.art_url.len() > 0u64 {
+                            queue_art_job(mut s, t.uri, t.art_url)
+                        }
+                    }
+                }
+                for i in 0..s.playlist_previews.len() {
+                    if s.playlist_previews[i].key == pid {
+                        s.playlist_previews[i].status = if failed { 2u8 } else { 1u8 }
+                        if !failed { s.playlist_previews[i].tracks = tracks.clone() }
+                        break
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 13u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = mutation_error_message(err) }
+                    .None => {
+                        s.notice = "Added to Liked Songs"
+                        for i in 0..s.playlists.len() {
+                            if s.playlists[i].id == spotify.LIKED_PLAYLIST_ID { s.playlists[i].track_count += 1u64 }
+                        }
+                        for i in 0..s.tabs.len() {
+                            if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID { s.tabs[i].track_count += 1u64 }
+                        }
+                        mark_playlist_tab_dirty(mut s, spotify.LIKED_PLAYLIST_ID)
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 14u64 {
+                let pid = outcome.playlist_id.clone()
+                match outcome.error {
+                    .Some(err) => { s.notice = mutation_error_message(err) }
+                    .None => {
+                        let pl_name = ""
+                        for i in 0..s.playlists.len() {
+                            if s.playlists[i].id == pid {
+                                s.playlists[i].track_count += 1u64
+                                pl_name = s.playlists[i].name.clone()
+                            }
+                        }
+                        for i in 0..s.tabs.len() {
+                            if s.tabs[i].kind == 1u8 && s.tabs[i].key == pid { s.tabs[i].track_count += 1u64 }
+                        }
+                        mark_playlist_tab_dirty(mut s, pid)
+                        if pl_name.len() > 0u64 {
+                            s.notice = "Added to ${pl_name}"
+                        } else {
+                            s.notice = "Added to playlist"
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 17u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = mutation_error_message(err) }
+                    .None => {
+                        s.notice = "Removed from Liked Songs"
+                        for i in 0..s.playlists.len() {
+                            if s.playlists[i].id == spotify.LIKED_PLAYLIST_ID && s.playlists[i].track_count > 0u64 { s.playlists[i].track_count -= 1u64 }
+                        }
+                        let uri = s.pending_liked_uri.clone()
+                        let removed_locally = remove_liked_uri_from_open_tabs(mut s, uri)
+                        for i in 0..s.tabs.len() {
+                            if s.tabs[i].kind == 1u8 && s.tabs[i].key == spotify.LIKED_PLAYLIST_ID {
+                                if s.tabs[i].track_count > 0u64 { s.tabs[i].track_count -= 1u64 }
+                                if !removed_locally {
+                                    s.tabs[i].needs_refresh = true
+                                    let active = match s.active_tab { .Some(a) => a == i, .None => false }
+                                    if active { refresh_dirty_playlist_tab(mut s, i) }
+                                }
+                            }
+                        }
+                        s.pending_liked_uri = ""
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 15u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = mutation_error_message(err) }
+                    .None => {
+                        match outcome.artist {
+                            .Some(a) => {
+                                open_artist(mut s, a)
+                                session_save(s)
+                                cmds.after(std.time.millis(80), Msg.SearchPoll)
+                            }
+                            .None => { s.notice = "Could not find that artist." }
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 16u64 {
+                match outcome.error {
+                    .Some(err) => { s.notice = mutation_error_message(err) }
+                    .None => {
+                        let want = std.text.lower(s.track_menu_track.album)
+                        let chosen: Option<spotify.Album> = .None
+                        for i in 0..outcome.albums.len() {
+                            if chosen is .None && std.text.lower(outcome.albums[i].name) == want {
+                                chosen = .Some(outcome.albums[i].clone())
+                            }
+                        }
+                        if chosen is .None && outcome.albums.len() > 0u64 {
+                            chosen = .Some(outcome.albums[0].clone())
+                        }
+                        match chosen {
+                            .Some(al) => {
+                                open_album(mut s, al)
+                                session_save(s)
+                                cmds.after(std.time.millis(80), Msg.SearchPoll)
+                            }
+                            .None => { s.notice = "Could not find that album." }
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.kind == 12u64 {
+                let pid = outcome.playlist_id.clone()
+                let tab_idx: Option<u64> = .None
+                for j in 0..s.tabs.len() {
+                    if s.tabs[j].kind == 2u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
+                }
+                match tab_idx {
+                    .Some(ti) => {
+                        s.tabs[ti].loading = false
+                        match outcome.error {
+                            .Some(err) => {
+                                s.tabs[ti].error = spotify.Error.message(err)
+                            }
+                            .None => {
+                                s.tabs[ti].error = ""
+                                if outcome.artist is .Some(a) {
+                                    if a.name.len() > 0u64 { s.tabs[ti].title = a.name.clone() }
+                                    if a.image_url.len() > 0u64 { s.tabs[ti].image_url = a.image_url.clone() }
+                                    if a.genres.len() > 0u64 { s.tabs[ti].description = a.genres.clone() }
+                                    s.tabs[ti].followers = a.followers
+                                }
+                                s.tabs[ti].tracks = outcome.tracks
+                                s.tabs[ti].albums = outcome.albums
+                                s.tabs[ti].track_count = s.tabs[ti].tracks.len()
+                                queue_tab_art(mut s, ti)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                return true
+            }
+            if outcome.kind == 3u64 {
+                if s.pending_tracks > 0 { s.pending_tracks -= 1u64 }
+                let pid = if outcome.playlist_id.len() > 0 { outcome.playlist_id.clone() } else { s.pending_playlist_id.clone() }
+                let tab_idx: Option<u64> = .None
+                for j in 0..s.tabs.len() {
+                    if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
+                }
+                let first_page = outcome.track_offset == 0u64
+                let load_ok = outcome.error is .None
+                if tab_idx is .Some(ti) {
+                    if first_page { s.tabs[ti].loading = false }
+                    let keep_loading = false
+                    match outcome.error {
+                        .Some(err) => {
+                            s.tabs[ti].tracks_loading = false
+                            if first_page { s.tabs[ti].error = spotify.Error.message(err) }
+                        }
+                        .None => {
+                            s.tabs[ti].error = ""
+                            let tab_key = s.tabs[ti].key.clone()
+                            let tab_title = s.tabs[ti].title.clone()
+                            let tab_image = s.tabs[ti].image_url.clone()
+                            let prepared: Vec<spotify.Track> = []
+                            for tr in outcome.tracks {
+                                let t = tr.clone()
+                                if tab_key.starts_with("album:") {
+                                    if t.album.len() == 0u64 { t.album = tab_title.clone() }
+                                    if t.art_url.len() == 0u64 { t.art_url = tab_image.clone() }
+                                }
+                                prepared.push(t)
+                            }
+                            if first_page {
+                                s.tabs[ti].tracks = move prepared
+                            } else {
+                                for tr in prepared { s.tabs[ti].tracks.push(tr.clone()) }
+                            }
+                            // Keep the VList (and its scroll offset); ensure_active_track_list
+                            // rebuilds it for the new length. Force sort cache recomputation.
+                            s.tabs[ti].sorted_sort = 0
+                            s.tabs[ti].sorted_len = 0
+                            s.tabs[ti].filtered_cache = []
+                            s.tabs[ti].filtered_filter = ""
+                            s.tabs[ti].filtered_sort = 0
+                            s.tabs[ti].filtered_len = 0
+                            if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.tabs[ti].tracks.len() }
+                            if outcome.playlist_info is .Some(info) {
+                                if info.owner.len() > 0 { s.tabs[ti].owner = info.owner.clone() }
+                                if info.description.len() > 0 { s.tabs[ti].description = info.description.clone() }
+                                if info.track_count > 0 { s.tabs[ti].track_count = info.track_count }
+                                if info.followers > 0 { s.tabs[ti].followers = info.followers }
+                                if info.snapshot_id.len() > 0u64 { s.tabs[ti].snapshot_id = info.snapshot_id.clone() }
+                                s.tabs[ti].meta_loaded = true
+                            }
+                            s.tabs[ti].tracks_next_offset = outcome.tracks_next_offset
+                            s.tabs[ti].tracks_loading = outcome.tracks_more
+                            s.tabs[ti].tracks_complete = !outcome.tracks_more
+                            keep_loading = outcome.tracks_more
+                        }
+                    }
+                    if keep_loading { request_tab_tracks_chunk(mut s, ti) }
+                    if !keep_loading && load_ok { save_playlist_cache_from_tab(s, ti) }
+                    if !keep_loading && s.tabs[ti].needs_refresh { refresh_dirty_playlist_tab(mut s, ti) }
+                }
+                return true
+            }
+            if outcome.kind == 25u64 {
+                let pid = outcome.playlist_id.clone()
+                s.syncing_playlists = without_str(s.syncing_playlists, pid)
+                match outcome.error {
+                    .Some(_) => {}
+                    .None => {
+                        let tab_idx: Option<u64> = .None
+                        for j in 0..s.tabs.len() {
+                            if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
+                        }
+                        let snapshot = outcome.playlist_snapshot.clone()
+                        let unchanged = outcome.playlist_unchanged
+                        let info_opt = outcome.playlist_info
+                        match tab_idx {
+                            .Some(ti) => {
+                                let before_snapshot = s.tabs[ti].snapshot_id.clone()
+                                if info_opt is .Some(info) {
+                                    if info.description.len() > 0 || s.tabs[ti].description.len() == 0 { s.tabs[ti].description = info.description.clone() }
+                                    if info.owner.len() > 0 { s.tabs[ti].owner = info.owner.clone() }
+                                    if info.image_url.len() > 0 { s.tabs[ti].image_url = info.image_url.clone() }
+                                    if info.followers > 0 { s.tabs[ti].followers = info.followers }
+                                    if info.track_count > 0 { s.tabs[ti].track_count = info.track_count }
+                                    if info.snapshot_id.len() > 0 { s.tabs[ti].snapshot_id = info.snapshot_id.clone() }
+                                    s.tabs[ti].meta_loaded = true
+                                }
+                                if snapshot.len() > 0 && (s.tabs[ti].snapshot_id.len() == 0 || !unchanged) {
+                                    s.tabs[ti].snapshot_id = snapshot.clone()
+                                }
+                                if !unchanged {
+                                    let old = clone_tracks(s.tabs[ti].tracks)
+                                    let fresh = outcome.tracks
+                                    let old_n = old.len()
+                                    let fresh_n = fresh.len()
+                                    let matches = fresh_n >= old_n
+                                    if matches {
+                                        for i in 0..old_n {
+                                            if old[i].uri != fresh[i].uri { matches = false; break }
+                                        }
+                                    }
+                                    let appended = matches && fresh_n > old_n
+                                    let active = match s.active_tab { .Some(a) => a == ti, .None => false }
+                                    if appended && old_n > 0u64 && active {
+                                        let added = fresh_n - old_n
+                                        let title = s.tabs[ti].title.clone()
+                                        s.notice = if added == 1u64 { "1 new song added to ${title}" } else { "${added} new songs added to ${title}" }
+                                    }
+                                    s.tabs[ti].tracks = fresh
+                                    if outcome.liked_total > 0u64 {
+                                        s.tabs[ti].track_count = outcome.liked_total
+                                    } else if s.tabs[ti].track_count == 0u64 {
+                                        s.tabs[ti].track_count = fresh_n
+                                    }
+                                    s.tabs[ti].tracks_complete = true
+                                    s.tabs[ti].tracks_loading = false
+                                    s.tabs[ti].loading = false
+                                    s.tabs[ti].error = ""
+                                    s.tabs[ti].tracks_next_offset = fresh_n
+                                    s.tabs[ti].sorted_sort = 0u64
+                                    s.tabs[ti].sorted_len = 0u64
+                                    s.tabs[ti].sorted_cache = []
+                                    s.tabs[ti].filtered_cache = []
+                                    s.tabs[ti].filtered_filter = ""
+                                    s.tabs[ti].filtered_sort = 0u64
+                                    s.tabs[ti].filtered_len = 0u64
+                                    let synced_count = s.tabs[ti].track_count
+                                    for i in 0..s.playlists.len() {
+                                        if s.playlists[i].id == pid {
+                                            s.playlists[i].track_count = synced_count
+                                            if snapshot.len() > 0 { s.playlists[i].snapshot_id = snapshot.clone() }
+                                        }
+                                    }
+                                }
+                                if !unchanged || s.tabs[ti].snapshot_id != before_snapshot {
+                                    save_playlist_cache_from_tab(s, ti)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                return true
+            }
+            if outcome.generation != s.search_generation {
+                return true
+            }
+            // Songs arrive first; show them immediately while playlists/albums/artists load.
+            if outcome.search_partial {
+                if s.search_is_palette {
+                    s.palette_results = clone_tracks(outcome.tracks)
+                    return true
+                }
+                let query = s.pending_query.clone()
+                s.tracks = clone_tracks(outcome.tracks)
+                let tabs = clone_tracks(s.tracks)
+                let empty_pls: Vec<spotify.Playlist> = []
+                let empty_albs: Vec<spotify.Album> = []
+                let empty_ars: Vec<spotify.Artist> = []
+                let tab_idx: Option<u64> = .None
+                for j in 0..s.tabs.len() {
+                    if s.tabs[j].kind == 0u8 && s.tabs[j].key == query { tab_idx = .Some(j); break }
+                }
+                match tab_idx {
+                    .Some(ti) => {
+                        s.tabs[ti].tracks = tabs
+                        s.tabs[ti].playlists = empty_pls
+                        s.tabs[ti].albums = empty_albs
+                        s.tabs[ti].artists = empty_ars
+                        s.tabs[ti].loading = false
+                        s.tabs[ti].error = ""
+                    }
+                    .None => {
+                        s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks: tabs, playlists: empty_pls, albums: empty_albs, artists: empty_ars })
+                        tab_idx = .Some(s.tabs.len() - 1)
+                    }
+                }
+                match tab_idx {
+                    .Some(ti) => refresh_tab_search_hits(mut s, ti),
+                    .None => {}
+                }
+                s.active_tab = tab_idx
+                s.tab = .Search
+                s.phase = Phase.Results
+                s.notice = ""
+                session_save(s)
+                return true
+            }
+            s.searching = false
+            match outcome.error {
+                .Some(err) => {
+                    s.notice = ""
+                    if s.search_is_palette {
+                        s.search_is_palette = false
+                        s.palette_searching = false
+                        s.palette_results = []
+                        s.palette_playlists = []
+                        s.palette_albums = []
+                        s.palette_artists = []
+                        return true
+                    }
+                    let msg = spotify.Error.message(err)
+                    let q = s.pending_query.clone()
+                    for j in 0..s.tabs.len() {
+                        if s.tabs[j].kind == 0u8 && s.tabs[j].key == q {
+                            s.tabs[j].loading = false
+                            s.tabs[j].error = msg.clone()
+                        }
+                    }
+                    s.active_tab = .None
+                    s.error = msg
+                    s.phase = Phase.Failed
+                    session_save(s)
+                    return true
+                }
+                .None => {}
+            }
+            let found = outcome.tracks
+            let found_pls = outcome.playlists
+            let found_albums = outcome.albums
+            let found_artists = outcome.artists
+            if s.search_is_palette {
+                s.search_is_palette = false
+                s.palette_searching = false
+                if s.palette_open {
+                    s.palette_results = clone_tracks(found)
+                    s.palette_playlists = clone_playlists(found_pls)
+                    s.palette_albums = clone_albums(found_albums)
+                    s.palette_artists = clone_artists(found_artists)
+                    let palette_tracks = clone_tracks(s.palette_results)
+                    for t in palette_tracks {
+                        if t.art_url.len() > 0u64 { queue_art_job(mut s, t.uri.clone(), t.art_url.clone()) }
+                    }
+                }
+                return true
+            }
+            let query = s.pending_query.clone()
+            s.tracks = clone_tracks(found)
+            let tabs = clone_tracks(s.tracks)
+            let tab_pls = clone_playlists(found_pls)
+            let tab_albums = clone_albums(found_albums)
+            let tab_artists = clone_artists(found_artists)
+            // Each search result set becomes its own titlebar tab (keyed by query).
+            let tab_idx: Option<u64> = .None
+            for j in 0..s.tabs.len() {
+                if s.tabs[j].kind == 0u8 && s.tabs[j].key == query { tab_idx = .Some(j); break }
+            }
+            match tab_idx {
+                .Some(ti) => {
+                    s.tabs[ti].tracks = tabs
+                    s.tabs[ti].playlists = tab_pls
+                    s.tabs[ti].albums = tab_albums
+                    s.tabs[ti].artists = tab_artists
+                    s.tabs[ti].loading = false
+                    s.tabs[ti].error = ""
+                }
+                .None => {
+                    s.tabs.push(OpenTab { kind: 0, key: query.clone(), title: query.clone(), tracks: tabs, playlists: tab_pls, albums: tab_albums, artists: tab_artists })
+                    tab_idx = .Some(s.tabs.len() - 1)
+                }
+            }
+            match tab_idx {
+                .Some(ti) => refresh_tab_search_hits(mut s, ti),
+                .None => {}
+            }
+            s.active_tab = tab_idx
+            s.tab = .Search
+            s.phase = Phase.Results
+            s.notice = ""
+            true
+        }
+        .None => false
+    }
+}
