@@ -597,9 +597,35 @@ test "notices render as a top-right toast" {
     let sh = ui.FakeShell {}
     let text = ui.OutlineText {}
     let _ = w.step_with(st, mut sh, text, draw)
-    let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast")
+    let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast").index(0u64)
     assert w.slab.v.decl.find(toast.child("message")) is .Some(_)
     assert w.slab.v.decl.find(toast.child("ic")) is .Some(_)
+}
+
+test "long error notices are marked as errors and expand fully on hover" {
+    assert notice_is_error("Soloist disconnected unexpectedly. Restart Corti to reconnect.")
+    assert notice_is_error("Radio could not add more songs: Spotify answered 429.")
+    assert !notice_is_error("Added to Liked Songs")
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = sample_state("results")
+        st.notice = "Soloist disconnected unexpectedly. 2026-12-31 07:43:08.128: api: websocket server stopped. Restart Corti to reconnect."
+        let w = ui.Scene.open<Msg>(1024u64, 900.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast").index(0u64)
+        let .Some(tix) = w.slab.shown.find(toast) else { assert false; return }
+        let before_w = w.slab.shown.presented[tix].w
+        let tr = w.slab.shown.presented[tix]
+        w.input_with(mut st, ui.Input.Move { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5 }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.step_with(st, mut sh, text, draw)
+        let .Some(tix2) = w.slab.shown.find(toast) else { assert false; return }
+        let after_w = w.slab.shown.presented[tix2].w
+        assert after_w > before_w + 40.0
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "a player failure is reported in the notice line" {
@@ -699,7 +725,7 @@ test "an engine failure puts the app on the sign-in card with the error" {
 }
 
 test "every sample screen draws in a headless scene" {
-    for mode in ["welcome", "loading", "signin", "signingin", "ready", "failed", "empty", "results"] {
+    for mode in ["welcome", "loading", "signin", "signingin", "ready", "failed", "empty", "results", "radio", "radios", "foryou", "settings"] {
         let st = sample_state(mode)
         let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
         w.prefer(.Instant)
@@ -1914,6 +1940,37 @@ test "session remembers open tabs, queue, now playing and volume" {
         assert paused.now.state is .Paused
         assert paused.restore_paused_ready
     }
+}
+
+test "resumed session seeks to the saved position instead of restarting at 0:00" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        let t1 = spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 200_000, uri: "spotify:track:t1" }
+        let t2 = spotify.Track { id: "t2", name: "Two", artists: "A", album: "B", duration_ms: 200_000, uri: "spotify:track:t2" }
+        st.queue = [t1, t2]
+        st.queue_index = 1u64
+        st.restore_paused_ready = true
+        st.restore_position_ms = 30_000u64
+        st.now = player.NowPlaying { state: .Paused, name: "Two", artist: "A", album: "B", uri: "spotify:track:t2", duration_ms: 200_000, position_ms: 30_000 }
+        // A Soloist snapshot after relaunch reports its own restored session at 0:00.
+        apply_snapshot(mut st, player.Snapshot { account: .Ready, now: player.NowPlaying { state: .Playing, name: "Two", artist: "A", album: "B", uri: "spotify:track:t2", duration_ms: 200_000, position_ms: 0, queue_active: true } })
+        assert st.now.state is .Paused
+        assert st.now.position_ms == 30_000u64
+        assert st.restore_paused_ready
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.TogglePlay, mut cmds)
+        let r = recorded(rec)
+        assert r.queued.len() == 2u64 && r.start == 1u64
+        assert r.seeks == 0u64
+        assert st.now.state is .Playing && st.now.position_ms == 30_000u64
+        let seek_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.RestoreSeek, mut seek_cmds)
+        let r2 = recorded(rec)
+        assert r2.seeks == 1u64 && r2.seek_ms == 30_000u64
+        assert st.now.position_ms == 30_000u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "PKCE challenge matches the RFC 7636 test vector" {
@@ -3564,7 +3621,7 @@ test "permission notices render a reconnect Spotify button" {
         let sh = ui.FakeShell {}
         let text = ui.OutlineText {}
         let _ = w.step_with(st, mut sh, text, draw)
-        let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast")
+        let toast = ui.key("root").child("shellwrap").child("toastanchor").child("toast").index(0u64)
         assert w.slab.v.decl.find(toast.child("toastconnect")) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
@@ -3971,6 +4028,162 @@ test "track menu hides Go to artist on that artist page and Go to album on that 
         let _ = w2.step_with(st, mut sh2, text2, draw)
         assert w2.slab.v.decl.find(card.child("goartist").index(0u64)) is .Some(_)
         assert w2.slab.v.decl.find(card.child("goalbum").index(0u64)) is .None
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "coverless playlists in Your Library request collage previews" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tab = .Playlists
+        st.library_tab = 0u64
+        st.user_token = .Some(spotify.UserToken { access_token: "tok" })
+        st.playlists = [spotify.Playlist { id: "nocover", name: "No Cover", uri: "spotify:playlist:nocover", track_count: 10 }]
+        let _ = queue_needed_playlist_previews(mut st)
+        assert recorded(rec).playlist_preview_fetches == 1u64
+        assert st.pending_previews == 1u64
+        // Already-requested previews are not refetched on the next update.
+        let _ = queue_needed_playlist_previews(mut st)
+        assert recorded(rec).playlist_preview_fetches == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "album tab header and tab chip use the album cover" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab {
+            kind: 1
+            key: "album:al1"
+            title: "Discovery"
+            description: "Album - 2001"
+            owner: "Daft Punk"
+            track_count: 1
+            meta_loaded: true
+            image_url: "https://img.example/discovery.jpg"
+            tracks: [spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t1" }]
+        }]
+        st.active_tab = .Some(0u64)
+        let _ = queue_needed_playlist_previews(mut st)
+        assert str_in(st.art_pending, "spotify:album:al1")
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let cover = ui.key("root").child("shellwrap").child("shell").child("plmeta").child("plcover")
+        assert w.slab.v.decl.find(cover.child("bg")) is .Some(_)
+        let tab_cover = ui.key("root").child("top").child("left").child("opentabs").child("tabrow").index(0u64).child("t").child("vis").child("pland")
+        assert w.slab.v.decl.find(tab_cover.child("bg")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "track menu flyouts open by click and keyboard" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "utok" })
+        st.user_id = "me"
+        st.playlists = [spotify.Playlist { id: "p1", name: "Road Trip", uri: "spotify:playlist:p1", track_count: 5, owner: "You", owner_id: "me" }]
+        let tr = spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t1" }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(tr), mut cmds)
+        // Click pins the radio flyout open.
+        update(mut st, move Msg.TrackMenuCommand(9u64, 0u64), mut cmds)
+        assert st.track_menu_open && st.track_menu_flyout == 1u8
+        // Keyboard: open the playlist flyout, move to the first playlist, activate it.
+        update(mut st, move Msg.TrackMenuCommand(4u64, 0u64), mut cmds)
+        assert st.track_menu_flyout == 2u8
+        update(mut st, move Msg.TrackMenuActivate, mut cmds)
+        assert !st.track_menu_open
+        assert recorded(rec).playlist_adds == 1u64 && recorded(rec).playlist_add_id == "p1"
+        // Keyboard-only flow: Down/Down to Start radio, Right opens the flyout, Enter starts it.
+        let cmds2 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t2", name: "Two", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t2" }), mut cmds2)
+        update(mut st, move Msg.TrackMenuNext, mut cmds2)
+        update(mut st, move Msg.TrackMenuNext, mut cmds2)
+        update(mut st, move Msg.TrackMenuRight, mut cmds2)
+        assert st.track_menu_flyout == 1u8 && st.track_menu_focus == 0u64
+        update(mut st, move Msg.TrackMenuNext, mut cmds2)
+        assert st.track_menu_focus == 1u64
+        update(mut st, move Msg.TrackMenuActivate, mut cmds2)
+        assert !st.track_menu_open
+        assert recorded(rec).radio_calls == 1u64 && recorded(rec).radio_kind == 1u64
+        // Left arrow backs out of a pinned flyout to its parent row.
+        let cmds3 = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(spotify.Track { id: "t3", name: "Three", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t3" }), mut cmds3)
+        update(mut st, move Msg.TrackMenuNext, mut cmds3)
+        update(mut st, move Msg.TrackMenuNext, mut cmds3)
+        update(mut st, move Msg.TrackMenuRight, mut cmds3)
+        update(mut st, move Msg.TrackMenuLeft, mut cmds3)
+        assert st.track_menu_open && st.track_menu_flyout == 0u8 && st.track_menu_focus == 2u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "radio tab uses the gradient radio cover in header and tab chip" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.tabs = [OpenTab { kind: 1, key: "radio:track:1", title: "Radio", description: "Song radio", owner: "Corti Radio", track_count: 1, meta_loaded: true, tracks: [
+            spotify.Track { id: "t1", name: "One", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t1" }
+        ] }]
+        st.active_tab = .Some(0u64)
+        let w = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let cover = ui.key("root").child("shellwrap").child("shell").child("plmeta").child("plcover")
+        assert w.slab.v.decl.find(cover.child("base")) is .Some(_)
+        assert w.slab.v.decl.find(cover.child("iconrow").child("ic")) is .Some(_)
+        let tab_cover = ui.key("root").child("top").child("left").child("opentabs").child("tabrow").index(0u64).child("t").child("vis").child("pland")
+        assert w.slab.v.decl.find(tab_cover.child("base")) is .Some(_)
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "generated radios are saved to the Radios tab and reopen from cache" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        let tr = spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1" }
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenTrackMenu(tr), mut cmds)
+        update(mut st, move Msg.TrackMenuCommand(7u64, 0u64), mut cmds)
+        let key = recorded(rec).radio_key.clone()
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 23u64, radio_key: key.clone(), tracks: [
+                spotify.Track { id: "t2", name: "Two", artists: "Similar", album: "X", duration_ms: 1000, uri: "spotify:track:t2" }
+            ] })
+        })
+        let poll = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.SearchPoll, mut poll)
+        assert st.radios.len() == 1u64
+        assert st.radios[0].key == key
+        assert st.radios[0].title == "One More Time Radio"
+        assert st.radios[0].tracks.len() == 2u64
+        let saved_file = std.sys.Fs.read_text(radios_path()) ?? ""
+        assert saved_file.contains("One More Time Radio")
+        let loaded = radios_load()
+        assert loaded.len() == 1u64 && loaded[0].key == key
+
+        // Switch to the Radios library section, close all tabs, then reopen the saved radio.
+        st.active_tab = .None
+        let tab_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.LibraryTab(2u64), mut tab_cmds)
+        assert st.tab is .Playlists && st.library_tab == 2u64 && st.active_tab is .None
+        st.tabs = []
+        let open_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenRadio(0u64), mut open_cmds)
+        assert st.tabs.len() == 1u64
+        assert st.tabs[0].key == key && st.tabs[0].title == "One More Time Radio"
+        assert st.tabs[0].tracks.len() == 2u64
+        assert st.active_tab is .Some(0u64)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }

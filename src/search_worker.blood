@@ -19,8 +19,8 @@ pub struct ArtJob {
     pub px: ArtPixels = ArtPixels {}
 }
 
-/// One worker command: `kind` 0 = search, 1 = fetch one artwork image, 2 = fetch user
-/// playlists, 3 = fetch a playlist's tracks, 4 = exchange an OAuth code and fetch playlists.
+/// One worker command: `kind` selects the operation (search, artwork, library, playlist,
+/// album/artist pages, radio, AI curation, updates, ...); the other fields carry its payload.
 pub struct SearchCmd {
     pub kind: u64 = 0
     pub generation: u64 = 0
@@ -55,8 +55,8 @@ pub struct SearchCmd {
 }
 
 /// One worker outcome: search results / playlist tracks (`tracks`), playlists (`playlists`),
-/// an OAuth completion (`user_token`), or one artwork image (`art_uri` set). `kind` echoes
-/// the command kind (0 for search and art).
+/// an OAuth completion (`user_token`), a radio station or one artwork image (`art_uri` set).
+/// `kind` identifies the outcome type (search, art, radio, AI, library, ...).
 pub struct SearchOutcome {
     pub kind: u64 = 0
     pub generation: u64 = 0
@@ -1389,7 +1389,8 @@ pub fn update_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.sync.
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 17u64 {
                 let root = cmd.update_root.clone()
-                let ok = run_soloist_download(root)
+                let url = cmd.update_url.clone()
+                let ok = run_soloist_download(url, root)
                 let outcome = if ok {
                     SearchOutcome { kind: 19, update_root: root }
                 } else {

@@ -37,11 +37,19 @@ pub fn on_windows() -> bool {
     std.os.target_os() == 2u8
 }
 
+/// True on the Linux build (`std.os.target_os() == 0`).
+@budget(max_heap_allocs: 0)
+pub fn on_linux() -> bool {
+    std.os.target_os() == 0u8
+}
+
 /// System italic font file registered for the app's `FACE_ITALIC` slot.
 pub fn italic_font_path() -> str needs { std.sys.Env } {
     if on_windows() {
         let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
         std.path.join(std.path.join(root, "Fonts"), "segoeuii.ttf")
+    } else if on_linux() {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf"
     } else {
         "/System/Library/Fonts/SFNSItalic.ttf"
     }
@@ -54,7 +62,7 @@ pub fn platform_display_name() -> str {
 
 /// Modifier glyph used for shortcuts in UI copy (`⌘` on macOS, `Ctrl` on Windows/Linux).
 pub fn mod_key_label() -> str {
-    if on_windows() { "Ctrl" } else { "⌘" }
+    if on_windows() || on_linux() { "Ctrl" } else { "⌘" }
 }
 
 /// User home directory: `$HOME`, falling back to `%USERPROFILE%` on Windows where `HOME`
@@ -90,7 +98,8 @@ pub fn config_path() -> str needs { std.sys.Env } {
 
 /// Parses `key = value` lines. Blank lines and `#` comments are skipped; unknown keys are ignored.
 /// Accepted keys: `client_id` / `SPOTIFY_CLIENT_ID`, `client_secret` / `SPOTIFY_CLIENT_SECRET`,
-/// `soloist_path`, `soloist_api_key`, `soloist_device`, and the optional `ai_*` curator keys.
+/// `soloist_path`, `soloist_api_key`, `soloist_device`, `radio_autoplay`, and the optional
+/// `ai_*` curator keys.
 pub fn config_parse(text: str) -> Config {
     let cfg = Config {}
     for line in text.lines() {

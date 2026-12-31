@@ -6,6 +6,35 @@
 /// `empty` (no search matches), `failed` (search error card).
 namespace corti
 
+priv fn sample_clone_tracks(list: Vec<spotify.Track>) -> Vec<spotify.Track> {
+    let out: Vec<spotify.Track> = []
+    for t in list { out.push(clone_track(t)) }
+    out
+}
+
+priv fn sample_session_tracks(tracks: Vec<spotify.Track>) -> Vec<SessionTrack> {
+    let out: Vec<SessionTrack> = []
+    for t in tracks {
+        out.push(SessionTrack { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone(), artist_id: t.artist_id.clone(), album_id: t.album_id.clone() })
+    }
+    out
+}
+
+priv fn sample_for_you_mixes(tracks: Vec<spotify.Track>) -> Vec<ForYouMix> {
+    let out: Vec<ForYouMix> = []
+    out.push(ForYouMix { key: "for-you:on-repeat", name: "On Repeat", description: "Your top tracks from the last 4 weeks.", tracks: sample_clone_tracks(tracks), ai: false, colors: normalize_mix_colors([], 0u64), icon: "history" })
+    out.push(ForYouMix { key: "for-you:ai-demo", name: "Late Night Drive", description: "AI-curated picks from your listening.", tracks: sample_clone_tracks(tracks), ai: true, colors: normalize_mix_colors(["#112233", "#445566", "#778899"], 1u64), icon: "sparkles" })
+    out
+}
+
+priv fn sample_ai_history() -> Vec<AiCall> {
+    [
+        AiCall { time_text: "2026-12-31 07:43", provider: "opencode", model: "gpt-6-luna", purpose: "Radio", ok: true, summary: "Radio - 25 tracks", cost_text: "$0.00012", track_count: 25, prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 }
+        AiCall { time_text: "2026-12-31 07:42", provider: "opencode", model: "gpt-6-luna", purpose: "Continue playing", ok: true, summary: "Continue playing - 25 tracks", cost_text: "$0.00010", track_count: 25, prompt_tokens: 90, completion_tokens: 25, total_tokens: 115 }
+        AiCall { time_text: "2026-12-31 07:40", provider: "opencode", model: "gpt-6-luna", purpose: "For You", ok: true, summary: "2 mixes - 10 tracks", cost_text: "$0.00018", mix_count: 2, track_count: 10, prompt_tokens: 150, completion_tokens: 40, total_tokens: 190 }
+    ]
+}
+
 pub fn sample_state(mode: str) -> State {
     let s = State {}
     s.demo = true
@@ -105,8 +134,30 @@ pub fn sample_state(mode: str) -> State {
     for t in s.tracks { demoTracks.push(t.clone()) }
     s.tabs = [
         OpenTab { kind: 0, key: "daft punk", title: "daft punk", tracks: demoTracks }
+        OpenTab { kind: 1, key: "radio:demo-1", title: "One More Time Radio", description: "Song radio based on Daft Punk.", owner: "Corti Radio", track_count: 5, meta_loaded: true, tracks: sample_clone_tracks(s.tracks) }
         OpenTab { kind: 0, key: "session", title: "Session" }
     ]
     s.active_tab = .Some(0u64)
+    s.ai_history = sample_ai_history()
+    s.radios = [SavedRadio { key: "radio:demo-1", title: "One More Time Radio", description: "Song radio based on Daft Punk.", kind: 0, tracks: sample_session_tracks(s.tracks), saved_ns: 0, saved_text: "2026-12-31 07:43" }]
+    if mode == "radio" {
+        s.active_tab = .Some(1u64)
+    } else if mode == "radios" {
+        s.tab = .Playlists
+        s.library_tab = 2u64
+        s.active_tab = .None
+    } else if mode == "foryou" {
+        s.user_token = .Some(spotify.UserToken { access_token: "demo", refresh_token: "demo" })
+        s.tab = .Playlists
+        s.library_tab = 1u64
+        s.active_tab = .None
+        s.for_you_local = sample_for_you_mixes(s.tracks)
+        s.for_you = sample_for_you_mixes(s.tracks)
+    } else if mode == "settings" {
+        s.config.ai_opencode_api_key = "oc_sk_demo"
+        s.tab = .Settings
+        s.settings_tab = 1u64
+        s.active_tab = .None
+    }
     s
 }

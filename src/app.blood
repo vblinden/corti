@@ -88,6 +88,19 @@ pub struct SessionTrack {
     pub album_id: str = ""
 }
 
+/// One generated radio station saved for the Radios tab (~/.cache/corti/radios.json).
+@derive(std.Json)
+pub struct SavedRadio {
+    pub key: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    /// 0 = song radio, 1 = artist radio.
+    pub kind: u64 = 0
+    pub tracks: Vec<SessionTrack> = []
+    pub saved_ns: i64 = 0
+    pub saved_text: str = ""
+}
+
 /// Persisted playlist shape for session restore.
 @derive(std.Json)
 pub struct SessionPlaylist {
@@ -234,6 +247,13 @@ pub struct OpenTab {
     pub filtered_len: u64 = 0
 }
 
+/// One keyboard-navigable song-menu action.
+@derive(Copy)
+pub struct MenuAction {
+    pub code: u64 = 0
+    pub arg: u64 = 0
+}
+
 /// One in-flight radio request: a track/artist radio tab or a queue continuation.
 pub struct RadioPending {
     pub key: str = ""
@@ -293,6 +313,7 @@ pub enum Msg {
     PlaylistsRefresh
     OpenPlaylist(u64)
     OpenForYou(u64)
+    OpenRadio(u64)
     ArtistRadio(u64)
     ToggleRadioAutoplay
     AiOpencodeKeyChanged(str)
@@ -376,7 +397,14 @@ pub enum Msg {
     TrackMenuLike
     TrackMenuAddPlaylist(u64)
     TrackMenuCommand(u64, u64)
+    TrackMenuPrev
+    TrackMenuNext
+    TrackMenuLeft
+    TrackMenuRight
+    TrackMenuActivate
     NoticeConnect
+    Noop
+    RestoreSeek
     MediaPoll
     Tick
     Quit
@@ -453,7 +481,7 @@ pub struct State {
     pub soloist_auto_pending: bool = false
     /// Which top tab is showing.
     pub tab: Tab = .Search
-    /// Selected section inside the Playlists (Your Library) view: 0 Playlists, 1 For You.
+    /// Selected section inside the Playlists (Your Library) view: 0 Playlists, 1 For You, 2 Radios.
     pub library_tab: u64 = 0
     /// True once the italic face slot has been registered with the window host.
     pub italic_face_ready: bool = false
@@ -485,6 +513,9 @@ pub struct State {
     /// Session restore: a track that was playing/paused starts in a paused "ready" state and
     /// only begins on the first Play click; apply the saved volume once.
     pub restore_paused_ready: bool = false
+    /// Saved playback position to resume from after a relaunch, and a pending delayed seek.
+    pub restore_position_ms: u64 = 0
+    pub restore_seek_ms: u64 = 0
     pub restore_volume_pending: bool = false
     pub restore_volume: u64 = 40
     /// Throttles periodic Tick session snapshots so big playlists don't stall every second.
@@ -550,6 +581,10 @@ pub struct State {
     pub sort_menu_open: bool = false
     /// Track context menu (right-click / row ... button) state.
     pub track_menu_open: bool = false
+    /// Pinned flyout (0 main, 1 radio, 2 playlists), keyboard focus, and whether keyboard navigation started.
+    pub track_menu_flyout: u8 = 0
+    pub track_menu_focus: u64 = 0
+    pub track_menu_keyboard: bool = false
     pub track_menu_remove_liked: bool = false
     pub track_menu_has_pos: bool = false
     pub track_menu_x: f32 = 0.0
@@ -593,6 +628,8 @@ pub struct State {
     pub for_you_prompt: str = ""
     /// In-flight radio requests (track/artist tabs and queue continuation).
     pub radio_pending: Vec<RadioPending> = []
+    /// Generated radio stations (newest first), persisted for the Radios tab.
+    pub radios: Vec<SavedRadio> = []
     pub radio_continue_pending: bool = false
     /// Stops retrying queue continuation for the current queue after a failed/empty result.
     pub radio_continue_done: bool = false
@@ -624,6 +661,7 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     s.blood_theme = theme_env == "blood" || theme_env == "red"
     s.history = history_load()
     s.ai_history = ai_history_load()
+    s.radios = radios_load()
     s.user_token = user_token_load()
     session_restore(mut s)
     if !s.config.is_complete() {
@@ -724,6 +762,9 @@ priv fn dismiss_overlays(mut s: State) {
     s.palette_searching = false
     s.palette_search_seq += 1u64
     s.track_menu_open = false
+    s.track_menu_flyout = 0
+    s.track_menu_focus = 0
+    s.track_menu_keyboard = false
     s.sort_menu_open = false
     s.device_menu_open = false
 }
@@ -954,14 +995,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
             session_save(s)
         }
+
         .LibraryTab(tab) => {
-            let next = if tab == 1u64 { 1u64 } else { 0u64 }
+            let next = if tab == 2u64 { 2u64 } else if tab == 1u64 { 1u64 } else { 0u64 }
             if next != s.library_tab {
                 s.library_tab = next
                 if next == 1u64 {
                     maybe_refresh_for_you(mut s)
                     if s.for_you_loading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
-                } else {
+                } else if next == 0u64 {
                     maybe_refresh_playlists(mut s)
                 }
             }
@@ -995,13 +1037,23 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
             cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
+        .OpenRadio(i) => {
+            if open_saved_radio(mut s, i) {
+                session_save(s)
+                cmds.after(std.time.millis(80), Msg.SearchPoll)
+            }
+        }
         .ArtistRadio(tab_idx) => {
             start_artist_radio(mut s, tab_idx, mut cmds)
             session_save(s)
         }
         .ToggleRadioAutoplay => {
-            s.config.radio_autoplay = !s.config.radio_autoplay
-            if config_save(s.config) { s.file_config = s.config.clone() }
+            let next = !s.config.radio_autoplay
+            s.config.radio_autoplay = next
+            // Persist only the radio preference, not other unsaved settings-form edits.
+            let saved_cfg = s.file_config.clone()
+            saved_cfg.radio_autoplay = next
+            if config_save(saved_cfg) { s.file_config = saved_cfg.clone() }
         }
         .AiOpencodeKeyChanged(text) => { s.config.ai_opencode_api_key = move text; s.ai_save_msg = ""; s.show_ai_key = true }
         .AiOpencodeModelChanged(text) => { s.config.ai_opencode_model = move text; s.ai_save_msg = "" }
@@ -1222,6 +1274,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .OpenTrackMenu(track) => {
             s.track_menu_open = true
+            s.track_menu_flyout = 0
+            s.track_menu_focus = 0
+            s.track_menu_keyboard = false
             s.track_menu_remove_liked = viewing_liked_songs(s)
             s.track_menu_has_pos = false
             s.track_menu_track = clone_track(track)
@@ -1231,6 +1286,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .OpenTrackMenuAt(track, x, y) => {
             s.track_menu_open = true
+            s.track_menu_flyout = 0
+            s.track_menu_focus = 0
+            s.track_menu_keyboard = false
             s.track_menu_remove_liked = viewing_liked_songs(s)
             s.track_menu_has_pos = true
             s.track_menu_x = x
@@ -1240,25 +1298,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.device_menu_open = false
             s.palette_open = false
         }
-        .CloseTrackMenu => s.track_menu_open = false
+        .CloseTrackMenu => close_track_menu(mut s)
+        .TrackMenuPrev => track_menu_move(mut s, -1)
+        .TrackMenuNext => track_menu_move(mut s, 1)
+        .TrackMenuLeft => track_menu_left(mut s)
+        .TrackMenuRight => track_menu_right(mut s)
+        .TrackMenuActivate => track_menu_activate(mut s, mut cmds)
         .TrackMenuGoArtist => track_menu_go_artist(mut s, mut cmds)
         .TrackMenuGoAlbum => track_menu_go_album(mut s, mut cmds)
         .TrackMenuLike => track_menu_like(mut s, mut cmds)
         .TrackMenuAddPlaylist(index) => track_menu_add_playlist(mut s, index, mut cmds)
         .TrackMenuCommand(code, arg) => {
-            if code == 1u64 {
-                track_menu_go_artist(mut s, mut cmds)
-            } else if code == 2u64 {
-                track_menu_go_album(mut s, mut cmds)
-            } else if code == 3u64 {
-                track_menu_like(mut s, mut cmds)
-            } else if code == 6u64 {
-                track_menu_add_playlist(mut s, arg, mut cmds)
-            } else if code == 7u64 {
-                track_menu_track_radio(mut s, mut cmds)
-            } else if code == 8u64 {
-                track_menu_artist_radio(mut s, mut cmds)
-            }
+            s.track_menu_keyboard = false
+            run_track_menu_command(mut s, code, arg, mut cmds)
         }
         .NoticeConnect => {
             s.notice = ""
@@ -1268,6 +1320,17 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             if s.oauth_error.len() > 0u64 {
                 s.notice = s.oauth_error.clone()
             }
+        }
+        .Noop => {}
+        .RestoreSeek => {
+            if s.restore_seek_ms > 0u64 && s.now.uri.len() > 0u64 {
+                let pos = s.restore_seek_ms
+                s.restore_seek_ms = 0u64
+                player.Player.seek(pos) catch { err => { s.notice = err.message; return } }
+                s.now.position_ms = pos
+                session_save(s)
+            }
+            cmds.after(std.time.millis(500), Msg.Tick)
         }
         .MediaPoll => {
             handle_media_keys(mut s, mut cmds)
@@ -1291,7 +1354,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 s.notice_expire_ns = 0
             } else if s.notice != s.notice_seen {
                 s.notice_seen = s.notice.clone()
-                let stay_ns = if notice_wants_connect(s.notice) { 12_000_000_000i64 } else { 5_000_000_000i64 }
+                let stay_ns = if notice_wants_connect(s.notice) || notice_is_error(s.notice) { 12_000_000_000i64 } else { 5_000_000_000i64 }
                 s.notice_expire_ns = now_ns + stay_ns
             } else if s.notice_expire_ns > 0i64 && now_ns > s.notice_expire_ns {
                 s.notice = ""
@@ -1360,10 +1423,17 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
     s.account = snap.account
     s.account_error = snap.error
     let prev = s.now.clone()
-    let keep_restored = (s.restore_paused_ready || s.restore_volume_pending) && snap.now.uri.len() == 0 && snap.now.name.len() == 0 && prev.uri.len() > 0
+    let keep_paused_restore = s.restore_paused_ready && prev.uri.len() > 0u64
+    let keep_restored = keep_paused_restore || (s.restore_volume_pending && snap.now.uri.len() == 0 && snap.now.name.len() == 0 && prev.uri.len() > 0)
     s.now = snap.now
     if keep_restored {
         s.now = prev.clone()
+        if keep_paused_restore {
+            // Before the user resumes after a relaunch, keep the saved paused row and position
+            // even if Soloist restored its own Spotify session at 0:00.
+            s.now.state = .Paused
+            s.now.position_ms = s.restore_position_ms
+        }
         if s.restore_volume_pending { s.now.volume = s.restore_volume }
     }
     // Between a click and Soloist's event the engine reports the new URI with no metadata
@@ -2045,12 +2115,24 @@ priv fn open_detached(program: str, move args: Vec<str>) needs { std.sys.Process
 
 const SOLOIST_DOWNLOAD_URL_MAC: str = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz"
 const SOLOIST_DOWNLOAD_URL_WIN: str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip"
+const SOLOIST_DOWNLOAD_URL_LINUX_X64: str = "https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz"
+const SOLOIST_DOWNLOAD_URL_LINUX_ARM64: str = "https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
 /// Refresh the managed Soloist build automatically once its expiry is this close.
 const SOLOIST_AUTO_UPDATE_DAYS: u64 = 14u64
 
-/// Official Soloist archive for this OS (Apple Silicon macOS tarball, Windows x64 zip).
-priv fn soloist_download_url() -> str {
-    if on_windows() { SOLOIST_DOWNLOAD_URL_WIN } else { SOLOIST_DOWNLOAD_URL_MAC }
+/// Official Soloist archive for this OS/architecture (Apple Silicon macOS tarball, Windows
+/// x64 zip, Linux x64/arm64 tarball).
+priv fn soloist_download_url() -> str needs { std.sys.Env } {
+    if on_windows() {
+        SOLOIST_DOWNLOAD_URL_WIN
+    } else if on_linux() {
+        match std.os.host_arch() {
+            .Some(.Aarch64) => SOLOIST_DOWNLOAD_URL_LINUX_ARM64,
+            _ => SOLOIST_DOWNLOAD_URL_LINUX_X64,
+        }
+    } else {
+        SOLOIST_DOWNLOAD_URL_MAC
+    }
 }
 
 /// Executable name inside the Soloist archive.
@@ -2099,7 +2181,7 @@ priv fn exit_ok(out: std.sys.Output) -> bool {
 /// Downloads the official Soloist build from Spotify's CDN and unpacks it (the button click
 /// is the consent; Spotify asks installers to fetch from its servers, not bundle the binary).
 /// Blocking, like search: the window waits a few seconds for the ~11 MB archive.
-priv fn run_soloist_download(dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn run_soloist_download(url: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     std.sys.Fs.make_dir_all(dest) catch { err => { let _ = err; return false } }
     let win = on_windows()
     let archive_name = if win { "soloist.zip" } else { "soloist.tar.gz" }
@@ -2108,7 +2190,7 @@ priv fn run_soloist_download(dest: str) -> bool needs { std.sys.Fs, std.sys.Proc
     curl.args.push("-fsSL")
     curl.args.push("--max-time")
     curl.args.push("180")
-    curl.args.push(soloist_download_url())
+    curl.args.push(url.clone())
     curl.args.push("-o")
     curl.args.push(archive.clone())
     curl.timeout_ns = 200_000_000_000u64
@@ -2386,6 +2468,33 @@ priv fn run_update_install_windows(url: str, exe: str, root: str) -> Result<str,
     Result<str, str>.Ok("restarting")
 }
 
+/// Linux update: downloads `Corti-linux-x64.tar.gz`, unpacks `corti` and launches a detached
+/// shell helper that waits for this process to exit, swaps the executable, and restarts it.
+priv fn run_update_install_linux(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let archive = std.path.join(root, "Corti-linux-x64.tar.gz")
+    let extract = std.path.join(root, "extract-${pid}")
+    let fresh = std.path.join(extract, "corti")
+    let script = std.path.join(root, "apply.sh")
+    std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
+    if !run_tool("/usr/bin/curl", ["-fsSL", "--max-time", "180", "-o", archive.clone(), url.clone()], 200_000_000_000u64) {
+        return Result<str, str>.Err("Update download failed. Check your connection and try again.")
+    }
+    if !run_tool("/usr/bin/tar", ["-xzf", archive, "-C", extract], 90_000_000_000u64) {
+        return Result<str, str>.Err("Could not unpack the downloaded update.")
+    }
+    if !(std.sys.Fs.exists(fresh) ?? false) {
+        return Result<str, str>.Err("The downloaded update did not contain corti.")
+    }
+    let script_text = "#!/bin/sh\nset -eu\npid=$$1\nexe=$$2\nnew=$$3\nwhile kill -0 \"$$pid\" 2>/dev/null; do sleep 0.1; done\nold=\"$$exe.old\"\nif cp \"$$new\" \"$$exe.new\" && chmod +x \"$$exe.new\"; then\n  if [ -f \"$$exe\" ]; then mv \"$$exe\" \"$$old\"; fi\n  if mv \"$$exe.new\" \"$$exe\"; then\n    rm -f \"$$old\"\n    \"$$exe\" >/dev/null 2>&1 &\n  else\n    if [ -f \"$$old\" ]; then mv \"$$old\" \"$$exe\"; fi\n    exit 1\n  fi\nelse\n  rm -f \"$$exe.new\"\n  exit 1\nfi\n"
+    std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
+    let args: Vec<str> = [script.clone(), "${pid}", exe.clone(), fresh.clone()]
+    if !spawn_detached_checked("/bin/sh", move args) {
+        return Result<str, str>.Err("Could not start the update helper.")
+    }
+    Result<str, str>.Ok("restarting")
+}
+
 /// Downloads the release archive for this platform into `root`, unpacks it and starts the
 /// restart helper. Worker-safe (no `std.sys.Env`); callers on the UI thread pass `update_dir()`.
 pub fn run_update_install_in(url: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
@@ -2393,6 +2502,8 @@ pub fn run_update_install_in(url: str, root: str) -> Result<str, str> needs { st
     let exe = std.sys.Process.self_path() catch { err => { let _ = err; return Result<str, str>.Err("Could not locate the running app.") } }
     if on_windows() {
         run_update_install_windows(url, exe, root)
+    } else if on_linux() {
+        run_update_install_linux(url, exe, root)
     } else {
         run_update_install_macos(url, exe, root)
     }
@@ -2911,7 +3022,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             if outcome.kind == 13u64 {
                 match outcome.error {
-                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .Some(err) => { s.notice = mutation_error_message(err) }
                     .None => {
                         s.notice = "Added to Liked Songs"
                         for i in 0..s.playlists.len() {
@@ -2928,7 +3039,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             if outcome.kind == 14u64 {
                 let pid = outcome.playlist_id.clone()
                 match outcome.error {
-                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .Some(err) => { s.notice = mutation_error_message(err) }
                     .None => {
                         let pl_name = ""
                         for i in 0..s.playlists.len() {
@@ -2952,7 +3063,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             if outcome.kind == 17u64 {
                 match outcome.error {
-                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .Some(err) => { s.notice = mutation_error_message(err) }
                     .None => {
                         s.notice = "Removed from Liked Songs"
                         for i in 0..s.playlists.len() {
@@ -2977,7 +3088,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             if outcome.kind == 15u64 {
                 match outcome.error {
-                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .Some(err) => { s.notice = mutation_error_message(err) }
                     .None => {
                         match outcome.artist {
                             .Some(a) => {
@@ -2993,7 +3104,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             }
             if outcome.kind == 16u64 {
                 match outcome.error {
-                    .Some(err) => { s.notice = truncate(mutation_error_message(err), 90) }
+                    .Some(err) => { s.notice = mutation_error_message(err) }
                     .None => {
                         let want = std.text.lower(s.track_menu_track.album)
                         let chosen: Option<spotify.Album> = .None
@@ -3351,6 +3462,8 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
     s.queue = clone_tracks(list)
     s.queue_index = i
     s.restore_paused_ready = false
+    s.restore_position_ms = 0u64
+    s.restore_seek_ms = 0u64
     s.notice = ""
     refresh_from_player(mut s)
     session_save(s)
@@ -3708,8 +3821,8 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         saved_sorts.push(PlaylistSortPref { id: p.id.clone(), sort: p.sort })
     }
     s.playlist_sorts = move saved_sorts
-    s.tab = if data.tab == 1u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
-    s.library_tab = if data.library_tab == 1u64 { 1u64 } else { 0u64 }
+    s.tab = if data.tab == 1u8 || data.tab == 4u8 { .Playlists } else if data.tab == 2u8 { .History } else if data.tab == 3u8 { .Settings } else { .Search }
+    s.library_tab = if data.tab == 4u8 { 2u64 } else if data.library_tab == 1u64 { 1u64 } else if data.library_tab == 2u64 { 2u64 } else { 0u64 }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
         tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), albums: from_session_albums(t.albums), artists: from_session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
@@ -3746,6 +3859,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         s.now.duration_ms = data.now_duration_ms
         s.now.position_ms = data.now_position_ms
         s.now.art_url = data.now_art_url.clone()
+        s.restore_position_ms = data.now_position_ms
         if data.playback == 1u8 || data.playback == 2u8 {
             // Never auto-play on launch: restore the track paused and wait for Play.
             s.now.state = .Paused
@@ -3754,6 +3868,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
             }
         } else {
             s.now.state = .Stopped
+            s.restore_position_ms = 0u64
         }
     }
 }
@@ -3777,17 +3892,24 @@ priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { play
     }
     let uris: Vec<str> = []
     for t in s.queue { uris.push(t.uri.clone()) }
-    let pos = s.now.position_ms
+    let pos = s.restore_position_ms
+    if s.now.duration_ms > 0u64 && pos >= s.now.duration_ms { pos = 0u64 }
     player.Player.play_tracks(uris, s.queue_index) catch { err => { s.notice = err.message; return } }
-    if pos > 0u64 {
-        player.Player.seek(pos) catch { err => { let _ = err } }
-    }
     s.restore_paused_ready = false
+    s.restore_position_ms = 0u64
     s.now.state = .Playing
+    s.now.position_ms = pos
     s.notice = ""
-    refresh_from_player(mut s)
+    // Soloist can ignore a seek sent in the same instant as `play`; apply it shortly after
+    // the track starts so the song resumes from the saved position instead of 0:00.
+    if pos > 0u64 {
+        s.restore_seek_ms = pos
+        cmds.after(std.time.millis(350), Msg.RestoreSeek)
+    } else {
+        refresh_from_player(mut s)
+        cmds.after(std.time.millis(500), Msg.Tick)
+    }
     session_save(s)
-    cmds.after(std.time.millis(500), Msg.Tick)
 }
 
 /// ~/.cache/corti/history.json
@@ -3828,6 +3950,34 @@ priv fn ai_history_save(list: Vec<AiCall>) needs { std.sys.Env, std.sys.Fs } {
     let dir = std.path.parent(path) ?? ""
     if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
     std.sys.write_text(path, std.json.encode(list)) catch { err => { let _ = err } }
+}
+
+/// ~/.cache/corti/radios.json: the user's generated radio stations.
+pub fn radios_path() -> str needs { std.sys.Env } {
+    corti_cache_path("radios.json")
+}
+
+priv fn radios_load() -> Vec<SavedRadio> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(radios_path()) ?? ""
+    if text.len() == 0u64 { return [] }
+    let bytes = std.bytes.of_str(text)
+    let items: Vec<SavedRadio> = std.json.decode_bytes<Vec<SavedRadio>>(bytes.view_of()) catch { err => { let _ = err; return [] } }
+    items
+}
+
+priv fn radios_save(list: Vec<SavedRadio>) needs { std.sys.Env, std.sys.Fs } {
+    let path = radios_path()
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(list)) catch { err => { let _ = err } }
+}
+
+priv fn clone_saved_radio(r: SavedRadio) -> SavedRadio {
+    let tracks: Vec<SessionTrack> = []
+    for t in r.tracks {
+        tracks.push(SessionTrack { id: t.id.clone(), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), duration_ms: t.duration_ms, uri: t.uri.clone(), art_url: t.art_url.clone(), added_at: t.added_at.clone(), artist_id: t.artist_id.clone(), album_id: t.album_id.clone() })
+    }
+    SavedRadio { key: r.key.clone(), title: r.title.clone(), description: r.description.clone(), kind: r.kind, tracks, saved_ns: r.saved_ns, saved_text: r.saved_text.clone() }
 }
 
 priv fn clone_ai_call(c: AiCall) -> AiCall {
@@ -4117,6 +4267,12 @@ priv fn first_artist_name(artists: str) -> str {
 /// True when a notice is about connecting/reconnecting Spotify and should show an action button.
 pub fn notice_wants_connect(notice: str) -> bool {
     notice.contains("Reconnect Spotify") || notice.contains("Connect Spotify")
+}
+
+/// True when a notice is an error/failure message (red alert icon, longer lifetime).
+pub fn notice_is_error(notice: str) -> bool {
+    let lower = std.text.lower(notice)
+    lower.contains("failed") || lower.contains("could not") || lower.contains("cannot") || lower.contains("disconnected") || lower.contains("unexpectedly") || lower.contains("stopped") || lower.contains("error") || lower.contains("no update") || lower.contains("not available") || lower.contains("denied") || lower.contains("reconnect spotify") || lower.contains("connect spotify")
 }
 
 /// True when the currently selected titlebar tab is the Liked Songs playlist.
@@ -4525,7 +4681,7 @@ priv fn save_ai_settings(mut s: State) needs { std.sys.Env, std.sys.Fs, SearchWo
         s.file_config = s.config.clone()
         s.show_ai_key = false
         s.ai_save_msg = if ai_configured(s) {
-            "Saved. OpenCode API will curate extra For You mixes."
+            "Saved. OpenCode API will curate For You mixes and plan radio."
         } else {
             "Saved. Add an OpenCode API key to turn on AI curation."
         }
@@ -4616,6 +4772,81 @@ priv fn cancel_queue_radios(mut s: State) {
     s.radio_continue_done = false
 }
 
+/// Allocates a radio key that does not collide with open tabs, pending radios or saved radios.
+priv fn next_radio_key(mut s: State, prefix: str) -> str {
+    let key = ""
+    let ok = false
+    while !ok {
+        s.radio_seq += 1u64
+        key = "${prefix}${s.radio_seq}"
+        ok = true
+        for r in s.radios { if r.key == key { ok = false; break } }
+        if ok { for p in s.radio_pending { if p.key == key { ok = false; break } } }
+        if ok { for t in s.tabs { if t.key == key { ok = false; break } } }
+    }
+    key
+}
+
+/// Adds or refreshes a generated radio in the saved Radios list (newest first, capped).
+priv fn remember_radio(mut s: State, key: str, title: str, description: str, kind: u64, tracks: Vec<spotify.Track>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let entry = SavedRadio { key: key.clone(), title: title.clone(), description: description.clone(), kind, tracks: session_tracks(tracks), saved_ns: now, saved_text: format_ai_time(now) }
+    let out: Vec<SavedRadio> = [entry]
+    let limit = if s.radios.len() > 49u64 { 49u64 } else { s.radios.len() }
+    for i in 0..limit {
+        if s.radios[i].key != key { out.push(clone_saved_radio(s.radios[i])) }
+    }
+    s.radios = move out
+    radios_save(s.radios)
+}
+
+/// Opens a saved radio in a local playlist-like tab (reusing an open tab when present).
+priv fn open_saved_radio(mut s: State, i: u64) -> bool {
+    if i >= s.radios.len() { return false }
+    let saved = clone_saved_radio(s.radios[i])
+    if saved.key.len() == 0u64 { return false }
+    let tracks = from_session_tracks(saved.tracks)
+    if tracks.len() == 0u64 { return false }
+    let count = tracks.len()
+    let existing: Option<u64> = .None
+    for j in 0..s.tabs.len() {
+        if s.tabs[j].kind == 1u8 && s.tabs[j].key == saved.key { existing = .Some(j); break }
+    }
+    s.tab = .Playlists
+    s.playlists_error = ""
+    match existing {
+        .Some(ti) => {
+            s.tabs[ti].title = saved.title.clone()
+            s.tabs[ti].description = saved.description.clone()
+            s.tabs[ti].owner = "Corti Radio"
+            s.tabs[ti].tracks = clone_tracks(tracks)
+            s.tabs[ti].track_count = count
+            s.tabs[ti].meta_loaded = true
+            s.tabs[ti].loading = false
+            s.tabs[ti].error = ""
+            s.tabs[ti].sort = 0
+            s.active_tab = .Some(ti)
+        }
+        .None => {
+            s.tabs.push(OpenTab {
+                kind: 1
+                key: saved.key.clone()
+                title: saved.title.clone()
+                tracks: clone_tracks(tracks)
+                description: saved.description.clone()
+                owner: "Corti Radio"
+                followers: 0
+                track_count: count
+                meta_loaded: true
+                loading: false
+                sort: 0
+            })
+            s.active_tab = .Some(s.tabs.len() - 1u64)
+        }
+    }
+    true
+}
+
 /// Starts a song radio tab around `tr` and immediately plays it.
 priv fn start_track_radio(mut s: State, tr: spotify.Track, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
     if s.demo { return }
@@ -4624,8 +4855,7 @@ priv fn start_track_radio(mut s: State, tr: spotify.Track, mut cmds: ui.Cmds<Msg
         return
     }
     if tr.name.len() == 0u64 && tr.uri.len() == 0u64 { return }
-    s.radio_seq += 1u64
-    let key = "radio:track:${s.radio_seq}"
+    let key = next_radio_key(mut s, "radio:track:")
     let title = "${truncate(tr.name.trim(), 28)} Radio"
     let desc = "Song radio based on ${tr.artists}."
     s.tabs.push(OpenTab {
@@ -4669,8 +4899,7 @@ priv fn start_artist_radio_for(mut s: State, artist_id: str, name: str, mut cmds
         s.notice = "Add Spotify API credentials in Settings to start radio."
         return
     }
-    s.radio_seq += 1u64
-    let key = "radio:artist:${s.radio_seq}"
+    let key = next_radio_key(mut s, "radio:artist:")
     let title = "${truncate(name.trim(), 26)} Radio"
     let desc = "Artist radio mixing ${name} with similar artists."
     s.tabs.push(OpenTab {
@@ -4713,8 +4942,7 @@ priv fn maybe_continue_queue(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Searc
     let seed_artist = seed.artists.clone()
     let seed_name = seed.name.clone()
     let seed_id = seed.artist_id.clone()
-    s.radio_seq += 1u64
-    let key = "radio:continue:${s.radio_seq}"
+    let key = next_radio_key(mut s, "radio:continue:")
     s.radio_continue_pending = true
     s.radio_pending.push(RadioPending { key: key.clone(), kind: 2, seed_track: .None, play: false })
     let token = radio_user_token(s)
@@ -4723,7 +4951,7 @@ priv fn maybe_continue_queue(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Searc
 }
 
 /// Applies a finished radio outcome: fills and plays its tab, or appends to the queue.
-priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, player.Player } {
+priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
     let key = outcome.radio_key.clone()
     let found: Option<u64> = .None
     for i in 0..s.radio_pending.len() {
@@ -4741,7 +4969,7 @@ priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds:
         }
         if err_msg.len() > 0u64 {
             s.radio_continue_done = true
-            s.notice = "Radio could not add more songs: ${truncate(err_msg, 90)}"
+            s.notice = "Radio could not add more songs: ${err_msg}"
             return
         }
         if outcome.tracks.len() == 0u64 {
@@ -4750,19 +4978,25 @@ priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds:
             return
         }
         let added_uris: Vec<str> = []
+        let added_tracks: Vec<spotify.Track> = []
         for t in outcome.tracks {
             if added_uris.len() >= 30u64 { break }
             let dup: bool = for q in s.queue { if q.uri == t.uri || (q.uri.len() == 0u64 && q.id == t.id) { break true } } else { false }
             if !dup && t.uri.len() > 0u64 {
                 added_uris.push(t.uri.clone())
-                s.queue.push(clone_track(t))
+                added_tracks.push(clone_track(t))
             }
         }
         if added_uris.len() == 0u64 {
             s.radio_continue_done = true
             return
         }
-        player.Player.append_tracks(added_uris) catch { err => { s.notice = err.message } }
+        player.Player.append_tracks(added_uris) catch { err => {
+            s.notice = err.message
+            s.radio_continue_done = true
+            return
+        } }
+        for i in 0..added_tracks.len() { s.queue.push(clone_track(added_tracks[i])) }
         return
     }
     let err_msg = match outcome.error {
@@ -4809,6 +5043,10 @@ priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds:
         s.tabs[ti].loading = false
         s.tabs[ti].error = ""
         s.tabs[ti].meta_loaded = true
+        let saved_title = s.tabs[ti].title.clone()
+        let saved_desc = s.tabs[ti].description.clone()
+        let saved_tracks = clone_tracks(s.tabs[ti].tracks)
+        remember_radio(mut s, key.clone(), saved_title, saved_desc, pending.kind, saved_tracks)
         s.active_tab = .Some(ti)
         if pending.play {
             let list = clone_tracks(s.tabs[ti].tracks)
@@ -5663,6 +5901,13 @@ priv fn queue_needed_playlist_previews(mut s: State) -> bool needs { SearchWorke
             }
         }
     }
+    if library_view_active(s) && s.library_tab == 0u64 {
+        let pls: Vec<spotify.Playlist> = []
+        for pl in s.playlists { pls.push(pl.clone()) }
+        for pl in pls {
+            if ensure_playlist_preview(mut s, pl) { requested = true }
+        }
+    }
     match s.active_tab {
         .Some(ti) => {
             if ti < s.tabs.len() && s.tabs[ti].kind == 0u8 {
@@ -5675,12 +5920,20 @@ priv fn queue_needed_playlist_previews(mut s: State) -> bool needs { SearchWorke
         }
         .None => {}
     }
-    // Every open playlist tab shows its cover/collage in the titlebar chip, so load covers
-    // and previews for all of them, not just the active one.
+    // Every open playlist/album tab shows its cover/collage in the titlebar chip, so load
+    // covers and previews for all of them, not just the active one.
     for i in 0..s.tabs.len() {
         if s.tabs[i].kind == 1u8 {
             let key = s.tabs[i].key.clone()
-            if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") || key == spotify.LIKED_PLAYLIST_ID { continue }
+            if key.starts_with("album:") {
+                let img = s.tabs[i].image_url.clone()
+                if img.len() > 0u64 && key.len() > 6u64 {
+                    let aid = key[6..].clone()
+                    queue_art_job(mut s, "spotify:album:${aid}", img)
+                }
+                continue
+            }
+            if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("artist:") || key == spotify.LIKED_PLAYLIST_ID { continue }
             let img = s.tabs[i].image_url.clone()
             if img.len() > 0u64 {
                 queue_art_job(mut s, "spotify:playlist:${key}", img)
@@ -5861,6 +6114,7 @@ pub fn palette_actions(s: State) -> Vec<PaletteAction> {
     all.push(PaletteAction { code: 0, label: "Search", hint: "Go to the Search tab" })
     all.push(PaletteAction { code: 1, label: "Playlists", hint: "Go to your Spotify playlists" })
     all.push(PaletteAction { code: 2, label: "History", hint: "Go to recently played tracks" })
+    all.push(PaletteAction { code: 13, label: "Radios", hint: "Your generated radio stations" })
     if s.user_token is .None {
         all.push(PaletteAction { code: 3, label: "Connect Spotify", hint: "Authorize your account for playlists" })
     } else {
@@ -5896,6 +6150,11 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
             maybe_refresh_playlists(mut s)
         }
         2u64 => s.tab = .History
+        13u64 => {
+            s.tab = .Playlists
+            s.library_tab = 2u64
+            s.active_tab = .None
+        }
         3u64 => {
             s.tab = .Playlists
             start_playlist_oauth(mut s)
@@ -6129,6 +6388,11 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         if s.track_menu_open {
             v.key(.Escape, ui.Mods {}, Msg.CloseTrackMenu)
+            v.key(.Up, ui.Mods {}, Msg.TrackMenuPrev)
+            v.key(.Down, ui.Mods {}, Msg.TrackMenuNext)
+            v.key(.Left, ui.Mods {}, Msg.TrackMenuLeft)
+            v.key(.Right, ui.Mods {}, Msg.TrackMenuRight)
+            v.key(.Enter, ui.Mods {}, Msg.TrackMenuActivate)
         }
         if !s.palette_open && s.tab is .Settings && s.active_tab is .None {
             v.key(.Escape, ui.Mods {}, Msg.TabSettings)
@@ -6465,6 +6729,12 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
                     .Some(mix) => for_you_cover(mix, "plcover", 46.0, mut v),
                     .None => playlist_badge(p, 46.0, true, "plcover", mut v),
                 }
+            } else if t.key.starts_with("radio:") {
+                radio_cover(t.key, "plcover", 46.0, mut v)
+            } else if t.key.starts_with("album:") && t.image_url.len() > 0u64 && t.key.len() > 6u64 {
+                let aid = t.key[6..].clone()
+                let akey = "spotify:album:${aid}"
+                cover_art("plcover", akey, aid, 46.0, s.art, str_in(s.art_pending, akey), mut v)
             } else if !is_local_tab_key(t.key) && !t.key.starts_with("album:") && !t.key.starts_with("artist:") {
                 let header_pl = spotify.Playlist { id: t.key.clone(), name: t.title.clone(), uri: "spotify:playlist:${t.key}", image_url: t.image_url.clone() }
                 draw_playlist_tile(s, p, header_pl, "plcover", 46.0, true, mut v)
@@ -7327,6 +7597,12 @@ priv fn for_you_cover(mix: ForYouMix, key: str, side: f32, mut v: ui.View<Msg>) 
     }
 }
 
+/// Radio tab cover: a deterministic gradient with a broadcast-wave icon.
+priv fn radio_cover(seed: str, key: str, side: f32, mut v: ui.View<Msg>) {
+    let mix = ForYouMix { key: seed.clone(), name: "", description: "", tracks: [], ai: true, colors: [], icon: "waves" }
+    for_you_cover(mix, key, side, mut v)
+}
+
 /// Finds a For You mix by its tab key (used for its header and titlebar tab cover).
 priv fn find_for_you_mix(s: State, key: str) -> Option<ForYouMix> {
     for m in s.for_you {
@@ -7417,7 +7693,7 @@ priv fn tab_desired_width(raw_title: str) -> f32 {
 /// Leading padding in the custom top bar. macOS leaves room for the native traffic lights;
 /// Windows draws the standard window frame above the client area, so the strip starts flush.
 priv fn titlebar_leading_pad(ui_sc: f32) -> f32 {
-    if on_windows() { 14.0 / ui_sc } else { 94.0 / ui_sc }
+    if on_windows() || on_linux() { 14.0 / ui_sc } else { 94.0 / ui_sc }
 }
 
 /// Logical width available for the open tab chips in the titlebar.
@@ -7615,6 +7891,12 @@ priv fn open_tab_chip(s: State, p: Palette, i: u64, w: f32, mut v: ui.View<Msg>)
                             .Some(mix) => for_you_cover(mix, "pland", 18.0, mut v),
                             .None => playlist_badge(p, 18.0, active, "pland", mut v),
                         }
+                    } else if tb.key.starts_with("radio:") {
+                        radio_cover(tb.key, "pland", 18.0, mut v)
+                    } else if tb.key.starts_with("album:") && tb.image_url.len() > 0u64 && tb.key.len() > 6u64 {
+                        let aid = tb.key[6..].clone()
+                        let akey = "spotify:album:${aid}"
+                        cover_art("pland", akey, aid, 18.0, s.art, str_in(s.art_pending, akey), mut v)
                     } else if !is_local_tab_key(tb.key) && !tb.key.starts_with("album:") && !tb.key.starts_with("artist:") {
                         let tab_pl = spotify.Playlist { id: tb.key.clone(), name: tb.title.clone(), uri: "spotify:playlist:${tb.key}", image_url: tb.image_url.clone() }
                         draw_playlist_tile(s, p, tab_pl, "pland", 18.0, active, mut v)
@@ -7725,17 +8007,24 @@ priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
         color: .Some(p.text)
     })
     let lower = std.text.lower(s.notice)
-    let is_err = lower.contains("failed") || lower.contains("could not") || lower.contains("no update") || lower.contains("not available") || lower.contains("denied") || lower.contains("reconnect spotify") || lower.contains("connect spotify")
+    let is_err = notice_is_error(s.notice)
     let wants_connect = notice_wants_connect(s.notice)
     let connect_label = if lower.contains("reconnect spotify") { "Reconnect Spotify" } else { "Connect Spotify" }
     let btn_st = v.style(ui.Style { bg: .Some(p.accent), hover_bg: .Some(p.accent_hover), pressed_bg: .Some(p.accent_pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8) })
     let btn_tx = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(p.on_accent) })
     let btn_w = 22.0 + connect_label.len().to_f32() * 6.4
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 1000.0 }
     let toast_w = if wants_connect { 620.0 } else { 460.0 }
+    let expanded_w = if win_w - 72.0 > toast_w { win_w - 72.0 } else { toast_w }
     let msg_max = if wants_connect { 76u64 } else { 90u64 }
     v.col("toastanchor", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, pad: ui.Insets { left: 0.0, right: 22.0, top: 18.0, bottom: 0.0 } }) { mut v =>
         v.decorative()
-        v.row("toast", ui.Box { style: toast_st, w: .Hug, max_w: toast_w, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        let toast_id = v.id_at("toast", 0u64)
+        let hovered = v.hover_within(toast_id)
+        let max_w = if hovered { expanded_w } else { toast_w }
+        let msg_text = if hovered { s.notice.clone() } else { truncate(s.notice, msg_max) }
+        v.row_at("toast", 0u64, ui.Box { style: toast_st, w: .Hug, max_w, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.on_click(.Noop)
             v.row("ic", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
                 v.decorative()
                 if is_err {
@@ -7744,7 +8033,7 @@ priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
                     lucide_circle_check(p.accent, 15.0, "i", mut v)
                 }
             }
-            v.text_box("message", truncate(s.notice, msg_max), .Fill, .Hug, msg_st)
+            v.text_box("message", msg_text, .Fill, .Hug, msg_st)
             if wants_connect {
                 v.stack("toastconnect", ui.Box { w: .Fixed(btn_w), h: .Fixed(26.0) }) { mut v =>
                     v.button_box("hit", connect_label, .Fill, .Fill, btn_st, Msg.NoticeConnect)
@@ -8148,18 +8437,18 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                 let is_player = s.settings_tab == 2u64
                 v.col("settingsheader", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                     let page_title = if is_ai { "AI" } else if is_player { "Player & API keys" } else { "Settings" }
-                    let page_sub = if is_ai { "Curate extra For You mixes from your listening with a cheap AI model" } else if is_player { "Soloist player, build expiry and Spotify API credentials" } else { "General preferences and app updates" }
+                    let page_sub = if is_ai { "Optional AI for For You mixes, radio and queue continuation" } else if is_player { "Soloist player, build expiry and Spotify API credentials" } else { "General preferences and app updates" }
                     v.text("title", page_title, title_st)
                     v.text("subtitle", page_sub, subtitle_st)
                 }
                 if is_ai {
-                    v.text("section", "AI curator", section_st)
+                    v.text("section", "AI & radio", section_st)
                     v.col("aicard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
                         let configured = s.config.to_ai_config().is_configured()
                         v.row("providerrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Provider", row_label_st)
-                                v.text_box("detail", if configured { "OpenCode API connected. For You mixes fall back to local if AI fails." } else { "OpenCode API. Optional; local For You mixes always work." }, .Fill, .Hug, row_desc_st)
+                                v.text_box("detail", if configured { "OpenCode API connected. Plans radio and curates For You; falls back to local search if AI fails." } else { "OpenCode API. Optional; For You and radio have local fallbacks." }, .Fill, .Hug, row_desc_st)
                             }
                             v.text("provider", "OpenCode API", value_st)
                         }
@@ -8196,7 +8485,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.row("radiorow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Radio autoplay", row_label_st)
-                                v.text_box("detail", "Keep playing similar songs when a playlist or queue ends.", .Fill, .Hug, row_desc_st)
+                                v.text_box("detail", "Keep playing similar songs when a playlist or queue ends. Works without AI too.", .Fill, .Hug, row_desc_st)
                             }
                             v.row("toggle", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
                                 v.decorative()
@@ -8222,7 +8511,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.col("aihistory", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
                         if s.ai_history.len() == 0u64 {
                             v.row("empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
-                                v.text_box("msg", "No AI calls yet. Save your settings and refresh For You to test the provider.", .Fill, .Hug, row_desc_st)
+                                v.text_box("msg", "No AI calls yet. Refresh For You, start a radio or let a queue continue to test the provider.", .Fill, .Hug, row_desc_st)
                             }
                         } else {
                             for i in 0..s.ai_history.len() {
@@ -8348,7 +8637,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.row("opencode", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 16.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 15.0, bottom: 15.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "OpenCode API key", row_label_st)
-                                v.text_box("detail", if ai_ready { "Configured. Used for optional AI-curated For You mixes." } else { "Not configured. Local For You mixes work without it." }, .Fill, .Hug, row_desc_st)
+                                v.text_box("detail", if ai_ready { "Configured. Used for AI-curated For You mixes, radio planning and queue continuations." } else { "Not configured. Local For You mixes and search-based radio still work." }, .Fill, .Hug, row_desc_st)
                             }
                             flat_button_sm(p, "manageai", "Manage AI", Msg.SettingsTab(1u64), false, mut v)
                         }
@@ -8603,6 +8892,9 @@ priv fn lucide_more(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
 /// Closes the song context menu.
 priv fn close_track_menu(mut s: State) {
     s.track_menu_open = false
+    s.track_menu_flyout = 0
+    s.track_menu_focus = 0
+    s.track_menu_keyboard = false
 }
 
 /// Go to artist from the open song menu.
@@ -8710,12 +9002,133 @@ priv fn track_menu_add_playlist(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>
     }
 }
 
+/// Visible actions in the current track-menu pane (0 main, 1 radio flyout, 2 playlist flyout).
+priv fn track_menu_actions(s: State, flyout: u8) -> Vec<MenuAction> {
+    let out: Vec<MenuAction> = []
+    if flyout == 1u8 {
+        out.push(MenuAction { code: 7, arg: 0 })
+        out.push(MenuAction { code: 8, arg: 0 })
+    } else if flyout == 2u8 {
+        if s.user_token is .Some(_) {
+            for i in 0..s.playlists.len() {
+                if playlist_can_edit(s.playlists[i], s.user_id) {
+                    out.push(MenuAction { code: 6, arg: i })
+                }
+            }
+        }
+    } else {
+        let tr = s.track_menu_track
+        if !viewing_artist_page(s, tr.artist_id, tr.artists) { out.push(MenuAction { code: 1, arg: 0 }) }
+        if !viewing_album_page(s, tr.album_id, tr.album) { out.push(MenuAction { code: 2, arg: 0 }) }
+        out.push(MenuAction { code: 9, arg: 0 })
+        out.push(MenuAction { code: 3, arg: 0 })
+        out.push(MenuAction { code: 4, arg: 0 })
+    }
+    out
+}
+
+priv fn track_menu_action_focused(s: State, flyout: u8, code: u64, arg: u64) -> bool {
+    if !s.track_menu_keyboard || s.track_menu_flyout != flyout { return false }
+    let actions = track_menu_actions(s, flyout)
+    if s.track_menu_focus >= actions.len() { return false }
+    actions[s.track_menu_focus].code == code && actions[s.track_menu_focus].arg == arg
+}
+
+priv fn track_menu_move(mut s: State, delta: i64) {
+    if !s.track_menu_open { return }
+    s.track_menu_keyboard = true
+    let actions = track_menu_actions(s, s.track_menu_flyout)
+    if actions.len() == 0u64 {
+        s.track_menu_focus = 0
+        return
+    }
+    let cur = if s.track_menu_focus < actions.len() { s.track_menu_focus.to_i64() } else { 0i64 }
+    let n = actions.len().to_i64()
+    let next = if delta < 0i64 {
+        if cur == 0i64 { n - 1i64 } else { cur - 1i64 }
+    } else {
+        if cur + 1i64 >= n { 0i64 } else { cur + 1i64 }
+    }
+    s.track_menu_focus = next.to_u64()
+}
+
+priv fn track_menu_right(mut s: State) {
+    if !s.track_menu_open { return }
+    if s.track_menu_flyout != 0u8 { return }
+    s.track_menu_keyboard = true
+    let actions = track_menu_actions(s, 0u8)
+    if s.track_menu_focus >= actions.len() { return }
+    let code = actions[s.track_menu_focus].code
+    if code == 9u64 {
+        s.track_menu_flyout = 1
+        s.track_menu_focus = 0
+    } else if code == 4u64 {
+        s.track_menu_flyout = 2
+        s.track_menu_focus = 0
+    }
+}
+
+priv fn track_menu_left(mut s: State) {
+    if !s.track_menu_open { return }
+    if s.track_menu_flyout == 0u8 {
+        close_track_menu(mut s)
+        return
+    }
+    s.track_menu_keyboard = true
+    let parent = if s.track_menu_flyout == 1u8 { 9u64 } else { 4u64 }
+    s.track_menu_flyout = 0
+    let actions = track_menu_actions(s, 0u8)
+    s.track_menu_focus = 0
+    for i in 0..actions.len() {
+        if actions[i].code == parent { s.track_menu_focus = i; break }
+    }
+}
+
+priv fn track_menu_activate(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    if !s.track_menu_open { return }
+    s.track_menu_keyboard = true
+    let actions = track_menu_actions(s, s.track_menu_flyout)
+    if s.track_menu_focus >= actions.len() { return }
+    let a = actions[s.track_menu_focus]
+    run_track_menu_command(mut s, a.code, a.arg, mut cmds)
+}
+
+priv fn run_track_menu_command(mut s: State, code: u64, arg: u64, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    if code == 1u64 {
+        track_menu_go_artist(mut s, mut cmds)
+    } else if code == 2u64 {
+        track_menu_go_album(mut s, mut cmds)
+    } else if code == 3u64 {
+        track_menu_like(mut s, mut cmds)
+    } else if code == 4u64 {
+        if s.track_menu_flyout == 2u8 {
+            s.track_menu_flyout = 0
+        } else {
+            s.track_menu_flyout = 2
+        }
+        s.track_menu_focus = 0
+    } else if code == 6u64 {
+        track_menu_add_playlist(mut s, arg, mut cmds)
+    } else if code == 7u64 {
+        track_menu_track_radio(mut s, mut cmds)
+    } else if code == 8u64 {
+        track_menu_artist_radio(mut s, mut cmds)
+    } else if code == 9u64 {
+        if s.track_menu_flyout == 1u8 {
+            s.track_menu_flyout = 0
+        } else {
+            s.track_menu_flyout = 1
+        }
+        s.track_menu_focus = 0
+    }
+}
+
 /// One action row in the song context menu. `code`/`arg` build `Msg.TrackMenuCommand`
 /// (1 Go to artist, 2 Go to album, 3 Like, 6 Add to playlist, 7 Song radio,
 /// 8 Artist radio, 9 Start radio hover row).
 /// The action fires on pointer-down via the input handler so the very first press works.
-priv fn draw_track_menu_row(p: Palette, key: str, label: str, hint: str, code: u64, arg: u64, mut v: ui.View<Msg>) {
-    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 0.0, bottom: 0.0 } })
+priv fn draw_track_menu_row(p: Palette, key: str, label: str, hint: str, code: u64, arg: u64, focused: bool, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style { bg: .Some(if focused { p.hover } else { ui.Color.clear() }), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 7.0, pad: ui.Insets { left: 9.0, right: 9.0, top: 0.0, bottom: 0.0 } })
     let tx = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
     let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle) })
     v.stack_at(key, 0u64, ui.Box { w: .Fill, h: .Fixed(34.0) }) { mut v =>
@@ -8851,27 +9264,27 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.text_box("artist", truncate(tr.artists, 40), .Fill, .Fixed(15.0), sub_st)
                 }
                 v.rect("line1", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
-                if !hide_go_artist { draw_track_menu_row(p, "goartist", "Go to artist", "", 1u64, 0u64, mut v) }
-                if !hide_go_album { draw_track_menu_row(p, "goalbum", "Go to album", "", 2u64, 0u64, mut v) }
-                draw_track_menu_row(p, "startradio", "Start radio", radio_hint, 9u64, 0u64, mut v)
+                if !hide_go_artist { draw_track_menu_row(p, "goartist", "Go to artist", "", 1u64, 0u64, track_menu_action_focused(s, 0u8, 1u64, 0u64), mut v) }
+                if !hide_go_album { draw_track_menu_row(p, "goalbum", "Go to album", "", 2u64, 0u64, track_menu_action_focused(s, 0u8, 2u64, 0u64), mut v) }
+                draw_track_menu_row(p, "startradio", "Start radio", radio_hint, 9u64, 0u64, track_menu_action_focused(s, 0u8, 9u64, 0u64), mut v)
                 v.rect("line2", ui.Box { w: .Fill, h: .Fixed(1.0), style: line_st })
                 let like_label = if s.track_menu_remove_liked { "Remove from Liked songs" } else { "Add to Liked songs" }
-                draw_track_menu_row(p, "like", like_label, "", 3u64, 0u64, mut v)
-                draw_track_menu_row(p, "addpl", "Add to playlist", pl_hint, 4u64, 0u64, mut v)
+                draw_track_menu_row(p, "like", like_label, "", 3u64, 0u64, track_menu_action_focused(s, 0u8, 3u64, 0u64), mut v)
+                draw_track_menu_row(p, "addpl", "Add to playlist", pl_hint, 4u64, 0u64, track_menu_action_focused(s, 0u8, 4u64, 0u64), mut v)
                 radio_hover = v.hover_within(v.id_at("startradio", 0u64))
                 pl_hover = v.hover_within(v.id_at("addpl", 0u64))
             }
         }
         let radio_fly_hover = v.hover_within(radio_fly_id)
         let pl_fly_hover = v.hover_within(pl_fly_id)
-        let show_radio = radio_fly_hover || (radio_hover && !pl_fly_hover && !pl_hover)
-        let show_pl = pl_fly_hover || (pl_hover && !radio_fly_hover && !radio_hover)
+        let show_radio = if radio_fly_hover { true } else if pl_fly_hover { false } else if radio_hover { true } else if pl_hover { false } else { s.track_menu_flyout == 1u8 }
+        let show_pl = if pl_fly_hover { true } else if radio_fly_hover { false } else if pl_hover { true } else if radio_hover { false } else { s.track_menu_flyout == 2u8 }
         if show_radio {
             v.col_at("radiofly", 0u64, ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .Start, pad: ui.Insets { left: radio_x, top: radio_y, right: 0.0, bottom: 0.0 } }) { mut v =>
                 v.col("flycard", ui.Box { w: .Fixed(radio_w), h: .Hug, style: card_st, gap: 1.0 }) { mut v =>
                     v.on_click(Msg.TrackMenuCommand(0u64, 0u64))
-                    draw_track_menu_row(p, "trackradio", "Song radio", "", 7u64, 0u64, mut v)
-                    draw_track_menu_row(p, "artistradio", "Artist radio", "", 8u64, 0u64, mut v)
+                    draw_track_menu_row(p, "trackradio", "Song radio", "", 7u64, 0u64, track_menu_action_focused(s, 1u8, 7u64, 0u64), mut v)
+                    draw_track_menu_row(p, "artistradio", "Artist radio", "", 8u64, 0u64, track_menu_action_focused(s, 1u8, 8u64, 0u64), mut v)
                 }
             }
         }
@@ -8891,7 +9304,7 @@ priv fn draw_track_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 let pl = s.playlists[i]
                                 if playlist_can_edit(pl, s.user_id) {
                                     let hint = if pl.track_count > 0u64 { "${pl.track_count} tracks" } else { "" }
-                                    draw_track_menu_row(p, "pl${i}", pl.name, hint, 6u64, i, mut v)
+                                    draw_track_menu_row(p, "pl${i}", pl.name, hint, 6u64, i, track_menu_action_focused(s, 2u8, 6u64, i), mut v)
                                 }
                             }
                         }
@@ -9070,7 +9483,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
     let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
     v.col("libhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 8.0, bottom: 18.0 } }) { mut v =>
-        v.row("libtop", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("libtop", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("title", "Your Library", title_st)
             if s.library_tab == 1u64 {
                 flat_button_sm(p, "refresh", "Generate now", Msg.PlaylistsRefresh, false, mut v)
@@ -9079,6 +9492,7 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
         v.row("libtabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
             library_tab_pill(p, "libtabplaylists", "Playlists", s.library_tab == 0u64, Msg.LibraryTab(0u64), mut v)
             library_tab_pill(p, "libtabforyou", "For You", s.library_tab == 1u64, Msg.LibraryTab(1u64), mut v)
+            library_tab_pill(p, "libtabradios", "Radios", s.library_tab == 2u64, Msg.LibraryTab(2u64), mut v)
         }
     }
     if s.library_tab == 0u64 {
@@ -9136,6 +9550,8 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                 }
             }
         }
+    } else if s.library_tab == 2u64 {
+        draw_radios_content(s, p, mut v)
     } else {
         v.scroll("foryouscroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
             if s.for_you_ai_loading {
@@ -9145,10 +9561,6 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
                         lucide_loader(p.accent, 12.0, "spin", mut v)
                         v.text("msg", "Curating AI mixes…", sub_st)
                     }
-                }
-            } else if ai_configured(s) {
-                v.row("foryoustatus", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0, bottom: 4.0 } }) { mut v =>
-                    v.text("mode", "AI + local", sub_st)
                 }
             }
             if s.for_you_error.len() > 0 {
@@ -9185,6 +9597,40 @@ priv fn draw_playlists_tab(s: State, p: Palette, mut v: ui.View<Msg>) {
             }
             if s.for_you_ai_error.len() > 0 {
                 v.text_box("aierr", truncate("AI curation failed: ${s.for_you_ai_error} Showing local mixes.", 160), .Fill, .Hug, err_st)
+            }
+        }
+    }
+}
+
+/// Radios library section: every generated song/artist radio, newest first (~/.cache/corti/radios.json).
+priv fn draw_radios_content(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), corners: .Rounded, radius: 8.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    let when_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.subtle), text_align: .Some(.Right) })
+    let empty_title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let empty_sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+    if s.radios.len() == 0u64 {
+        v.col("radiosempty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets { left: 24.0, right: 24.0, top: 0.0, bottom: 24.0 } }) { mut v =>
+            v.text("title", "No radios yet", empty_title_st)
+            v.text_box("detail", "Start a song or artist radio from a track menu and it will show up here.", .Fill, .Hug, empty_sub_st)
+        }
+        return
+    }
+    v.scroll("radioslist", ui.Box { w: .Fill, h: .Fill, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
+        for i in 0..s.radios.len() {
+            let r = s.radios[i]
+            let meta = "${r.tracks.len()} tracks - ${r.description}"
+            v.row_ix(3000u64 + i, ui.Box { style: row_st, h: .Fixed(62.0), align: .Center, gap: 12.0 }) { mut v =>
+                v.on_click(.OpenRadio(i))
+                radio_cover(r.key, "pic", 46.0, mut v)
+                v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box("name", truncate(r.title, 90), .Fill, .Fixed(21.0), name_st)
+                    v.text_box("meta", truncate(meta, 120), .Fill, .Fixed(17.0), meta_st)
+                }
+                if r.saved_text.len() > 0u64 {
+                    v.text_box("when", r.saved_text, .Fixed(124.0), .Fixed(18.0), when_st)
+                }
             }
         }
     }

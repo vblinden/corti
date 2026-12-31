@@ -23,8 +23,11 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Test
-        run: blood test
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood test
 
       - name: Build Corti.app
         env:
@@ -173,6 +176,12 @@ jobs:
           $env:PATH = "$bloodBin;$env:PATH"
           blood --version
 
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
       - name: Build Corti-windows-x64.zip
         env:
           TAG: ${{ github.ref_name }}
@@ -199,3 +208,76 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           gh release upload "$env:TAG" dist\Corti-windows-x64.zip --clobber
+
+  linux:
+    name: Linux x64 release
+    runs-on: ubuntu-24.04
+    needs: macos
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip pkg-config \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfreetype-dev libfontconfig1-dev libdbus-1-dev libvulkan1
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 19
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19
+          sudo ln -sf /usr/bin/clang-19 /usr/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-19 /usr/bin/ld.lld
+
+      - name: Install wgpu-native v29 and Clang wrapper
+        run: |
+          set -euxo pipefail
+          mkdir -p "$HOME/.local/wgpu-native"
+          curl -fsSL -o /tmp/wgpu-native.zip \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          unzip -q -o /tmp/wgpu-native.zip -d "$HOME/.local/wgpu-native"
+          cat > "$RUNNER_TEMP/wgpu-clang" <<'SH'
+          #!/bin/sh
+          prefix="$HOME/.local/wgpu-native"
+          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/wgpu-clang"
+          echo "BLOOD_CC=$RUNNER_TEMP/wgpu-clang" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/.local/wgpu-native/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build Corti-linux-x64.tar.gz
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          printf '/// Current Corti release version (written from the git tag during release builds).\nnamespace corti\n\npub const APP_VERSION: str = "%s"\n' "$VERSION" > src/version.blood
+          mkdir -p dist
+          blood build -o dist/corti
+          strip dist/corti || true
+          tar -czf dist/Corti-linux-x64.tar.gz -C dist corti
+
+      - name: Publish Linux release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/Corti-linux-x64.tar.gz --clobber

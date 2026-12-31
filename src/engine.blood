@@ -580,7 +580,7 @@ priv fn exit_ok(status: std.sys.Exit) -> bool {
 }
 
 priv fn missing_msg(bin: str, detail: str) -> str {
-    let build = if std.os.target_os() == 2u8 { "Windows x64 build" } else { "Apple Silicon Mac build" }
+    let build = if std.os.target_os() == 2u8 { "Windows x64 build" } else if std.os.target_os() == 0u8 { "Linux build" } else { "Apple Silicon Mac build" }
     let exe = if std.os.target_os() == 2u8 { "soloist.exe" } else { "soloist" }
     "Soloist was not found at `${bin}` (${detail}). Download the ${build} from ${SOLOIST_DOWNLOAD_URL} and either put `${exe}` on your PATH or set soloist_path in ~/.config/corti/config."
 }

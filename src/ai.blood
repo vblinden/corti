@@ -1,4 +1,4 @@
-/// Optional AI curation for Corti's For You mixes through the OpenCode API
+/// Optional AI planning for Corti's For You mixes and radio through the OpenCode API
 /// (OpenAI-compatible chat completions, pay-as-you-go or Go plan).
 namespace corti.ai
 

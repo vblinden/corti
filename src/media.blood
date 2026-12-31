@@ -1,5 +1,5 @@
 /// Native media-key / Now Playing bridge (`src/media_mac.m` on macOS, System Media Transport
-/// Controls in `src/media_win.c` on Windows).
+/// Controls in `src/media_win.c` on Windows, MPRIS2 over D-Bus in `src/media_linux.c` on Linux).
 namespace corti
 
 /// Registers MediaPlayer remote commands and publishes Now Playing metadata so the MacBook

@@ -52,7 +52,7 @@ test "paths fall back to USERPROFILE when HOME is missing on Windows" {
 }
 
 test "platform shortcut label follows the target OS" {
-    assert mod_key_label() == if on_windows() { "Ctrl" } else { "⌘" }
+    assert mod_key_label() == if on_windows() || on_linux() { "Ctrl" } else { "⌘" }
     assert platform_display_name().len() > 0u64
     provide { std.sys.Env.Test } { assert italic_font_path().ends_with(".ttf") }
 }

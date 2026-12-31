@@ -10,14 +10,19 @@ Package {
     // What the app itself touches: network (Spotify Web API), processes (osascript),
     // files + env (credentials), timers (now-playing refresh), and stdout/stderr.
     caps: [.Net, .Process, .Env, .Fs, .Clock, .Random, .Scheduler, .Stdio, .Tty]
-    // Native media bridges: macOS Now Playing / media keys (`src/media_mac.m`), Windows stub
-    // (`src/media_win.c`).
+    // Native media bridges: macOS Now Playing / media keys (`src/media_mac.m`), Windows SMTC
+    // (`src/media_win.c`), Linux MPRIS2 over D-Bus (`src/media_linux.c`).
     ffi: .Some { value: Ffi {
         symbols: ["corti_media_*", "corti_win_*"]
         macos: Link {
             c_sources: ["src/media_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["Cocoa", "MediaPlayer"]
+        }
+        linux: Link {
+            c_sources: ["src/media_linux.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I/usr/include/dbus-1.0", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include", "-I/usr/lib/aarch64-linux-gnu/dbus-1.0/include", "-I/usr/lib/dbus-1.0/include"]
+            libs: ["dbus-1", "pthread"]
         }
         windows: Link {
             c_sources: ["src/media_win.c"]
