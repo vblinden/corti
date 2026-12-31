@@ -38,9 +38,12 @@ priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
                 device_button(s, p, mut v)
                 volume_control(np, p, mut v)
                 v.row("controls", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    mode_button(p, "shuffle", 4u8, s.shuffle, "Shuffle", move Msg.ToggleShuffle, mut v)
                     transport_button(p, "prev", 0u8, "Previous track", move Msg.PrevTrack, false, mut v)
                     transport_button(p, "play", if playing { 2u8 } else { 1u8 }, if playing { "Pause" } else { "Play" }, move Msg.TogglePlay, true, mut v)
                     transport_button(p, "next", 3u8, "Next track", move Msg.NextTrack, false, mut v)
+                    mode_button(p, "repeat", 5u8, s.repeat_mode == 1u8, "Repeat all", move Msg.ToggleRepeatAll, mut v)
+                    mode_button(p, "repeatone", 6u8, s.repeat_mode == 2u8, "Repeat one", move Msg.ToggleRepeatOne, mut v)
                 }
             }
             // Always mounted with the track row: hiding it on a transient duration of 0
@@ -212,6 +215,33 @@ priv fn volume_control(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
                         v.rect("fill", ui.Box { w: .Fixed(fill_w), h: .Fill, style: fill_st })
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Compact toggle button for shuffle / repeat modes in the now-playing bar.
+priv fn mode_button(p: Palette, key: str, icon_kind: u8, active: bool, label: str, move msg: Msg, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.accent_soft } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 9.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let ink = if active { p.accent } else { p.muted }
+    v.stack(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, st, move msg)
+        v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            if icon_kind == 4u8 {
+                lucide_shuffle(ink, 16.0, "i", mut v)
+            } else if icon_kind == 5u8 {
+                lucide_repeat(ink, 16.0, "i", mut v)
+            } else {
+                lucide_repeat_one(ink, 16.0, "i", mut v)
             }
         }
     }

@@ -187,6 +187,10 @@ pub struct SessionData {
     pub tabs: Vec<SessionTab> = []
     pub queue: Vec<SessionTrack> = []
     pub queue_index: u64 = 0
+    pub shuffle: bool = false
+    pub repeat_mode: u8 = 0
+    /// Original queue order while shuffle is on, so unshuffling restores it.
+    pub queue_original: Vec<SessionTrack> = []
     pub now_uri: str = ""
     pub now_name: str = ""
     pub now_artist: str = ""
@@ -491,6 +495,9 @@ priv fn session_snapshot(s: State) -> SessionData {
         tabs
         queue: session_tracks(s.queue)
         queue_index: s.queue_index
+        shuffle: s.shuffle
+        repeat_mode: s.repeat_mode
+        queue_original: session_tracks(s.queue_original)
         now_uri: s.now.uri.clone()
         now_name: s.now.name.clone()
         now_artist: s.now.artist.clone()
@@ -576,6 +583,9 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     }
     s.queue = from_session_tracks(data.queue)
     s.queue_index = if data.queue_index < s.queue.len() { data.queue_index } else { 0u64 }
+    s.shuffle = data.shuffle
+    s.repeat_mode = if data.repeat_mode <= 2u8 { data.repeat_mode } else { 0u8 }
+    s.queue_original = if data.shuffle { from_session_tracks(data.queue_original) } else { [] }
     s.queue_playlist_key = data.queue_playlist_key.clone()
     s.queue_playlist_sort = data.queue_playlist_sort
     s.queue_playlist_filter = ""
@@ -627,6 +637,7 @@ priv fn resume_paused_session(mut s: State, mut cmds: ui.Cmds<Msg>) needs { play
     let pos = s.restore_position_ms
     if s.now.duration_ms > 0u64 && pos >= s.now.duration_ms { pos = 0u64 }
     player.Player.play_tracks(uris, s.queue_index) catch { err => { s.notice = err.message; return } }
+    player.Player.set_repeat(s.repeat_mode) catch { err => { let _ = err } }
     s.restore_paused_ready = false
     s.restore_position_ms = 0u64
     s.now.state = .Playing

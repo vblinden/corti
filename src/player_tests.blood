@@ -110,6 +110,73 @@ test "appending to the engine queue keeps the current position and extends playb
     assert idle.queue_uris.len() == 0u64
 }
 
+test "repeat one replays the current track when Soloist advances" {
+    let s = engine.EngineShared {}
+    s.queue_uris = ["spotify:track:a", "spotify:track:b"]
+    s.queue_pos = 0
+    s.queue_active = true
+    s.repeat_mode = 2
+    assert engine.soloist_track_event(mut s, "spotify:track:a", 1)
+    assert s.queue_seen
+    // Even if Soloist plays the queued next track, repeat-one brings back the current track.
+    assert !engine.soloist_track_event(mut s, "spotify:track:b", 2)
+    assert s.queue_pos == 0u64
+    assert s.pending_play == "spotify:track:a"
+    assert !s.queue_seen
+    assert s.playback == "playing"
+    assert !s.ignore_playback
+}
+
+test "repeat all wraps to the first queue track after the last song" {
+    let s = engine.EngineShared {}
+    s.queue_uris = ["spotify:track:a", "spotify:track:b"]
+    s.queue_pos = 1
+    s.queue_active = true
+    s.queue_seen = true
+    s.repeat_mode = 1
+    assert !engine.soloist_track_event(mut s, "spotify:track:autoplay", 2)
+    assert s.queue_pos == 0u64
+    assert s.pending_play == "spotify:track:a"
+    assert s.uri == "spotify:track:a"
+    assert !s.queue_seen
+    assert !s.ignore_playback
+    assert s.playback == "playing"
+}
+
+test "manual next and previous respect repeat modes" {
+    let s = engine.EngineShared {}
+    s.queue_uris = ["spotify:track:a", "spotify:track:b", "spotify:track:c"]
+    s.queue_pos = 2
+    s.queue_active = true
+    s.repeat_mode = 1
+    assert engine.queue_next(mut s, 10) == "spotify:track:a"
+    assert s.queue_pos == 0u64
+    assert engine.queue_previous(mut s, 20) == "spotify:track:c"
+    assert s.queue_pos == 2u64
+    // Repeat one at the end replays the current track; off stops at the end.
+    s.repeat_mode = 2
+    assert engine.queue_next(mut s, 30) == "spotify:track:c"
+    assert s.queue_pos == 2u64
+    s.repeat_mode = 0
+    assert engine.queue_next(mut s, 40) == ""
+}
+
+test "replacing queue order keeps playback active and ignores inactive queues" {
+    let s = engine.EngineShared {}
+    s.queue_uris = ["spotify:track:a", "spotify:track:b", "spotify:track:c"]
+    s.queue_pos = 1
+    s.queue_active = true
+    s.pending_play = "spotify:track:a"
+    engine.queue_replace(mut s, ["spotify:track:c", "spotify:track:b", "spotify:track:a"], 1)
+    assert s.queue_uris[0] == "spotify:track:c"
+    assert s.queue_pos == 1u64
+    assert s.queue_seen
+    assert s.pending_play == ""
+    let idle = engine.EngineShared {}
+    engine.queue_replace(mut idle, ["spotify:track:x"], 0)
+    assert idle.queue_uris.len() == 0u64
+}
+
 test "oauth redirect query values are percent-decoded" {
     assert engine.percent_decode("abc%2Fdef+ghi") == "abc/def ghi"
     assert engine.percent_decode("plain") == "plain"

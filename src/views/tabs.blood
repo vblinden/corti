@@ -76,7 +76,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
                 v.text("count", if t.tracks.len() == 1u64 { "1 track" } else { "${t.tracks.len()} tracks" }, count_st)
             }
             v.col("poplist", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }) { mut v =>
-                let queue_matches = s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue.len() == t.tracks.len()
+                let queue_matches = !s.shuffle && s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue.len() == t.tracks.len()
                 for i in 0..t.tracks.len() {
                     let tr = t.tracks[i]
                     let current = if queue_matches { i == s.queue_index } else { s.now.uri.len() > 0u64 && s.now.uri == tr.uri }
@@ -314,7 +314,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             .None => ui.ListAt { first: 0u64, end: fallback_end, anchor: 0u64, top: 0.0, sticky: .None, count: total },
         }
         let cache_ready = t.sort != 0u64 && s.tabs[tab_idx].sorted_cache.len() == t.tracks.len()
-        let queue_matches = s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue_playlist_filter == t.filter && s.queue.len() == total
+        let queue_matches = !s.shuffle && s.queue_playlist_key.len() > 0u64 && s.queue_playlist_key == t.key && s.queue_playlist_sort == t.sort && s.queue_playlist_filter == t.filter && s.queue.len() == total
         v.stack("results", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.list("list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 0.0, bottom: 8.0 } }, at) { mut v =>
                 for i in at.first..at.end {

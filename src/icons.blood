@@ -416,6 +416,54 @@ priv fn lucide_skip_forward(tint: ui.Color, size: f32, key: str, mut v: ui.View<
     })
 }
 
+/// Lucide `shuffle` icon: two crossing arrows.
+priv fn lucide_shuffle(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(3.0, 7.0, s), icon_pt(8.0, 7.0, s), st)
+        c.line(icon_pt(8.0, 7.0, s), icon_pt(16.0, 17.0, s), st)
+        c.line(icon_pt(16.0, 17.0, s), icon_pt(21.0, 17.0, s), st)
+        c.line(icon_pt(18.0, 14.0, s), icon_pt(21.0, 17.0, s), st)
+        c.line(icon_pt(18.0, 20.0, s), icon_pt(21.0, 17.0, s), st)
+        c.line(icon_pt(3.0, 17.0, s), icon_pt(8.0, 17.0, s), st)
+        c.line(icon_pt(8.0, 17.0, s), icon_pt(16.0, 7.0, s), st)
+        c.line(icon_pt(16.0, 7.0, s), icon_pt(21.0, 7.0, s), st)
+        c.line(icon_pt(18.0, 4.0, s), icon_pt(21.0, 7.0, s), st)
+        c.line(icon_pt(18.0, 10.0, s), icon_pt(21.0, 7.0, s), st)
+    })
+}
+
+/// Lucide `repeat` icon: two opposing loop arrows.
+priv fn lucide_repeat(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(4.0, 8.0, s), icon_pt(19.0, 8.0, s), st)
+        c.line(icon_pt(16.0, 5.0, s), icon_pt(19.0, 8.0, s), st)
+        c.line(icon_pt(16.0, 11.0, s), icon_pt(19.0, 8.0, s), st)
+        c.line(icon_pt(20.0, 16.0, s), icon_pt(5.0, 16.0, s), st)
+        c.line(icon_pt(8.0, 13.0, s), icon_pt(5.0, 16.0, s), st)
+        c.line(icon_pt(8.0, 19.0, s), icon_pt(5.0, 16.0, s), st)
+    })
+}
+
+/// Lucide `repeat-1` icon: repeat loop with a one in the middle.
+priv fn lucide_repeat_one(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
+        let st = icon_stroke(tint, size)
+        let s = size / 24.0
+        c.line(icon_pt(4.0, 8.0, s), icon_pt(19.0, 8.0, s), st)
+        c.line(icon_pt(16.0, 5.0, s), icon_pt(19.0, 8.0, s), st)
+        c.line(icon_pt(16.0, 11.0, s), icon_pt(19.0, 8.0, s), st)
+        c.line(icon_pt(20.0, 16.0, s), icon_pt(5.0, 16.0, s), st)
+        c.line(icon_pt(8.0, 13.0, s), icon_pt(5.0, 16.0, s), st)
+        c.line(icon_pt(8.0, 19.0, s), icon_pt(5.0, 16.0, s), st)
+        c.line(icon_pt(11.0, 11.0, s), icon_pt(12.0, 10.0, s), st)
+        c.line(icon_pt(12.0, 10.0, s), icon_pt(12.0, 15.0, s), st)
+    })
+}
+
 /// Lucide `triangle-alert` icon.
 priv fn lucide_alert(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {

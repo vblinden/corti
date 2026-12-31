@@ -11,6 +11,11 @@ priv struct Recorder {
     pub queued: Vec<str> = []
     pub appended: Vec<str> = []
     pub start: u64 = 0
+    pub replaced_queue: Vec<str> = []
+    pub replaced_start: u64 = 0
+    pub queue_replaces: u64 = 0
+    pub repeat_mode: u8 = 0
+    pub repeat_sets: u64 = 0
     pub toggles: u64 = 0
     pub nexts: u64 = 0
     pub prevs: u64 = 0
@@ -123,6 +128,27 @@ priv layer RecordingPlayer(rec: std.sync.Shared<std.sync.Mutex<Recorder>>): play
         std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
             r.queued = uris.clone()
             r.start = start
+        })
+    }
+
+    fn replace_queue(uris: Vec<str>, start: u64) -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.replaced_queue = uris.clone()
+            r.replaced_start = start
+            r.queue_replaces += 1
+        })
+    }
+
+    fn set_repeat(mode: u8) -> () fails { player.PlayerError } {
+        if std.sync.Shared.with_mutex<Recorder, bool>(rec, |mut r: Recorder| -> bool { r.fail }) {
+            fail player.PlayerError { message: "Player engine is not running." }
+        }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.repeat_mode = mode
+            r.repeat_sets += 1
         })
     }
 
@@ -591,6 +617,85 @@ test "transport buttons control the player" {
     assert r.prevs == 1u64
     assert r.toggles == 1u64
     assert r.nexts == 1u64
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "shuffle and repeat buttons toggle queue order and playback modes" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        let t1 = spotify.Track { id: "t1", name: "One", artists: "A", album: "X", duration_ms: 1000, uri: "spotify:track:t1" }
+        let t2 = spotify.Track { id: "t2", name: "Two", artists: "A", album: "X", duration_ms: 2000, uri: "spotify:track:t2" }
+        let t3 = spotify.Track { id: "t3", name: "Three", artists: "A", album: "X", duration_ms: 3000, uri: "spotify:track:t3" }
+        let t4 = spotify.Track { id: "t4", name: "Four", artists: "A", album: "X", duration_ms: 4000, uri: "spotify:track:t4" }
+        st.queue = [t1, t2, t3, t4]
+        st.queue_index = 1u64
+        st.now = player.NowPlaying { state: .Playing, name: "Two", artist: "A", uri: "spotify:track:t2", duration_ms: 2000, queue_pos: 1u64, queue_active: true }
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.snapshot = player.Snapshot { account: .Ready, now: player.NowPlaying { state: .Playing, name: "Two", artist: "A", uri: "spotify:track:t2", duration_ms: 2000, queue_pos: 1u64, queue_active: true } }
+        })
+        let w = ui.Scene.open<Msg>(1024u64, 800.0, 600.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(st, mut sh, text, draw)
+        let controls = ui.key("root").child("shellwrap").child("shell").child("nowwrap").child("nowbar").child("nowrow").child("controls")
+        assert w.slab.v.decl.find(controls.child("shuffle").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(controls.child("repeat").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(controls.child("repeatone").child("hit")) is .Some(_)
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("shuffle").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.shuffle
+        assert st.queue.len() == 4u64 && st.queue[0].uri == "spotify:track:t2"
+        assert st.queue_index == 0u64
+        assert st.queue_original.len() == 4u64 && st.queue_original[0].uri == "spotify:track:t1"
+        let r1 = recorded(rec)
+        assert r1.queue_replaces == 1u64
+        assert r1.replaced_start == 0u64
+        assert r1.replaced_queue.len() == 4u64 && r1.replaced_queue[0] == "spotify:track:t2"
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("shuffle").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert !st.shuffle
+        assert st.queue[0].uri == "spotify:track:t1" && st.queue[1].uri == "spotify:track:t2"
+        assert st.queue_index == 1u64
+        assert st.queue_original.len() == 0u64
+        let r2 = recorded(rec)
+        assert r2.queue_replaces == 2u64 && r2.replaced_start == 1u64
+
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeat").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.repeat_mode == 1u8 && recorded(rec).repeat_mode == 1u8
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeatone").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.repeat_mode == 2u8 && recorded(rec).repeat_mode == 2u8
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeatone").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        assert st.repeat_mode == 0u8 && recorded(rec).repeat_mode == 0u8
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "shuffle starts a newly played queue with the clicked track first" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        st.shuffle = true
+        let tracks: Vec<spotify.Track> = [
+            spotify.Track { id: "t1", name: "One", artists: "A", album: "X", duration_ms: 1000, uri: "spotify:track:t1" }
+            spotify.Track { id: "t2", name: "Two", artists: "A", album: "X", duration_ms: 2000, uri: "spotify:track:t2" }
+            spotify.Track { id: "t3", name: "Three", artists: "A", album: "X", duration_ms: 3000, uri: "spotify:track:t3" }
+            spotify.Track { id: "t4", name: "Four", artists: "A", album: "X", duration_ms: 4000, uri: "spotify:track:t4" }
+        ]
+        st.tabs = [OpenTab { kind: 1, key: "p1", title: "Mix", tracks }]
+        st.active_tab = .Some(0u64)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.snapshot = player.Snapshot { account: .Ready, now: player.NowPlaying { state: .Playing, name: "Three", artist: "A", uri: "spotify:track:t3", duration_ms: 3000, queue_pos: 0u64, queue_active: true } }
+        })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PlayTabTrack(0u64, 2u64), mut cmds)
+        assert st.shuffle
+        assert st.queue.len() == 4u64 && st.queue[0].uri == "spotify:track:t3"
+        assert st.queue_index == 0u64
+        assert st.queue_original.len() == 4u64 && st.queue_original[2].uri == "spotify:track:t3"
+        let r = recorded(rec)
+        assert r.start == 0u64 && r.queued.len() == 4u64 && r.queued[0] == "spotify:track:t3"
+        assert r.repeat_mode == 0u8
+    }
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
@@ -1901,6 +2006,12 @@ test "session remembers open tabs, queue, now playing and volume" {
             spotify.Track { id: "t2", name: "Two", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:t2" }
         ]
         st.queue_index = 1
+        st.shuffle = true
+        st.repeat_mode = 2u8
+        st.queue_original = [
+            spotify.Track { id: "t1", name: "One More Time", artists: "Daft Punk", album: "Discovery", duration_ms: 320_000, uri: "spotify:track:t1" }
+            spotify.Track { id: "t2", name: "Two", artists: "B", album: "Y", duration_ms: 2000, uri: "spotify:track:t2" }
+        ]
         st.now = player.NowPlaying {
             state: .Playing
             name: "Two"
@@ -1943,6 +2054,8 @@ test "session remembers open tabs, queue, now playing and volume" {
         assert restored.tabs[1].track_count == 42u64
         assert restored.active_tab is .Some(1u64)
         assert restored.queue.len() == 2u64 && restored.queue_index == 1u64
+        assert restored.shuffle && restored.repeat_mode == 2u8
+        assert restored.queue_original.len() == 2u64 && restored.queue_original[0].uri == "spotify:track:t1"
         assert restored.now.uri == "spotify:track:t2"
         assert restored.now.name == "Two"
         // Never auto-play on launch: a playing session restores paused, ready for Play.

@@ -81,6 +81,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
     if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
         s.queue = []
         s.queue_index = 0
+        s.queue_original = []
         cancel_queue_radios(mut s)
     }
     record_history(mut s)
@@ -299,14 +300,127 @@ priv fn register_track_click(mut s: State, key: str, index: u64) -> bool needs {
     quick
 }
 
+/// Stable pseudo-random seed for shuffling, derived from the queue and a toggle nonce.
+@overflow(wrap)
+priv fn shuffle_seed(list: Vec<spotify.Track>, nonce: u64) -> u64 {
+    let h: u64 = 1469598103934665603u64 ^ nonce
+    for t in list {
+        for i in 0..t.uri.len() {
+            h = h ^ t.uri.byte(i).to_u64()
+            h = h * 1099511628211u64
+        }
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Returns `list` with the clicked track first and the rest shuffled (for shuffle mode).
+priv fn shuffled_queue(list: Vec<spotify.Track>, first: u64, seed: u64) -> Vec<spotify.Track> {
+    if list.len() == 0u64 { return [] }
+    let idx = if first < list.len() { first } else { 0u64 }
+    let rest: Vec<spotify.Track> = []
+    for i in 0..list.len() {
+        if i != idx { rest.push(clone_track(list[i])) }
+    }
+    let rng = std.rand.seeded(seed)
+    let k = rest.len()
+    if k > 1u64 {
+        let i = k - 1u64
+        while i > 0u64 {
+            let j = rng.below(i + 1u64)
+            rest.swap(i, j)
+            i -= 1u64
+        }
+    }
+    let out: Vec<spotify.Track> = [clone_track(list[idx])]
+    for t in move rest { out.push(t) }
+    out
+}
+
+/// Sends the current app queue order to the engine in place (no playback restart).
+priv fn send_queue_order(s: State) needs { player.Player } {
+    if !s.now.queue_active || s.queue.len() == 0u64 { return }
+    let uris: Vec<str> = []
+    for t in s.queue { uris.push(t.uri.clone()) }
+    player.Player.replace_queue(uris, s.queue_index) catch { err => { let _ = err } }
+}
+
+/// Toggles shuffle, keeping the current track first when enabling and restoring the original
+/// order (with the current track selected) when disabling.
+priv fn toggle_shuffle(mut s: State) needs { player.Player } {
+    if s.queue.len() == 0u64 {
+        s.shuffle = !s.shuffle
+        if !s.shuffle { s.queue_original = [] }
+        return
+    }
+    if !s.shuffle {
+        let current = if s.queue_index < s.queue.len() { s.queue_index } else { 0u64 }
+        if s.now.uri.len() > 0u64 {
+            for i in 0..s.queue.len() {
+                if s.queue[i].uri == s.now.uri { current = i; break }
+            }
+        }
+        s.shuffle = true
+        s.queue_original = clone_tracks(s.queue)
+        s.shuffle_nonce += 1u64
+        let seed = shuffle_seed(s.queue_original, s.shuffle_nonce)
+        s.queue = shuffled_queue(s.queue, current, seed)
+        s.queue_index = 0u64
+        send_queue_order(s)
+    } else {
+        let current_uri = if s.now.uri.len() > 0u64 {
+            s.now.uri.clone()
+        } else if s.queue_index < s.queue.len() {
+            s.queue[s.queue_index].uri.clone()
+        } else {
+            ""
+        }
+        let restored = if s.queue_original.len() > 0u64 { clone_tracks(s.queue_original) } else { clone_tracks(s.queue) }
+        if restored.len() != s.queue.len() {
+            for t in s.queue {
+                let found = for r in restored { if r.uri == t.uri { break true } } else { false }
+                if !found { restored.push(clone_track(t)) }
+            }
+        }
+        let idx = 0u64
+        for i in 0..restored.len() {
+            if restored[i].uri == current_uri { idx = i; break }
+        }
+        s.shuffle = false
+        s.queue = restored
+        s.queue_index = idx
+        s.queue_original = []
+        send_queue_order(s)
+    }
+}
+
+/// Toggles repeat-all (1) or repeat-one (2); enabling one disables the other.
+priv fn toggle_repeat_mode(mut s: State, which: u8) needs { player.Player } {
+    if s.repeat_mode == which {
+        s.repeat_mode = 0u8
+    } else {
+        s.repeat_mode = which
+    }
+    player.Player.set_repeat(s.repeat_mode) catch { err => { s.notice = err.message } }
+}
+
 /// Sends `list` as the play queue with `i` selected, then refreshes the snapshot.
 priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if i >= list.len() { return }
-    let uris: Vec<str> = []
-    for t in list { uris.push(t.uri.clone()) }
     // Optimistic now-playing: the clicked row's metadata shows immediately, so the card and
     // its progress line never blank out between the click and the engine's first event.
     let picked = list[i]
+    let playback_list = if s.shuffle {
+        s.queue_original = clone_tracks(list)
+        s.shuffle_nonce += 1u64
+        let seed = shuffle_seed(list, s.shuffle_nonce)
+        shuffled_queue(list, i, seed)
+    } else {
+        s.queue_original = []
+        clone_tracks(list)
+    }
+    let start_index = if s.shuffle { 0u64 } else { i }
+    let uris: Vec<str> = []
+    for t in playback_list { uris.push(t.uri.clone()) }
     s.now = player.NowPlaying {
         state: .Playing
         name: picked.name.clone()
@@ -316,11 +430,14 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
         duration_ms: picked.duration_ms
         position_ms: 0
         art_url: picked.art_url.clone()
+        queue_pos: start_index
+        queue_active: true
     }
-    player.Player.play_tracks(uris, i) catch { err => { s.notice = err.message; return } }
+    player.Player.play_tracks(uris, start_index) catch { err => { s.notice = err.message; return } }
+    player.Player.set_repeat(s.repeat_mode) catch { err => { let _ = err } }
     cancel_queue_radios(mut s)
-    s.queue = clone_tracks(list)
-    s.queue_index = i
+    s.queue = move playback_list
+    s.queue_index = start_index
     s.restore_paused_ready = false
     s.restore_position_ms = 0u64
     s.restore_seek_ms = 0u64

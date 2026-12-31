@@ -67,6 +67,10 @@ pub service Player {
     fn oauth_clear() -> () fails { PlayerError }
     /// Plays `uris[start]` and keeps `uris` as the queue for next/previous.
     fn play_tracks(uris: Vec<str>, start: u64) -> () fails { PlayerError }
+    /// Replaces the active queue order without restarting the current track (shuffle).
+    fn replace_queue(uris: Vec<str>, start: u64) -> () fails { PlayerError }
+    /// Sets repeat mode: 0 off, 1 repeat all, 2 repeat one track.
+    fn set_repeat(mode: u8) -> () fails { PlayerError }
     /// Appends `uris` to the active queue (radio continuation).
     fn append_tracks(uris: Vec<str>) -> () fails { PlayerError }
     fn toggle() -> () fails { PlayerError }
@@ -165,6 +169,14 @@ pub layer Player.Engine(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config
 
     fn play_tracks(uris: Vec<str>, start: u64) -> () fails { PlayerError } {
         corti.engine.play(rt, uris, start) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn replace_queue(uris: Vec<str>, start: u64) -> () fails { PlayerError } {
+        corti.engine.replace_queue(rt, uris, start) catch { err => fail PlayerError { message: err.message } }
+    }
+
+    fn set_repeat(mode: u8) -> () fails { PlayerError } {
+        corti.engine.set_repeat(rt, mode) catch { err => fail PlayerError { message: err.message } }
     }
 
     fn append_tracks(uris: Vec<str>) -> () fails { PlayerError } {

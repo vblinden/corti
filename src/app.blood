@@ -181,6 +181,9 @@ pub enum Msg {
     PrevTrack
     SeekTo(u64)
     VolumeSet(u64)
+    ToggleShuffle
+    ToggleRepeatAll
+    ToggleRepeatOne
     OpenPalette
     PaletteQueryChanged(str)
     PaletteRun
@@ -329,9 +332,15 @@ pub struct State {
     /// (None = the base view of `tab`).
     pub tabs: Vec<OpenTab> = []
     pub active_tab: Option<u64> = .None
-    /// The current play queue (list that was clicked) and the selected index in it.
+    /// The current play queue (playback order) and the selected index in it.
     pub queue: Vec<spotify.Track> = []
     pub queue_index: u64 = 0
+    /// Shuffle mode and the original (unshuffled) queue order while shuffle is on.
+    pub shuffle: bool = false
+    pub queue_original: Vec<spotify.Track> = []
+    pub shuffle_nonce: u64 = 0
+    /// 0 off, 1 repeat all/context, 2 repeat one track.
+    pub repeat_mode: u8 = 0
     /// Playlist tab key/sort that produced the queue ("" for search/history queues).
     pub queue_playlist_key: str = ""
     pub queue_playlist_sort: u64 = 0
@@ -505,6 +514,9 @@ pub fn boot() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Clock, player.Pl
     ensure_active_track_list(mut s)
     ensure_history_track_list(mut s)
     refresh_from_player(mut s)
+    if s.repeat_mode != 0u8 {
+        player.Player.set_repeat(s.repeat_mode) catch { err => { let _ = err } }
+    }
     if !s.demo && s.config.is_complete() && !s.soloist_downloading && s.soloist_version.len() == 0u64 {
         let path = s.config.soloist_path.clone()
         let path_ok = path.len() > 0u64 && (std.sys.Fs.exists(path) ?? false)
@@ -723,6 +735,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             s.restore_volume = vol
             player.Player.set_volume(vol) catch { err => { s.notice = err.message; s.restore_volume_pending = true; return } }
             s.restore_volume_pending = false
+            session_save(s)
+        }
+        .ToggleShuffle => {
+            toggle_shuffle(mut s)
+            session_save(s)
+            refresh_from_player(mut s)
+        }
+        .ToggleRepeatAll => {
+            toggle_repeat_mode(mut s, 1u8)
+            session_save(s)
+        }
+        .ToggleRepeatOne => {
+            toggle_repeat_mode(mut s, 2u8)
             session_save(s)
         }
         .OpenPalette => {

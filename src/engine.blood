@@ -50,7 +50,8 @@ pub struct EngineError { pub message: str }
 
 /// One command queued for the engine worker task. `kind`: 0 play, 1 toggle, 2 next, 3 previous,
 /// 4 pause, 5 resume, 6 stop, 7 seek, 8 volume, 9 login, 10 shutdown, 11 restart, 12 start,
-/// 13 append URIs to the current play queue.
+/// 13 append URIs to the current play queue, 14 set repeat mode (0 off, 1 all, 2 one),
+/// 15 replace the active queue order without restarting playback.
 pub struct EngineCmd {
     pub kind: u8 = 0
     pub payload: str = ""
@@ -84,6 +85,8 @@ pub struct EngineShared {
     pub queue_pos: u64 = 0
     pub queue_active: bool = false
     pub queue_seen: bool = false
+    /// 0 off, 1 repeat all/context, 2 repeat one track.
+    pub repeat_mode: u8 = 0
     pub pending_play: str = ""
     pub ignore_playback: bool = false
     pub stop_requested: bool = false
@@ -295,6 +298,19 @@ pub fn append(inner: std.sync.Shared<EngineRuntime>, uris: Vec<str>) -> Result<(
     if uris.len() == 0 { return Result<(), EngineError>.Ok(()) }
     let payload = std.text.join(uris, "\n")
     send_cmd(inner, EngineCmd { kind: 13, payload })
+}
+
+/// Sets the queue repeat mode (0 off, 1 repeat all, 2 repeat one track).
+pub fn set_repeat(inner: std.sync.Shared<EngineRuntime>, mode: u8) -> Result<(), EngineError> {
+    let m = if mode > 2u8 { 0u8 } else { mode }
+    send_cmd(inner, EngineCmd { kind: 14, value: m.to_u64() })
+}
+
+/// Replaces the active queue order (used by shuffle) without changing what is playing.
+pub fn replace_queue(inner: std.sync.Shared<EngineRuntime>, uris: Vec<str>, start: u64) -> Result<(), EngineError> {
+    if uris.len() == 0 { return Result<(), EngineError>.Ok(()) }
+    let payload = std.text.join(uris, "\n")
+    send_cmd(inner, EngineCmd { kind: 15, payload, start })
 }
 
 pub fn control(inner: std.sync.Shared<EngineRuntime>, command: str) -> Result<(), EngineError> {
@@ -847,6 +863,16 @@ pub fn soloist_track_event(mut s: EngineShared, uri: str, now: u64) -> bool {
         return true
     }
     if !s.queue_seen { return false }
+    if s.repeat_mode == 2u8 && expected.len() > 0u64 {
+        // Repeat one: restart the current queue track instead of accepting Soloist's next/autoplay.
+        s.pending_play = expected
+        s.queue_seen = false
+        s.playback = "playing"
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = now
+        s.pos_speed = 0.0
+        return false
+    }
     if s.queue_pos + 1u64 < s.queue_uris.len() {
         s.queue_pos += 1u64
         let next_uri = s.queue_uris[s.queue_pos].clone()
@@ -869,8 +895,95 @@ pub fn soloist_track_event(mut s: EngineShared, uri: str, now: u64) -> bool {
         s.pos_speed = 0.0
         return false
     }
+    if s.repeat_mode == 1u8 && s.queue_uris.len() > 0u64 {
+        // Repeat all: wrap around to the first queued track.
+        s.queue_pos = 0u64
+        let next_uri = s.queue_uris[0].clone()
+        s.pending_play = next_uri.clone()
+        s.queue_seen = false
+        s.playback = "playing"
+        s.uri = next_uri
+        s.name = ""
+        s.artist = ""
+        s.album = ""
+        s.duration_ms = 0
+        s.art_url = ""
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = now
+        s.pos_speed = 0.0
+        return false
+    }
     block_autoplay(mut s)
     false
+}
+
+/// Replaces the active queue order without touching the currently playing track.
+pub fn queue_replace(mut s: EngineShared, uris: Vec<str>, start: u64) {
+    if !s.queue_active || uris.len() == 0u64 { return }
+    let clamped = if start < uris.len() { start } else { uris.len() - 1u64 }
+    s.queue_uris.clear()
+    for u in uris { s.queue_uris.push(u.clone()) }
+    s.queue_pos = clamped
+    s.queue_seen = true
+    s.pending_play = ""
+}
+
+/// Manual Next for Corti's queue: respects repeat all (wrap) and repeat one at the end.
+pub fn queue_next(mut s: EngineShared, now: u64) -> str {
+    if s.ignore_playback { return "" }
+    if s.queue_active {
+        if s.queue_uris.len() == 0u64 { return "" }
+        if s.queue_pos + 1u64 < s.queue_uris.len() {
+            s.queue_pos += 1u64
+        } else if s.repeat_mode == 1u8 {
+            s.queue_pos = 0u64
+        } else if s.repeat_mode != 2u8 {
+            return ""
+        }
+        let u = s.queue_uris[s.queue_pos].clone()
+        s.queue_seen = false
+        s.pending_play = ""
+        s.uri = u.clone()
+        s.name = ""
+        s.artist = ""
+        s.album = ""
+        s.duration_ms = 0
+        s.art_url = ""
+        s.playback = "playing"
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = now
+        s.pos_speed = 0.0
+        return u
+    }
+    if s.uri.len() > 0u64 { "skip_next" } else { "" }
+}
+
+/// Manual Previous for Corti's queue: repeat all wraps from the first track to the last.
+pub fn queue_previous(mut s: EngineShared, now: u64) -> str {
+    if s.ignore_playback { return "" }
+    if s.queue_active {
+        if s.queue_uris.len() == 0u64 { return "" }
+        if s.queue_pos > 0u64 {
+            s.queue_pos -= 1u64
+        } else if s.repeat_mode == 1u8 {
+            s.queue_pos = s.queue_uris.len() - 1u64
+        }
+        let u = s.queue_uris[s.queue_pos].clone()
+        s.queue_seen = false
+        s.pending_play = ""
+        s.uri = u.clone()
+        s.name = ""
+        s.artist = ""
+        s.album = ""
+        s.duration_ms = 0
+        s.art_url = ""
+        s.playback = "playing"
+        s.pos_anchor_ms = 0
+        s.pos_anchor_ns = now
+        s.pos_speed = 0.0
+        return u
+    }
+    if s.uri.len() > 0u64 { "skip_prev" } else { "" }
 }
 
 /// Appends URIs to Corti's queue when a queue is active (no-op otherwise).
@@ -1080,28 +1193,7 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
         }
     } else if cmd.kind == 2u8 {
         let next_uri = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str {
-            if s.ignore_playback { return "" }
-            if s.queue_active {
-                if s.queue_pos + 1u64 < s.queue_uris.len() {
-                    s.queue_pos += 1u64
-                    let u = s.queue_uris[s.queue_pos].clone()
-                    s.queue_seen = false
-                    s.pending_play = ""
-                    s.uri = u.clone()
-                    s.name = ""
-                    s.artist = ""
-                    s.album = ""
-                    s.duration_ms = 0
-                    s.art_url = ""
-                    s.playback = "playing"
-                    s.pos_anchor_ms = 0
-                    s.pos_anchor_ns = now
-                    s.pos_speed = 0.0
-                    return u
-                }
-                return ""
-            }
-            if s.uri.len() > 0 { "skip_next" } else { "" }
+            queue_next(mut s, now)
         })
         if next_uri == "skip_next" {
             let _ = send_cmd_json(mut ws, "skip_next")
@@ -1110,25 +1202,7 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
         }
     } else if cmd.kind == 3u8 {
         let prev_uri = std.sync.Shared.with_mutex<EngineShared, str>(state, |mut s: EngineShared| -> str {
-            if s.ignore_playback { return "" }
-            if s.queue_active {
-                if s.queue_pos > 0u64 { s.queue_pos -= 1u64 }
-                let u = s.queue_uris[s.queue_pos].clone()
-                s.queue_seen = false
-                s.pending_play = ""
-                s.uri = u.clone()
-                s.name = ""
-                s.artist = ""
-                s.album = ""
-                s.duration_ms = 0
-                s.art_url = ""
-                s.playback = "playing"
-                s.pos_anchor_ms = 0
-                s.pos_anchor_ns = now
-                s.pos_speed = 0.0
-                return u
-            }
-            if s.uri.len() > 0 { "skip_prev" } else { "" }
+            queue_previous(mut s, now)
         })
         if prev_uri == "skip_prev" {
             let _ = send_cmd_json(mut ws, "skip_prev")
@@ -1176,6 +1250,12 @@ priv fn handle_worker_cmd(cmd: EngineCmd, mut ws: http.WsConn, state: std.sync.S
     } else if cmd.kind == 13u8 {
         let uris = split_uris(cmd.payload)
         std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { queue_append(mut s, uris) })
+    } else if cmd.kind == 14u8 {
+        let mode: u8 = if cmd.value <= 2u64 { cmd.value.to_u8() } else { 0u8 }
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { s.repeat_mode = mode })
+    } else if cmd.kind == 15u8 {
+        let uris = split_uris(cmd.payload)
+        std.sync.Shared.with_mutex<EngineShared, ()>(state, |mut s: EngineShared| -> () { queue_replace(mut s, uris, cmd.start) })
     }
     Option.None
 }

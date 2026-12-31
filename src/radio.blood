@@ -179,7 +179,7 @@ priv fn start_artist_radio_for(mut s: State, artist_id: str, name: str, mut cmds
 
 /// When the queue is close to ending, asks for similar songs and extends it.
 priv fn maybe_continue_queue(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
-    if s.demo || !s.config.radio_autoplay || s.radio_continue_pending || s.radio_continue_done { return }
+    if s.demo || !s.config.radio_autoplay || s.repeat_mode != 0u8 || s.radio_continue_pending || s.radio_continue_done { return }
     if s.queue.len() == 0u64 || s.queue_index >= s.queue.len() { return }
     if s.queue_index + 3u64 < s.queue.len() { return }
     if !s.now.queue_active || s.now.state is .Stopped { return }
@@ -252,6 +252,9 @@ priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds:
             return
         } }
         for i in 0..added_tracks.len() { s.queue.push(clone_track(added_tracks[i])) }
+        if s.shuffle {
+            for i in 0..added_tracks.len() { s.queue_original.push(clone_track(added_tracks[i])) }
+        }
         return
     }
     let err_msg = match outcome.error {
