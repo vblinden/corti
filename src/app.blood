@@ -426,6 +426,7 @@ pub enum Msg {
     TrackMenuRight
     TrackMenuActivate
     NoticeConnect
+    ToggleHeaderDesc
     Noop
     RestoreSeek
     MediaPoll
@@ -673,6 +674,9 @@ pub struct State {
     pub settings_tab: u64 = 0
     /// Open playlist tab to restore when leaving Settings (else History).
     pub settings_return_playlist: Option<u64> = .None
+    /// Tab key whose header description is expanded to the full content width.
+    /// Empty means the description stays collapsed to at most two-thirds of the window.
+    pub header_desc_open_key: str = ""
 }
 
 /// The starting state: load credentials, read the player snapshot (this starts corti-engine on
@@ -1351,6 +1355,21 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             start_playlist_oauth(mut s)
             if s.oauth_error.len() > 0u64 {
                 s.notice = s.oauth_error.clone()
+            }
+        }
+        .ToggleHeaderDesc => {
+            match s.active_tab {
+                .Some(i) => {
+                    if i < s.tabs.len() {
+                        let key = s.tabs[i].key.clone()
+                        if s.header_desc_open_key == key {
+                            s.header_desc_open_key = ""
+                        } else {
+                            s.header_desc_open_key = move key
+                        }
+                    }
+                }
+                .None => {}
             }
         }
         .Noop => {}
@@ -6828,6 +6847,35 @@ priv fn release_year(date: str) -> str {
     if date.len() >= 4u64 { date[0..4u64].clone() } else { "" }
 }
 
+/// Two-thirds of the logical window width, used as the collapsed header-description cap.
+priv fn header_desc_max_width(s: State) -> f32 {
+    let win_w = if s.window_w > 0.0 { s.window_w } else { 860.0 }
+    win_w * 2.0 / 3.0
+}
+
+/// True when this tab's header description is expanded to the full content width.
+priv fn header_desc_expanded(s: State, tab_key: str) -> bool {
+    s.header_desc_open_key.len() > 0u64 && s.header_desc_open_key == tab_key
+}
+
+/// Clickable playlist/album/artist header description: collapsed to at most 2/3 of the
+/// window width, expanded to the full content width with the complete text.
+priv fn draw_header_description(s: State, p: Palette, key: str, tab_key: str, text: str, text_style: ui.StyleId, mut v: ui.View<Msg>) {
+    let expanded = header_desc_expanded(s, tab_key)
+    let max_w = if expanded { 0.0 } else { header_desc_max_width(s) }
+    let hit_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 6.0
+    })
+    v.col(key, ui.Box { w: if expanded { .Fill } else { .Hug }, max_w, h: .Hug, style: hit_st }) { mut v =>
+        v.on_click(.ToggleHeaderDesc)
+        v.text_box("text", text, .Fill, .Hug, text_style)
+    }
+}
+
 /// Artist page: header with image/name/followers/genres, popular tracks, albums and singles.
 priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
     let t = s.tabs[tab_idx]
@@ -6845,7 +6893,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
     let type_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_TABULAR_MONO), color: .Some(p.subtle), text_align: .Some(.Right) })
     let genre_text = t.description.replace(", ", " - ")
     let meta = ""
-    if genre_text.len() > 0u64 { meta.push(truncate(genre_text, 90)) }
+    if genre_text.len() > 0u64 { meta.push(genre_text) }
     if t.followers > 0u64 {
         if meta.len() > 0u64 { meta.push(" - ") }
         meta.push("${format_count(t.followers)} followers")
@@ -6866,7 +6914,7 @@ priv fn draw_artist_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>)
             v.col("atext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 v.text("eyebrow", "ARTIST", eyebrow_st)
                 v.text_box("name", truncate(t.title, 90), .Fill, .Fixed(38.0), name_st)
-                v.text_box("meta", truncate(meta, 140), .Fill, .Fixed(18.0), meta_st)
+                draw_header_description(s, p, "meta", t.key, meta, meta_st, mut v)
             }
             v.col("aright", ui.Box { w: .Hug, h: .Fixed(104.0), align: .End, justify: .Start }) { mut v =>
                 flat_button_sm(p, "artistradiobtn", "Start artist radio", Msg.ArtistRadio(tab_idx), false, mut v)
@@ -6997,7 +7045,7 @@ priv fn draw_open_tab(s: State, p: Palette, tab_idx: u64, mut v: ui.View<Msg>) {
             v.col("pltext", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 let desc = clean_playlist_description(t.description).replace("\n", " ").trim()
                 if desc.len() > 0 {
-                    v.text_box("desc", truncate(desc, 240), .Fill, .Fixed(18.0), desc_st)
+                    draw_header_description(s, p, "desc", t.key, desc, desc_st, mut v)
                 } else {
                     v.text_box("desc", "No description", .Fill, .Fixed(18.0), no_desc_st)
                 }
