@@ -6,14 +6,16 @@
 namespace corti
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, http.Client.Host, tls.Unaudited, MediaKeys, MediaControl.Live, WinChrome } {
+    provide { ui.WindowHost, http.Client.Host, tls.Unaudited, MediaKeys, MediaControl.Live, WinChrome, HostOps.Live } {
         let args = std.os.args()
         if args.len() > 0u64 && (args[0] == "--version" || args[0] == "-V") {
+            if on_windows() { let _ = WinChrome.attach_cli() }
             let out = "Corti ${APP_VERSION}\n"
             let bytes = std.bytes.of_str(out)
             std.sys.Stdio.write_out(bytes.view_of()) catch { err => { let _ = err } }
             return 0u8
         }
+        if on_windows() && WinChrome.prepare() == 0u64 { return 0u8 }
         let player_cfg = engine_config(config_load())
         let cell = std.sync.Shared.new_mutex<corti.engine.Config>(player_cfg)
         let device = std.sync.Shared.with_mutex<corti.engine.Config, str>(cell, |mut c: corti.engine.Config| -> str { c.soloist_device.clone() })

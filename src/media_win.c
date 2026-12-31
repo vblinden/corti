@@ -10,10 +10,13 @@
 // `corti_win_*` wraps the window icons/titlebar API exported by Blood's Windows UI host
 // (`ui_win.h`) so Blood code can configure the unified titlebar and set the taskbar icon.
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <shellapi.h>
 
 // Exported by pkg/ui's Windows host (win/shell_win.c).
 extern void *blood_win_hwnd_for_host(uint64_t host);
@@ -273,7 +276,9 @@ static int g_has_meta = 0;
 static char g_last_title[512];
 static char g_last_artist[512];
 static char g_last_album[512];
-static char g_last_art[1024];
+static char g_last_art[2048];
+static char g_last_art_path[4096];
+static HANDLE g_instance_mutex = NULL;
 
 uint64_t corti_media_init(uint64_t host) {
     if (g_smtc_ready) return 1u;
@@ -365,11 +370,8 @@ static void cache_copy(char *dst, size_t cap, const uint8_t *p, uint64_t n) {
     dst[n] = '\0';
 }
 
-static void *thumbnail_from_url(const uint8_t *url, uint64_t url_len) {
+static void *thumbnail_from_uri_bytes(const uint8_t *url, uint64_t url_len) {
     if (!url || url_len < 8u || !g_uri_factory || !g_ref_factory) return NULL;
-    int is_http = memcmp(url, "http://", 7u) == 0;
-    int is_https = memcmp(url, "https://", 8u) == 0;
-    if (!is_http && !is_https) return NULL;
     HStr h = make_hstr_utf8(url, url_len);
     void *uri = NULL;
     void *ref = NULL;
@@ -381,14 +383,72 @@ static void *thumbnail_from_url(const uint8_t *url, uint64_t url_len) {
     return ref;
 }
 
+static void *thumbnail_from_url(const uint8_t *url, uint64_t url_len) {
+    if (!url || url_len < 8u) return NULL;
+    int is_http = memcmp(url, "http://", 7u) == 0;
+    int is_https = memcmp(url, "https://", 8u) == 0;
+    if (!is_http && !is_https) return NULL;
+    return thumbnail_from_uri_bytes(url, url_len);
+}
+
+static int utf8_to_wide_path(const uint8_t *path, uint64_t path_len, wchar_t *out, int cap) {
+    if (!path || path_len == 0u || path_len > 4096u || !out || cap < 2) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0u, (const char *)path, (int)path_len, out, cap - 1);
+    if (wlen <= 0) return 0;
+    out[wlen] = L'\0';
+    return wlen;
+}
+
+static int hex_digit(unsigned v) {
+    return (int)(v < 10u ? ('0' + v) : ('A' + (v - 10u)));
+}
+
+static int append_uri_char(char *out, size_t cap, size_t *n, unsigned char c) {
+    int unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                     c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':';
+    if (unreserved) {
+        if (*n + 1u >= cap) return 0;
+        out[(*n)++] = (char)c;
+        return 1;
+    }
+    if (*n + 3u >= cap) return 0;
+    out[(*n)++] = '%';
+    out[(*n)++] = (char)hex_digit((unsigned)c >> 4u);
+    out[(*n)++] = (char)hex_digit((unsigned)c & 0xFu);
+    return 1;
+}
+
+static void *thumbnail_from_file(const uint8_t *path, uint64_t path_len) {
+    wchar_t wpath[4096];
+    if (!utf8_to_wide_path(path, path_len, wpath, 4096)) return NULL;
+    DWORD attr = GetFileAttributesW(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0u) return NULL;
+    char uri[8192];
+    size_t n = 0u;
+    const char *prefix = "file:///";
+    memcpy(uri, prefix, 8u);
+    n = 8u;
+    for (uint64_t i = 0u; i < path_len; i++) {
+        unsigned char c = path[i] == (uint8_t)'\\' ? (unsigned char)'/' : path[i];
+        if (!append_uri_char(uri, sizeof(uri), &n, c)) return NULL;
+    }
+    uri[n] = '\0';
+    return thumbnail_from_uri_bytes((const uint8_t *)uri, (uint64_t)n);
+}
+
+static void *thumbnail_for_art(const uint8_t *art_path, uint64_t art_path_len,
+                               const uint8_t *art_url, uint64_t art_url_len) {
+    void *thumb = thumbnail_from_file(art_path, art_path_len);
+    if (thumb) return thumb;
+    return thumbnail_from_url(art_url, art_url_len);
+}
+
 uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
                             const uint8_t *artist, uint64_t artist_len,
                             const uint8_t *album, uint64_t album_len,
                             uint64_t duration_ms, uint64_t position_ms,
                             uint64_t playing, const uint8_t *art_path, uint64_t art_path_len,
                             const uint8_t *art_url, uint64_t art_url_len) {
-    (void)art_path;
-    (void)art_path_len;
     if (!g_smtc_ready || !g_ctl) return 0u;
 
     int has_title = title && title_len > 0u;
@@ -405,6 +465,7 @@ uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
             g_last_artist[0] = '\0';
             g_last_album[0] = '\0';
             g_last_art[0] = '\0';
+            g_last_art_path[0] = '\0';
         }
         return 1u;
     }
@@ -412,7 +473,8 @@ uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
     int changed = !g_has_meta || !cached_matches(g_last_title, title, title_len) ||
                   !cached_matches(g_last_artist, artist, artist_len) ||
                   !cached_matches(g_last_album, album, album_len) ||
-                  !cached_matches(g_last_art, art_url, art_url_len);
+                  !cached_matches(g_last_art, art_url, art_url_len) ||
+                  !cached_matches(g_last_art_path, art_path, art_path_len);
     if (changed) {
         HStr ht = make_hstr_utf8(title, title_len);
         HStr ha = make_hstr_utf8(artist, artist_len);
@@ -425,7 +487,7 @@ uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
             if (g_music2) SLOT(g_music2, M2_PUT_ALBUM, FnHstr)(g_music2, hal);
             release_obj(music);
         }
-        void *thumb = thumbnail_from_url(art_url, art_url_len);
+        void *thumb = thumbnail_for_art(art_path, art_path_len, art_url, art_url_len);
         if (g_upd) {
             SLOT(g_upd, U_PUT_TYPE, FnU32)(g_upd, MUSIC_TYPE);
             SLOT(g_upd, U_PUT_THUMBNAIL, FnObj)(g_upd, thumb);
@@ -439,6 +501,7 @@ uint64_t corti_media_update(const uint8_t *title, uint64_t title_len,
         cache_copy(g_last_artist, sizeof(g_last_artist), artist, artist_len);
         cache_copy(g_last_album, sizeof(g_last_album), album, album_len);
         cache_copy(g_last_art, sizeof(g_last_art), art_url, art_url_len);
+        cache_copy(g_last_art_path, sizeof(g_last_art_path), art_path, art_path_len);
         g_has_meta = 1;
     }
 
@@ -488,4 +551,82 @@ uint64_t corti_win_set_window_icon(uint64_t host, const uint8_t *path, uint64_t 
     if (big) (void)SendMessageW((HWND)hwnd, WM_SETICON, (WPARAM)ICON_BIG, (LPARAM)big);
     if (small) (void)SendMessageW((HWND)hwnd, WM_SETICON, (WPARAM)ICON_SMALL, (LPARAM)small);
     return 1u;
+}
+
+static int utf8_to_wide(const uint8_t *p, uint64_t n, wchar_t *out, int cap) {
+    if (!p || n == 0u || n > 4096u || !out || cap < 2) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0u, (const char *)p, (int)n, out, cap - 1);
+    if (wlen <= 0) return 0;
+    out[wlen] = L'\0';
+    return wlen;
+}
+
+uint64_t corti_win_open_url(const uint8_t *url, uint64_t url_len) {
+    wchar_t wurl[4096];
+    if (!utf8_to_wide(url, url_len, wurl, 4096)) return 0u;
+    HINSTANCE rc = ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+    return ((INT_PTR)rc > 32) ? 1u : 0u;
+}
+
+static void activate_corti_window(void) {
+    HWND hwnd = NULL;
+    for (int i = 0; i < 40; i++) {
+        hwnd = FindWindowW(NULL, L"Corti");
+        if (hwnd) break;
+        Sleep(50);
+    }
+    if (!hwnd) return;
+    if (IsIconic(hwnd)) (void)ShowWindow(hwnd, SW_RESTORE);
+    (void)ShowWindow(hwnd, SW_SHOW);
+    (void)SetForegroundWindow(hwnd);
+}
+
+uint64_t corti_win_prepare(void) {
+    (void)SetCurrentProcessExplicitAppUserModelID(L"vblinden.Corti");
+    if (!g_instance_mutex) {
+        SetLastError(0);
+        g_instance_mutex = CreateMutexW(NULL, TRUE, L"Local\\Corti.SingleInstance");
+        if (g_instance_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            activate_corti_window();
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+uint64_t corti_win_attach_cli(void) {
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return 0u;
+    (void)freopen("CONOUT$", "w", stdout);
+    (void)freopen("CONOUT$", "w", stderr);
+    HANDLE out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
+    if (out != INVALID_HANDLE_VALUE) {
+        (void)SetStdHandle(STD_OUTPUT_HANDLE, out);
+        (void)SetStdHandle(STD_ERROR_HANDLE, out);
+    }
+    return 1u;
+}
+
+uint64_t corti_win_process_has_name(uint64_t pid, const uint8_t *name, uint64_t name_len) {
+    if (pid == 0u || !name || name_len == 0u || name_len > 260u) return 0u;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!proc) return 0u;
+    wchar_t image[1024];
+    DWORD n = 1024u;
+    BOOL ok = QueryFullProcessImageNameW(proc, 0u, image, &n);
+    CloseHandle(proc);
+    if (!ok || n == 0u) return 0u;
+    char utf8[2048];
+    int bytes = WideCharToMultiByte(CP_UTF8, 0u, image, (int)n, utf8, 2047, NULL, NULL);
+    if (bytes <= 0) return 0u;
+    utf8[bytes] = '\0';
+    char needle[261];
+    memcpy(needle, name, (size_t)name_len);
+    needle[name_len] = '\0';
+    for (int i = 0; utf8[i] != '\0'; i++) {
+        if (utf8[i] >= 'A' && utf8[i] <= 'Z') utf8[i] = (char)(utf8[i] - 'A' + 'a');
+    }
+    for (uint64_t i = 0u; i < name_len; i++) {
+        if (needle[i] >= 'A' && needle[i] <= 'Z') needle[i] = (char)(needle[i] - 'A' + 'a');
+    }
+    return strstr(utf8, needle) ? 1u : 0u;
 }

@@ -26,6 +26,19 @@ Corti is a lightweight, fast native Spotify client for macOS (primary), Linux, a
   <img src="assets/screenshots/playlist.png" width="32%" alt="Playlist view with now playing">
 </p>
 
+## Windows
+
+Download `Corti-windows-x64.zip` from GitHub Releases, extract it, and run `corti.exe`.
+Keep `Corti.ico` beside the executable. Windows may warn that the app is unsigned until a
+code-signing certificate is available.
+
+To add a Start Menu shortcut, run `Install-Corti.cmd` from the extracted folder. That copies
+Corti to `%LOCALAPPDATA%\Programs\Corti` and creates a **Corti** shortcut.
+
+On Windows, Corti stores settings in `%APPDATA%\Corti\config` and cache files in
+`%LOCALAPPDATA%\Corti`. Existing files under `%USERPROFILE%\.config\corti` and
+`%USERPROFILE%\.cache\corti` are copied over on first launch.
+
 ## Linux requirements
 
 Linux release builds require PipeWire or PulseAudio for Spotify Soloist audio output and a

@@ -119,14 +119,14 @@ priv fn wizard_step_row(key: str, done: bool, current: bool, title: str, detail:
 
 /// The onboarding wizard (welcome and connect phases share it): four live steps —
 /// app credentials, Soloist key, Soloist player, Spotify pairing — advancing as the user
-/// fixes things in Corti or in `~/.config/corti/config` (re-read on every tick).
+/// fixes things in Corti or in the config file (re-read on every tick).
 priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     let steps = wizard_steps(s)
     let welcome = s.phase is .Welcome
     let page = if welcome { "welcome" } else { "signin" }
     let signing_in = s.account is .SigningIn
     let failed = s.account is .Failed
-    let creds_detail = if steps.creds_done { "Client ID and Secret are saved." } else { "Create a Web API app, then paste its Client ID and Secret below — or put them in ~/.config/corti/config and this card updates itself." }
+    let creds_detail = if steps.creds_done { "Client ID and Secret are saved." } else { "Create a Web API app, then paste its Client ID and Secret below — or put them in ${config_display_path()} and this card updates itself." }
     let key_detail = if steps.key_done {
         if s.soloist_key_saved && s.config.soloist_api_key.len() == 0 { "A Soloist API key is saved." } else { "Soloist API key saved." }
     } else if s.config.soloist_api_key.len() > 0 {
@@ -165,12 +165,12 @@ priv fn draw_wizard(s: State, p: Palette, mut v: ui.View<Msg>) {
     let lead = if !steps.binary_done {
         "Corti plays through Spotify's own Soloist player on this computer. Download it below, then pair it in Spotify's device list."
     } else if !steps.key_done {
-        "Add your Soloist API key, then pick Corti in Spotify's device list. Keys are saved to ~/.config/corti/config."
+        "Add your Soloist API key, then pick Corti in Spotify's device list. Keys are saved to ${config_display_path()}."
     } else {
         "Soloist is waiting. Open Spotify on your phone or computer, tap the Devices icon, and choose “${s.config.soloist_device}”. This screen updates on its own."
     }
     let label = if signing_in { "Waiting for Spotify…" } else { "Check connection" }
-    let hint = if welcome { "Saved to ~/.config/corti/config - Premium required to set up" } else { "Spotify: Devices → ${s.config.soloist_device} - Premium required to set up" }
+    let hint = if welcome { "Saved to ${config_display_path()} - Premium required to set up" } else { "Spotify: Devices → ${s.config.soloist_device} - Premium required to set up" }
     // Fields and Save stay visible while there are unsaved edits: hiding them as soon as the
     // in-memory config looks complete would make a just-pasted key impossible to save.
     let unsaved = !Config.same_as(s.config, s.file_config)
@@ -491,7 +491,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                             if s.ai_save_msg.len() > 0u64 {
                                 v.text_box("msg", truncate(s.ai_save_msg, 110), .Fill, .Hug, row_desc_st)
                             } else {
-                                v.text_box("msg", "Settings are stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
+                                v.text_box("msg", "Settings are stored in ${config_display_path()}.", .Fill, .Hug, row_desc_st)
                             }
                             flat_button_sm(p, "saveai", "Save AI settings", Msg.SaveAiSettings, false, mut v)
                         }
@@ -610,7 +610,7 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                         v.col("soloistkeyrow", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 10.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                             v.col("left", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("label", "Soloist API key", row_label_st)
-                                v.text_box("detail", "Required by the Soloist player. Stored in ~/.config/corti/config.", .Fill, .Hug, row_desc_st)
+                                v.text_box("detail", "Required by the Soloist player. Stored in ${config_display_path()}.", .Fill, .Hug, row_desc_st)
                             }
                             v.col("control", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                                 secret_field(p, "soloistkeyfield", "settings_soloist_key", s.show_soloist_key, "Soloist API key (spak_…)", s.config.soloist_api_key, Msg.ToggleSoloistKey, { move text => .SoloistKeyChanged(move text) }, mut v)

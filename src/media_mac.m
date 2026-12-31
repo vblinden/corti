@@ -134,3 +134,24 @@ uint64_t corti_win_set_window_icon(uint64_t host, const uint8_t *path, uint64_t 
     (void)path_len;
     return 0u;
 }
+
+uint64_t corti_win_open_url(const uint8_t *url, uint64_t url_len) {
+    (void)url;
+    (void)url_len;
+    return 0u;
+}
+
+uint64_t corti_win_prepare(void) {
+    return 1u;
+}
+
+uint64_t corti_win_attach_cli(void) {
+    return 0u;
+}
+
+uint64_t corti_win_process_has_name(uint64_t pid, const uint8_t *name, uint64_t name_len) {
+    (void)pid;
+    (void)name;
+    (void)name_len;
+    return 0u;
+}

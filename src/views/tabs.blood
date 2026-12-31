@@ -605,7 +605,7 @@ priv fn draw_failed(message: str, p: Palette, mut v: ui.View<Msg>) {
                 v.text("h", "Search failed", h_st)
             }
             v.text("msg", message, b_st)
-            v.text("hint", "Check your Client ID and Client Secret in ~/.config/corti/config, then try again.", b_st)
+            v.text("hint", "Check your Client ID and Client Secret in ${config_display_path()}, then try again.", b_st)
         }
     }
 }

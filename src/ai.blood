@@ -6,7 +6,7 @@ pub const PROVIDER_OPENCODE: str = "opencode"
 pub const DEFAULT_BASE_URL: str = "https://opencode.ai/inference/openai/v1"
 pub const DEFAULT_MODEL: str = "gpt-6-luna"
 
-/// User-configured OpenCode API connection (stored in ~/.config/corti/config).
+/// User-configured OpenCode API connection (stored in Corti's config file).
 pub struct Config {
     pub api_key: str = ""
     pub base_url: str = ""

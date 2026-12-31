@@ -175,7 +175,7 @@ priv fn open_recent_item(mut s: State, item: RecentOpen) needs { SearchWorker, s
     }
 }
 
-priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, HostOps } {
     if kind != 2u8 && kind != 6u8 && kind != 7u8 && s.palette_query.trim().len() > 0u64 {
         let searched = s.palette_query.trim().clone()
         record_recent_search(mut s, searched)
@@ -348,7 +348,7 @@ pub fn palette_actions(s: State) -> Vec<PaletteAction> {
     out
 }
 
-priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
+priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, HostOps } {
     s.palette_open = false
     s.palette_query = ""
     match code {

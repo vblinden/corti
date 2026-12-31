@@ -616,7 +616,7 @@ priv fn shutdown_and_quit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     cmds.quit()
 }
 
-pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl } {
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, player.Player, SearchWorker, MediaControl, HostOps } {
     match move msg {
         .QueryChanged(text) => s.query = move text
         .Search => search(mut s, mut cmds)
@@ -1266,7 +1266,7 @@ priv fn save_credentials(mut s: State) needs { std.sys.Env, std.sys.Fs, player.P
         s.show_client_secret = false
         s.show_soloist_key = false
         player.Player.reconfigure() catch { err => { let _ = err } }
-        s.notice = "Keys saved to ~/.config/corti/config."
+        s.notice = "Keys saved to ${config_display_path()}."
     } else {
         s.notice = "Could not save the config file."
         return
@@ -1317,10 +1317,12 @@ priv fn open_detached(program: str, move args: Vec<str>) needs { std.sys.Process
     }
 }
 
-/// Opens a URL in the system default browser (macOS `open`, Windows Shell URL handler,
+/// Opens a URL in the system default browser (macOS `open`, Windows `ShellExecute`,
 /// Linux `xdg-open`).
-priv fn open_external_url(url: str) needs { std.sys.Process } {
+priv fn open_external_url(url: str) needs { std.sys.Process, HostOps } {
     if on_windows() {
+        let bytes = std.bytes.of_str(url)
+        if HostOps.open_url(bytes.view_of()) == 1u64 { return }
         open_detached("rundll32.exe", ["url.dll,FileProtocolHandler", url.clone()])
     } else if std.os.target_os() == 0u8 {
         open_detached("xdg-open", [url.clone()])
@@ -1330,8 +1332,10 @@ priv fn open_external_url(url: str) needs { std.sys.Process } {
 }
 
 /// Opens the Spotify desktop app through its `spotify:` protocol handler.
-priv fn open_spotify_app() needs { std.sys.Process } {
+priv fn open_spotify_app() needs { std.sys.Process, HostOps } {
     if on_windows() {
+        let bytes = std.bytes.of_str("spotify:")
+        if HostOps.open_url(bytes.view_of()) == 1u64 { return }
         open_detached("explorer.exe", ["spotify:"])
     } else if std.os.target_os() == 0u8 {
         open_detached("xdg-open", ["spotify:"])

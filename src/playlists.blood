@@ -3,7 +3,7 @@ namespace corti
 
 /// Playlists tab: connects the Spotify account with Authorization Code + PKCE: arms the
 /// engine's loopback redirect listener, opens the browser, and the tick polls for the code.
-priv fn start_playlist_oauth(mut s: State) needs { std.sys.Process, std.sys.Random, player.Player } {
+priv fn start_playlist_oauth(mut s: State) needs { std.sys.Process, std.sys.Random, player.Player, HostOps } {
     if s.demo { return }
     if !s.config.is_complete() {
         s.oauth_error = "Save your Spotify app credentials on the Search tab first."

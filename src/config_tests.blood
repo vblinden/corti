@@ -51,6 +51,46 @@ test "paths fall back to USERPROFILE when HOME is missing on Windows" {
     }
 }
 
+test "Windows prefers APPDATA and LOCALAPPDATA when those folders are set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("APPDATA", "/Users/win/AppData/Roaming")
+        std.sys.Env.Test.set("LOCALAPPDATA", "/Users/win/AppData/Local")
+        if on_windows() {
+            assert config_path() == "/Users/win/AppData/Roaming/Corti/config"
+            assert corti_cache_path("session.json") == "/Users/win/AppData/Local/Corti/session.json"
+            assert config_display_path() == "%APPDATA%\\Corti\\config"
+        } else {
+            assert config_path() == "/home/tester/.config/corti/config"
+            assert corti_cache_path("session.json") == "/home/tester/.cache/corti/session.json"
+            assert config_display_path() == "~/.config/corti/config"
+        }
+    }
+}
+
+test "Windows migrates leftover Unix-style config and cache folders" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("APPDATA", "/Users/win/AppData/Roaming")
+        std.sys.Env.Test.set("LOCALAPPDATA", "/Users/win/AppData/Local")
+        std.sys.Fs.make_dir_all("/home/tester/.config/corti")?
+        std.sys.Fs.make_dir_all("/home/tester/.cache/corti")?
+        std.sys.write_text("/home/tester/.config/corti/config", "client_id=migrated\nclient_secret=secret\n")?
+        std.sys.write_text("/home/tester/.cache/corti/session.json", "{\"ok\":true}")?
+        if on_windows() {
+            let cfg = config_load()
+            assert cfg.client_id == "migrated"
+            let saved = std.sys.Fs.read_text("/Users/win/AppData/Roaming/Corti/config") ?? ""
+            assert saved.contains("client_id=migrated")
+            let session = std.sys.Fs.read_text("/Users/win/AppData/Local/Corti/session.json") ?? ""
+            assert session.contains("ok")
+        } else {
+            let cfg = config_load()
+            assert cfg.client_id == "migrated"
+        }
+    }
+}
+
 test "platform shortcut label follows the target OS" {
     assert mod_key_label() == if on_windows() || on_linux() { "Ctrl" } else { "⌘" }
     assert platform_display_name().len() > 0u64

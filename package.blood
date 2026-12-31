@@ -27,6 +27,9 @@ Package {
         windows: Link {
             c_sources: ["src/media_win.c"]
             c_flags: ["-std=c17", "-O2", "-Wall", "-Wextra", "-Werror"]
+            libs: ["shell32", "user32", "ole32"]
+            // GUI subsystem so Explorer launches the window without a leftover console.
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }
     deps: [
@@ -40,4 +43,11 @@ Package {
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
+    windows: Windows {
+        icon: "assets/AppIcon.ico"
+        product: "Corti"
+        description: "Corti"
+        company: "vblinden"
+        copyright: "Copyright vblinden"
+    }
 }

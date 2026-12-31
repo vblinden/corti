@@ -42,10 +42,30 @@ pub layer MediaControl.Noop: MediaControl {
     }
 }
 
-/// Native window chrome hooks that only the Windows host implements (no-ops elsewhere):
-/// configures the unified titlebar drag/client rectangles and sets the window icon from an
-/// `.ico` file so the taskbar and Alt+Tab show Corti's icon without an EXE resource.
-pub extern service WinChrome {
+/// Native window chrome and Windows host hooks (no-ops elsewhere): unified titlebar,
+/// window icon, ShellExecute, AppUserModelID / single-instance, CLI console attach,
+/// and Soloist process-image checks.
+pub shareable extern service WinChrome {
     fn set_titlebar(host: u64, height_pt: f32, rects: [f32]) -> u64 = "corti_win_set_titlebar"
     fn set_window_icon(host: u64, path: [u8]) -> u64 = "corti_win_set_window_icon"
+    fn open_url(url: [u8]) -> u64 = "corti_win_open_url"
+    fn prepare() -> u64 = "corti_win_prepare"
+    fn attach_cli() -> u64 = "corti_win_attach_cli"
+    fn process_has_name(pid: u64, name: [u8]) -> u64 = "corti_win_process_has_name"
+}
+
+/// Testable seam for opening URLs through the platform shell.
+pub service HostOps {
+    fn open_url(url: [u8]) -> u64
+}
+
+pub layer HostOps.Live: HostOps needs { WinChrome } {
+    fn open_url(url: [u8]) -> u64 { WinChrome.open_url(url) }
+}
+
+pub layer HostOps.Noop: HostOps {
+    fn open_url(url: [u8]) -> u64 {
+        let _ = url
+        0u64
+    }
 }

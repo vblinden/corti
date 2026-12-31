@@ -216,14 +216,18 @@ priv fn run_update_install_macos(url: str, exe: str, root: str) -> Result<str, s
     Result<str, str>.Ok("restarting")
 }
 
-/// Windows update: downloads `Corti-windows-x64.zip`, unpacks `corti.exe` and launches a
-/// detached PowerShell helper that waits for this process to exit, swaps the exe, and starts it.
+/// Windows update: downloads `Corti-windows-x64.zip`, unpacks `corti.exe` and `Corti.ico`,
+/// then launches a detached hidden helper that waits for this process to exit, swaps the
+/// files, and starts the new exe.
 priv fn run_update_install_windows(url: str, exe: str, root: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let pid = std.sys.Process.pid()
     let zip = std.path.join(root, "Corti-windows-x64.zip")
     let extract = std.path.join(root, "extract-${pid}")
     let fresh = std.path.join(extract, "corti.exe")
-    let script = std.path.join(root, "apply.ps1")
+    let fresh_ico = std.path.join(extract, "Corti.ico")
+    let dest_dir = std.path.parent(exe) ?? ""
+    let dest_ico = if dest_dir.len() > 0u64 { std.path.join(dest_dir, "Corti.ico") } else { "Corti.ico" }
+    let script = std.path.join(root, "apply.cmd")
     std.sys.Fs.make_dir_all(extract) catch { err => { let _ = err; return Result<str, str>.Err("Could not create the update folder.") } }
     if !run_tool("curl.exe", ["-fsSL", "--max-time", "180", "-o", zip.clone(), url.clone()], 200_000_000_000u64) {
         return Result<str, str>.Err("Update download failed. Check your connection and try again.")
@@ -234,10 +238,10 @@ priv fn run_update_install_windows(url: str, exe: str, root: str) -> Result<str,
     if !(std.sys.Fs.exists(fresh) ?? false) {
         return Result<str, str>.Err("The downloaded update did not contain corti.exe.")
     }
-    let script_text = "param([int]$$TargetPid, [string]$$Exe, [string]$$NewExe)\n$$ErrorActionPreference = 'SilentlyContinue'\nwhile (Get-Process -Id $$TargetPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 150 }\n$$old = $$Exe + '.old'\nRemove-Item -LiteralPath $$old -Force -ErrorAction SilentlyContinue\nif (Test-Path -LiteralPath $$Exe) { Move-Item -LiteralPath $$Exe -Destination $$old -Force }\ntry {\n  Copy-Item -LiteralPath $$NewExe -Destination $$Exe -Force -ErrorAction Stop\n  Start-Process -FilePath $$Exe -WorkingDirectory (Split-Path -Parent $$Exe)\n  Remove-Item -LiteralPath $$old -Force -ErrorAction SilentlyContinue\n} catch {\n  if (Test-Path -LiteralPath $$old) { Move-Item -LiteralPath $$old -Destination $$Exe -Force -ErrorAction SilentlyContinue }\n  exit 1\n}\nexit 0\n"
+    let script_text = "@echo off\nset PID=%~1\nset EXE=%~2\nset NEW=%~3\nset ICO=%~4\nset DESTICO=%~5\n:wait\ntasklist /FI \"PID eq %PID%\" /NH | find /I \"%PID%\" >nul\nif not errorlevel 1 (\n  ping 127.0.0.1 -n 2 >nul\n  goto wait\n)\nset OLD=%EXE%.old\nif exist \"%OLD%\" del /F /Q \"%OLD%\" >nul 2>&1\nif exist \"%EXE%\" move /Y \"%EXE%\" \"%OLD%\" >nul\ncopy /Y \"%NEW%\" \"%EXE%\" >nul\nif errorlevel 1 (\n  if exist \"%OLD%\" move /Y \"%OLD%\" \"%EXE%\" >nul\n  exit /b 1\n)\nif exist \"%ICO%\" copy /Y \"%ICO%\" \"%DESTICO%\" >nul\nif exist \"%OLD%\" del /F /Q \"%OLD%\" >nul 2>&1\nstart \"\" \"%EXE%\"\nexit /b 0\n"
     std.sys.write_text(script, script_text) catch { err => { let _ = err; return Result<str, str>.Err("Could not write the update helper.") } }
-    let args: Vec<str> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.clone(), "-TargetPid", "${pid}", "-Exe", exe.clone(), "-NewExe", fresh.clone()]
-    if !spawn_detached_checked("powershell.exe", move args) {
+    let args: Vec<str> = ["/C", script.clone(), "${pid}", exe.clone(), fresh.clone(), fresh_ico.clone(), dest_ico.clone()]
+    if !spawn_detached_checked("cmd.exe", move args) {
         return Result<str, str>.Err("Could not start the update helper.")
     }
     Result<str, str>.Ok("restarting")

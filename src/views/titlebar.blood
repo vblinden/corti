@@ -132,8 +132,9 @@ pub fn win_titlebar_client_rects(s: State) -> Vec<f32> {
     out
 }
 
-/// Icon file for the Windows taskbar/window icon: `Corti.ico` beside the executable in the
-/// release zip, or `assets/AppIcon.ico` when running from a source checkout.
+/// Icon file for the Windows taskbar/window icon after the window exists: `Corti.ico` beside
+/// the executable in the release zip, or `assets/AppIcon.ico` when running from a source
+/// checkout. The PE already embeds `assets/AppIcon.ico` for Explorer and Alt+Tab.
 pub fn windows_icon_path() -> str needs { std.sys.Process, std.sys.Fs } {
     let exe = std.sys.Process.self_path() ?? ""
     if exe.len() > 0u64 {

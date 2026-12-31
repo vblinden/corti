@@ -1,4 +1,4 @@
-/// Corti's configuration, read from the environment or `~/.config/corti/config`: the Spotify
+/// Corti's configuration, read from the environment or the platform config file: the Spotify
 /// app credentials for Web API search, plus the Soloist player settings (binary path, per-user
 /// API key and the Connect device name playback runs under).
 namespace corti
@@ -75,9 +75,30 @@ pub fn home_dir() -> str needs { std.sys.Env } {
     "."
 }
 
-/// Corti's user data cache root (`~/.cache/corti` on macOS/Linux, `%USERPROFILE%\.cache\corti`
-/// on Windows when `HOME` is unset).
+/// True when this Windows process should use `%APPDATA%` / `%LOCALAPPDATA%`. Tests that isolate
+/// the environment and only set `HOME` keep the Unix-style fallback so existing fixtures work.
+priv fn windows_native_dirs() -> bool needs { std.sys.Env } {
+    if !on_windows() { return false }
+    let appdata = std.sys.Env.var("APPDATA") ?? ""
+    let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    appdata.len() > 0u64 && local.len() > 0u64
+}
+
+/// Corti's config directory: `%APPDATA%\Corti` on Windows, otherwise `~/.config/corti`.
+pub fn corti_config_dir() -> str needs { std.sys.Env } {
+    if windows_native_dirs() {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        return std.path.join(appdata, "Corti")
+    }
+    std.path.join(home_dir(), ".config/corti")
+}
+
+/// Corti's user data cache root: `%LOCALAPPDATA%\Corti` on Windows, otherwise `~/.cache/corti`.
 pub fn corti_cache_dir() -> str needs { std.sys.Env } {
+    if windows_native_dirs() {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        return std.path.join(local, "Corti")
+    }
     std.path.join(home_dir(), ".cache/corti")
 }
 
@@ -88,12 +109,57 @@ pub fn corti_cache_path(parts: str) -> str needs { std.sys.Env } {
 
 /// Path under Corti's config directory.
 pub fn corti_config_path(parts: str) -> str needs { std.sys.Env } {
-    std.path.join(std.path.join(home_dir(), ".config/corti"), parts)
+    std.path.join(corti_config_dir(), parts)
 }
 
-/// `$HOME/.config/corti/config`
+/// Config file path for this computer.
 pub fn config_path() -> str needs { std.sys.Env } {
     corti_config_path("config")
+}
+
+/// User-facing config file location. Draw code can show this without reading the environment.
+pub fn config_display_path() -> str {
+    if on_windows() { "%APPDATA%\\Corti\\config" } else { "~/.config/corti/config" }
+}
+
+priv fn copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(src) ?? return false
+    let dir = std.path.parent(dst) ?? ""
+    if dir.len() > 0u64 {
+        std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return false } }
+    }
+    std.sys.Fs.write(dst, bytes) catch { err => { let _ = err; return false } }
+    true
+}
+
+priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dst) catch { err => { let _ = err; return } }
+    let entries = std.sys.Fs.list(src) ?? return
+    for entry in entries {
+        let from = std.path.join(src, entry.name)
+        let to = std.path.join(dst, entry.name)
+        if entry.kind is .Dir {
+            copy_tree(from, to)
+        } else if entry.kind is .File || entry.kind is .Symlink {
+            let _ = copy_file(from, to)
+        }
+    }
+}
+
+/// Copies leftover Unix-style Windows data (`%USERPROFILE%\.config\corti` and `.cache\corti`)
+/// into `%APPDATA%\Corti` and `%LOCALAPPDATA%\Corti` when the new folders are still empty.
+pub fn migrate_windows_dirs() needs { std.sys.Env, std.sys.Fs } {
+    if !windows_native_dirs() { return }
+    let old_config = std.path.join(home_dir(), ".config/corti")
+    let new_config = corti_config_dir()
+    if !(std.sys.Fs.exists(new_config) ?? false) && (std.sys.Fs.exists(old_config) ?? false) {
+        copy_tree(old_config, new_config)
+    }
+    let old_cache = std.path.join(home_dir(), ".cache/corti")
+    let new_cache = corti_cache_dir()
+    if !(std.sys.Fs.exists(new_cache) ?? false) && (std.sys.Fs.exists(old_cache) ?? false) {
+        copy_tree(old_cache, new_cache)
+    }
 }
 
 /// Parses `key = value` lines. Blank lines and `#` comments are skipped; unknown keys are ignored.
@@ -137,6 +203,7 @@ pub fn config_parse(text: str) -> Config {
 /// Reads the config file, then lets `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` /
 /// `SOLOIST_API_KEY` override it. A missing or unreadable file is simply an empty config.
 pub fn config_load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    migrate_windows_dirs()
     let path = config_path()
     // A missing or unreadable config file is simply an empty config.
     let text: str = std.sys.Fs.read_text(path) ?? ""
@@ -165,6 +232,7 @@ pub fn config_load() -> Config needs { std.sys.Env, std.sys.Fs } {
 /// Writes `c` back to the config file (the onboarding wizard's Save button): known keys only,
 /// non-empty values. Returns false when the directory or file could not be written.
 pub fn config_save(c: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
+    migrate_windows_dirs()
     let path = config_path()
     let dir = std.path.parent(path) ?? ""
     if dir.len() > 0 {
@@ -195,7 +263,7 @@ pub fn Config.to_ai_config(c: Config) -> ai.Config {
     ai.Config { api_key: c.ai_opencode_api_key.clone(), base_url: c.ai_opencode_base_url.clone(), model: c.ai_opencode_model.clone() }
 }
 
-/// Built-in player settings: paths under `~/.cache/corti`, the Soloist player settings, and an
+/// Built-in player settings: paths under Corti's cache root, the Soloist player settings, and an
 /// optional `CORTI_SOLOIST` override for the Soloist binary.
 pub fn engine_config(c: Config) -> engine.Config needs { std.sys.Env } {
     let root = corti_cache_dir()

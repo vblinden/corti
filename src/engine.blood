@@ -582,12 +582,12 @@ priv fn exit_ok(status: std.sys.Exit) -> bool {
 priv fn missing_msg(bin: str, detail: str) -> str {
     let build = if std.os.target_os() == 2u8 { "Windows x64 build" } else if std.os.target_os() == 0u8 { "Linux build" } else { "Apple Silicon Mac build" }
     let exe = if std.os.target_os() == 2u8 { "soloist.exe" } else { "soloist" }
-    "Soloist was not found at `${bin}` (${detail}). Download the ${build} from ${SOLOIST_DOWNLOAD_URL} and either put `${exe}` on your PATH or set soloist_path in ~/.config/corti/config."
+    "Soloist was not found at `${bin}` (${detail}). Download the ${build} from ${SOLOIST_DOWNLOAD_URL} and either put `${exe}` on your PATH or set soloist_path in ${corti.config_display_path()}."
 }
 
 priv fn key_hint(msg: str) -> str {
     if msg.contains("API key") {
-        "${msg} Generate a key at ${SOLOIST_KEY_URL} and add soloist_api_key=<key> to ~/.config/corti/config (or export SOLOIST_API_KEY), then restart Corti."
+        "${msg} Generate a key at ${SOLOIST_KEY_URL} and add soloist_api_key=<key> to ${corti.config_display_path()} (or export SOLOIST_API_KEY), then restart Corti."
     } else {
         msg.clone()
     }
@@ -1201,7 +1201,7 @@ priv fn connect_ws(ws_url: str) -> Option<http.WsConn> needs { std.sys.Net, std.
     Option.None
 }
 
-pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, move inner: std.sync.Shared<EngineRuntime>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, move inner: std.sync.Shared<EngineRuntime>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, corti.WinChrome } {
     let state = state_of(inner)
     let alive = true
     let immediate = false
@@ -1247,21 +1247,16 @@ pub fn engine_loop(rx: std.sync.Channel<EngineCmd>, move cfg_cell: std.sync.Shar
 }
 
 /// True when `pid` is a running `soloist` process (used before reclaiming a stale lock).
-priv fn process_is_soloist(pid: u64) -> bool needs { std.sys.Process } {
-    let win = std.os.target_os() == 2u8
-    let cmd = std.sys.command(if win { "tasklist.exe" } else { "/bin/ps" })
-    if win {
-        cmd.args.push("/FI")
-        cmd.args.push("PID eq ${pid}")
-        cmd.args.push("/FO")
-        cmd.args.push("CSV")
-        cmd.args.push("/NH")
-    } else {
-        cmd.args.push("-p")
-        cmd.args.push("${pid}")
-        cmd.args.push("-o")
-        cmd.args.push("comm=")
+priv fn process_is_soloist(pid: u64) -> bool needs { std.sys.Process, corti.WinChrome } {
+    if std.os.target_os() == 2u8 {
+        let name = std.bytes.of_str("soloist")
+        return corti.WinChrome.process_has_name(pid, name.view_of()) == 1u64
     }
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args.push("-p")
+    cmd.args.push("${pid}")
+    cmd.args.push("-o")
+    cmd.args.push("comm=")
     cmd.timeout_ns = 2_000_000_000u64
     let out = std.sys.Process.run_status(cmd) catch { err => { let _ = err; return false } }
     if !exit_ok(out.status) { return false }
@@ -1271,7 +1266,7 @@ priv fn process_is_soloist(pid: u64) -> bool needs { std.sys.Process } {
 /// Terminates a Soloist process left over from a crashed/killed Corti instance that still
 /// holds the engine data-directory lock (`soloist.pid`). Only kills a process whose name
 /// matches Soloist so a recycled PID can never hit an unrelated program.
-priv fn reclaim_stale_soloist(data_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn reclaim_stale_soloist(data_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, corti.WinChrome } {
     let pid_text = std.sys.Fs.read_text(std.path.join(data_dir, "soloist.pid")) ?? ""
     let pid = std.num.parse_u64(pid_text.trim()) ?? 0u64
     if pid == 0u64 || pid == std.sys.Process.pid().to_u64() { return }
@@ -1335,7 +1330,7 @@ priv fn write_soloist_api_key(soloist_path: str, api_key: str, data_dir: str) ->
     Result<(), str>.Err("Soloist's data directory is still locked by another Soloist process.")
 }
 
-priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, state: std.sync.Shared<std.sync.Mutex<EngineShared>>) -> SessionEnd needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+priv fn run_session(rx: std.sync.Channel<EngineCmd>, cfg_cell: std.sync.Shared<std.sync.Mutex<Config>>, state: std.sync.Shared<std.sync.Mutex<EngineShared>>) -> SessionEnd needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, corti.WinChrome } {
     let cfg = cfg_of(cfg_cell)
     reset_session(state, cfg)
     let data_dir = std.path.join(cfg.cache_dir, "soloist")

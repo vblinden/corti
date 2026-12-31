@@ -197,9 +197,13 @@ jobs:
           Set-Content -Path src\version.blood -Value $lines -Encoding ascii
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           blood build -o dist\corti.exe
-          & .\dist\corti.exe --version
+          $printed = & .\dist\corti.exe --version
+          if ($printed -notmatch [regex]::Escape("Corti $version")) {
+            throw "corti.exe --version printed '$printed', expected 'Corti $version'"
+          }
           Copy-Item assets\AppIcon.ico dist\Corti.ico
-          Compress-Archive -Path dist\corti.exe,dist\Corti.ico -DestinationPath dist\Corti-windows-x64.zip -Force
+          Copy-Item packaging\windows\Install-Corti.cmd dist\Install-Corti.cmd
+          Compress-Archive -Path dist\corti.exe,dist\Corti.ico,dist\Install-Corti.cmd -DestinationPath dist\Corti-windows-x64.zip -Force
 
       - name: Publish Windows release asset
         env:
