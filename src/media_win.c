@@ -17,6 +17,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 
 // Exported by pkg/ui's Windows host (win/shell_win.c).
 extern void *blood_win_hwnd_for_host(uint64_t host);
@@ -596,8 +597,10 @@ uint64_t corti_win_prepare(void) {
 
 uint64_t corti_win_attach_cli(void) {
     if (!AttachConsole(ATTACH_PARENT_PROCESS)) return 0u;
-    (void)freopen("CONOUT$", "w", stdout);
-    (void)freopen("CONOUT$", "w", stderr);
+    FILE *out_file = NULL;
+    FILE *err_file = NULL;
+    (void)freopen_s(&out_file, "CONOUT$", "w", stdout);
+    (void)freopen_s(&err_file, "CONOUT$", "w", stderr);
     HANDLE out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0u, NULL);
     if (out != INVALID_HANDLE_VALUE) {
         (void)SetStdHandle(STD_OUTPUT_HANDLE, out);
