@@ -4,7 +4,7 @@
 /// Built with Blood and its native UI package (`pkg/ui`). See README.md for setup.
 Package {
     name: "corti"
-    version: "0.1.14"
+    version: "0.1.15"
     entry: "corti.main"
     src: "src"
     // What the app itself touches: network (Spotify Web API), processes (osascript),
