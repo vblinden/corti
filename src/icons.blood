@@ -434,33 +434,50 @@ priv fn lucide_shuffle(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>)
     })
 }
 
-/// Lucide `repeat` icon: two opposing loop arrows.
+/// Official Lucide `repeat` icon geometry (24px viewBox paths).
 priv fn lucide_repeat(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = icon_stroke(tint, size)
         let s = size / 24.0
-        c.line(icon_pt(4.0, 8.0, s), icon_pt(19.0, 8.0, s), st)
-        c.line(icon_pt(16.0, 5.0, s), icon_pt(19.0, 8.0, s), st)
-        c.line(icon_pt(16.0, 11.0, s), icon_pt(19.0, 8.0, s), st)
-        c.line(icon_pt(20.0, 16.0, s), icon_pt(5.0, 16.0, s), st)
-        c.line(icon_pt(8.0, 13.0, s), icon_pt(5.0, 16.0, s), st)
-        c.line(icon_pt(8.0, 19.0, s), icon_pt(5.0, 16.0, s), st)
+        // m17 2 4 4-4 4
+        c.line(icon_pt(17.0, 2.0, s), icon_pt(21.0, 6.0, s), st)
+        c.line(icon_pt(21.0, 6.0, s), icon_pt(17.0, 10.0, s), st)
+        // M3 11v-1a4 4 0 0 1 4-4h14
+        c.line(icon_pt(3.0, 11.0, s), icon_pt(3.0, 10.0, s), st)
+        c.arc(icon_pt(7.0, 10.0, s), 4.0 * s, 3.1415927, 4.7123890, st)
+        c.line(icon_pt(7.0, 6.0, s), icon_pt(21.0, 6.0, s), st)
+        // m7 22-4-4 4-4
+        c.line(icon_pt(7.0, 22.0, s), icon_pt(3.0, 18.0, s), st)
+        c.line(icon_pt(3.0, 18.0, s), icon_pt(7.0, 14.0, s), st)
+        // M21 13v1a4 4 0 0 1-4 4H3
+        c.line(icon_pt(21.0, 13.0, s), icon_pt(21.0, 14.0, s), st)
+        c.arc(icon_pt(17.0, 14.0, s), 4.0 * s, 0.0, 1.5707963, st)
+        c.line(icon_pt(17.0, 18.0, s), icon_pt(3.0, 18.0, s), st)
     })
 }
 
-/// Lucide `repeat-1` icon: repeat loop with a one in the middle.
+/// Official Lucide `repeat-1` icon geometry (24px viewBox paths).
 priv fn lucide_repeat_one(tint: ui.Color, size: f32, key: str, mut v: ui.View<Msg>) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| {
         let st = icon_stroke(tint, size)
         let s = size / 24.0
-        c.line(icon_pt(4.0, 8.0, s), icon_pt(19.0, 8.0, s), st)
-        c.line(icon_pt(16.0, 5.0, s), icon_pt(19.0, 8.0, s), st)
-        c.line(icon_pt(16.0, 11.0, s), icon_pt(19.0, 8.0, s), st)
-        c.line(icon_pt(20.0, 16.0, s), icon_pt(5.0, 16.0, s), st)
-        c.line(icon_pt(8.0, 13.0, s), icon_pt(5.0, 16.0, s), st)
-        c.line(icon_pt(8.0, 19.0, s), icon_pt(5.0, 16.0, s), st)
-        c.line(icon_pt(16.0, 3.0, s), icon_pt(18.0, 1.5, s), st)
-        c.line(icon_pt(18.0, 1.5, s), icon_pt(18.0, 6.5, s), st)
+        // m17 2 4 4-4 4
+        c.line(icon_pt(17.0, 2.0, s), icon_pt(21.0, 6.0, s), st)
+        c.line(icon_pt(21.0, 6.0, s), icon_pt(17.0, 10.0, s), st)
+        // M3 11v-1a4 4 0 0 1 4-4h14
+        c.line(icon_pt(3.0, 11.0, s), icon_pt(3.0, 10.0, s), st)
+        c.arc(icon_pt(7.0, 10.0, s), 4.0 * s, 3.1415927, 4.7123890, st)
+        c.line(icon_pt(7.0, 6.0, s), icon_pt(21.0, 6.0, s), st)
+        // m7 22-4-4 4-4
+        c.line(icon_pt(7.0, 22.0, s), icon_pt(3.0, 18.0, s), st)
+        c.line(icon_pt(3.0, 18.0, s), icon_pt(7.0, 14.0, s), st)
+        // M21 13v1a4 4 0 0 1-4 4H3
+        c.line(icon_pt(21.0, 13.0, s), icon_pt(21.0, 14.0, s), st)
+        c.arc(icon_pt(17.0, 14.0, s), 4.0 * s, 0.0, 1.5707963, st)
+        c.line(icon_pt(17.0, 18.0, s), icon_pt(3.0, 18.0, s), st)
+        // M11 10h1v4
+        c.line(icon_pt(11.0, 10.0, s), icon_pt(12.0, 10.0, s), st)
+        c.line(icon_pt(12.0, 10.0, s), icon_pt(12.0, 14.0, s), st)
     })
 }
 

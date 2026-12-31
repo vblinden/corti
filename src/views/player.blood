@@ -157,7 +157,9 @@ priv fn draw_device_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
 /// filled width tracks the window width.
 priv fn draw_progress(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
     let vw = v.vp().w
-    let usable = if vw > 140.0 { vw - 60.0 } else { 60.0 }
+    // The now-playing track spans the window minus the shell/nowbar horizontal padding
+    // (8pt shell margin + 12pt nowwrap + 18pt bar padding on each side = 76pt total).
+    let usable = if vw > 76.0 { vw - 76.0 } else { 0.0 }
     let dur = np.duration_ms.to_f32()
     let raw = if dur > 0.0 { np.position_ms.to_f32() / dur } else { 0.0 }
     let frac = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
