@@ -459,8 +459,8 @@ priv fn lucide_repeat_one(tint: ui.Color, size: f32, key: str, mut v: ui.View<Ms
         c.line(icon_pt(20.0, 16.0, s), icon_pt(5.0, 16.0, s), st)
         c.line(icon_pt(8.0, 13.0, s), icon_pt(5.0, 16.0, s), st)
         c.line(icon_pt(8.0, 19.0, s), icon_pt(5.0, 16.0, s), st)
-        c.line(icon_pt(11.0, 11.0, s), icon_pt(12.0, 10.0, s), st)
-        c.line(icon_pt(12.0, 10.0, s), icon_pt(12.0, 15.0, s), st)
+        c.line(icon_pt(16.0, 3.0, s), icon_pt(18.0, 1.5, s), st)
+        c.line(icon_pt(18.0, 1.5, s), icon_pt(18.0, 6.5, s), st)
     })
 }
 
