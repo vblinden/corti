@@ -52,6 +52,9 @@ pub struct SearchCmd {
     pub seed_artist: str = ""
     /// Recent tracks context for radio ("Track | Artist" lines).
     pub radio_context: str = ""
+    /// Playlist sync (kind 25): the cached snapshot/count to compare against Spotify.
+    pub known_snapshot: str = ""
+    pub known_count: u64 = 0
 }
 
 /// One worker outcome: search results / playlist tracks (`tracks`), playlists (`playlists`),
@@ -80,8 +83,12 @@ pub struct SearchOutcome {
     pub liked_error: Option<spotify.Error> = .None
     /// Playlist metadata (description, owner, followers) for playlist tracks outcomes.
     pub playlist_info: Option<spotify.Playlist> = .None
-    /// Playlist whose metadata was fetched (kind 5 outcomes).
+    /// Playlist whose metadata was fetched (kind 5 outcomes) or synced (kind 25 outcomes).
     pub playlist_id: str = ""
+    /// Playlist sync outcomes (kind 25): true when the cached tracks are still current.
+    pub playlist_unchanged: bool = false
+    /// Current snapshot id reported by a playlist sync (kind 25 outcomes).
+    pub playlist_snapshot: str = ""
     /// Progressive playlist track page metadata (kind 3 outcomes).
     pub track_offset: u64 = 0
     pub tracks_more: bool = false
@@ -142,6 +149,9 @@ pub service SearchWorker {
     fn fetch_playlist_tracks(token: str, playlist_id: str, offset: u64) -> ()
     /// Loads just one playlist's metadata (description, owner, followers, track total).
     fn fetch_playlist_metadata(token: str, playlist_id: str) -> ()
+    /// Background-checks one playlist against its cached snapshot and fetches fresh tracks
+    /// only when it changed (or was never validated).
+    fn sync_playlist(creds: spotify.Credentials, token: str, playlist_id: str, known_snapshot: str, known_count: u64) -> ()
     /// Loads one page of a catalogue playlist's tracks with app credentials, starting at `offset`.
     fn fetch_catalog_playlist(creds: spotify.Credentials, playlist_id: str, offset: u64) -> ()
     /// Loads the first few tracks (with album art URLs) for a playlist cover collage.
@@ -384,6 +394,19 @@ pub layer SearchWorker.Live(inner: std.sync.Shared<SearchInner>): SearchWorker n
         std.sync.Shared.release_mutex(move slot)
         let tx = bg_tx_of(inner)
         let sent = tx.try_send(SearchCmd { kind: 7, generation, creds: spotify.Credentials { client_id: "", client_secret: "" }, token: token.clone(), playlist_id: playlist_id.clone() })
+        std.sync.Sink.release(move tx)
+        match sent {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+
+    fn sync_playlist(creds: spotify.Credentials, token: str, playlist_id: str, known_snapshot: str, known_count: u64) -> () {
+        let slot = slot_of(inner)
+        let generation = std.sync.Shared.with_mutex<SearchSlot, u64>(slot, |mut s: SearchSlot| -> u64 { s.generation })
+        std.sync.Shared.release_mutex(move slot)
+        let tx = bg_tx_of(inner)
+        let sent = tx.try_send(SearchCmd { kind: 25, generation, creds: creds.clone(), token: token.clone(), playlist_id: playlist_id.clone(), known_snapshot: known_snapshot.clone(), known_count })
         std.sync.Sink.release(move tx)
         match sent {
             .Ok(()) => {}
@@ -1287,6 +1310,54 @@ priv fn run_radio_job(cmd: SearchCmd, inner: std.sync.Shared<SearchInner>) -> Se
     }
 }
 
+/// Compares one playlist against its cached snapshot/count and only downloads tracks when
+/// Spotify reports a change or no snapshot is known. Returns the fresh outcome and the
+/// (possibly refreshed) app token cache.
+priv fn run_playlist_sync(creds: spotify.Credentials, token: str, playlist_id: str, known_snapshot: str, known_count: u64, cached: Option<spotify.Token>) -> (Result<SearchOutcome, spotify.Error>, Option<spotify.Token>) needs { http.Client, std.sys.Clock } {
+    let access = token.clone()
+    let cache_out: Option<spotify.Token> = cached.clone()
+    if access.len() == 0u64 {
+        let token_res: Result<(str, spotify.Token), spotify.Error> = try worker_token(creds, cached)
+        match token_res {
+            .Ok((a, tok)) => {
+                access = a
+                cache_out = Option.Some(tok)
+            }
+            .Err(err) => return (.Err(err), cache_out),
+        }
+    }
+    if playlist_id == spotify.LIKED_PLAYLIST_ID {
+        let total_res: Result<u64, spotify.Error> = try spotify.fetch_liked_total(access)
+        let total = match total_res {
+            .Ok(t) => t,
+            .Err(err) => return (.Err(err), cache_out),
+        }
+        if known_count > 0u64 && total == known_count {
+            return (.Ok(SearchOutcome { kind: 25, playlist_id: playlist_id.clone(), playlist_unchanged: true }), cache_out)
+        }
+        let tracks_res: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_playlist_tracks_all(access, playlist_id)
+        match tracks_res {
+            .Ok(tracks) => return (.Ok(SearchOutcome { kind: 25, playlist_id: playlist_id.clone(), tracks, liked_total: total, playlist_unchanged: false }), cache_out),
+            .Err(err) => return (.Err(err), cache_out),
+        }
+    }
+    let meta_res: Result<spotify.Playlist, spotify.Error> = try spotify.fetch_playlist_details(access, playlist_id)
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(err) => return (.Err(err), cache_out),
+    }
+    let snapshot = meta.snapshot_id.clone()
+    let unchanged = known_snapshot.len() > 0u64 && snapshot.len() > 0u64 && known_snapshot == snapshot
+    if unchanged {
+        return (.Ok(SearchOutcome { kind: 25, playlist_id: playlist_id.clone(), playlist_info: Option.Some(meta), playlist_snapshot: snapshot, playlist_unchanged: true }), cache_out)
+    }
+    let tracks_res: Result<Vec<spotify.Track>, spotify.Error> = try spotify.fetch_playlist_tracks_all(access, playlist_id)
+    match tracks_res {
+        .Ok(tracks) => (.Ok(SearchOutcome { kind: 25, playlist_id: playlist_id.clone(), tracks, playlist_info: Option.Some(meta), playlist_snapshot: snapshot, playlist_unchanged: false }), cache_out),
+        .Err(err) => (.Err(err), cache_out),
+    }
+}
+
 /// Background worker loop for slow, non-interactive jobs (For You data, AI curation and
 /// update checks). Keeping these off the interactive worker means opening a playlist or
 /// loading artwork never waits behind a multi-request For You refresh or an AI call.
@@ -1389,6 +1460,43 @@ pub fn background_worker_loop(rx: std.sync.Channel<SearchCmd>, move inner: std.s
                 let outcome = match preview_res {
                     .Ok(tracks) => SearchOutcome { kind: 11, generation: cmd.generation, tracks, playlist_id: cmd.playlist_id.clone() },
                     .Err(err) => SearchOutcome { kind: 11, generation: cmd.generation, error: .Some(err), playlist_id: cmd.playlist_id.clone() },
+                }
+                std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
+            } else if cmd.kind == 25u64 {
+                let (first_res, new_cached) = run_playlist_sync(cmd.creds, cmd.token, cmd.playlist_id, cmd.known_snapshot, cmd.known_count, cached)
+                cached = new_cached
+                let refreshed: Option<spotify.UserToken> = .None
+                let result = first_res
+                let unauthorized = match result {
+                    .Err(err) => is_unauthorized(err),
+                    .Ok(_) => false,
+                }
+                if unauthorized && cmd.token.len() > 0u64 {
+                    let auth = slot_auth(inner)
+                    let (cid, rt) = auth
+                    match refresh_worker_user(cid, rt) {
+                        .Some(tok) => {
+                            if tok.refresh_token.len() > 0u64 { slot_set_auth(slot, cid, tok.refresh_token) }
+                            refreshed = .Some(tok)
+                            let retry_access = match refreshed { .Some(t) => t.access_token.clone(), .None => "" }
+                            let (retry_res, cache2) = run_playlist_sync(cmd.creds, retry_access, cmd.playlist_id, cmd.known_snapshot, cmd.known_count, cached)
+                            cached = cache2
+                            result = retry_res
+                        }
+                        .None => {}
+                    }
+                }
+                let outcome = match result {
+                    .Ok(o) => {
+                        let out = o
+                        out.generation = cmd.generation
+                        match refreshed {
+                            .Some(tok) => { out.user_token = .Some(tok) }
+                            .None => {}
+                        }
+                        out
+                    }
+                    .Err(err) => SearchOutcome { kind: 25, generation: cmd.generation, playlist_id: cmd.playlist_id.clone(), error: .Some(err), user_token: refreshed },
                 }
                 std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () { s.outcomes.push_back(move outcome) })
             } else if cmd.kind == 8u64 {

@@ -423,6 +423,8 @@ pub struct Playlist {
     /// which playlists the signed-in user can add songs to.
     pub owner_id: str = ""
     pub collaborative: bool = false
+    /// Spotify's opaque version for the playlist's details and items (empty when unknown).
+    pub snapshot_id: str = ""
 }
 
 /// One album shown in search results.
@@ -593,6 +595,7 @@ priv struct ApiPlaylist {
     tracks: PlaylistTracksInfo = PlaylistTracksInfo {}
     items: PlaylistItemsInfo = PlaylistItemsInfo {}
     owner: PlaylistOwner = PlaylistOwner {}
+    snapshot_id: str = ""
 }
 
 @derive(std.Json)
@@ -700,7 +703,7 @@ pub fn search_all(token: str, query: str) -> SearchResults needs { http.Client }
                 if p.id.len() > 0u64 {
                     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
                     let image_url = playlist_image_url(p.images)
-                    playlists.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
+                    playlists.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative, snapshot_id: p.snapshot_id })
                 }
             }
             .None => {}
@@ -782,7 +785,7 @@ priv fn append_playlist_items(mut out: Vec<Playlist>, move items: Vec<ApiPlaylis
         let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
         let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
         let image_url = playlist_image_url(p.images)
-        out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative })
+        out.push(Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative, snapshot_id: p.snapshot_id })
     }
 }
 
@@ -1034,7 +1037,7 @@ pub fn fetch_playlist_details(token: str, playlist_id: str) -> Playlist needs { 
     let total = if p.items.total > 0u64 { p.items.total } else { p.tracks.total }
     let followers = match p.followers { .Some(f) => f.total, .None => 0u64 }
     let image_url = playlist_image_url(p.images)
-    Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative }
+    Playlist { id: p.id, name: p.name, uri: p.uri, track_count: total, owner: p.owner.display_name, description: p.description ?? "", followers, image_url, owner_id: p.owner.id, collaborative: p.collaborative, snapshot_id: p.snapshot_id }
 }
 
 @derive(std.Json)
@@ -1335,4 +1338,26 @@ pub fn fetch_playlist_tracks_page(token: str, playlist_id: str, offset: u64) -> 
         let has_more = count >= 100u64
         return TrackPage { tracks: out, has_more, next_offset: if has_more { offset + 100u64 } else { offset + count } }
     }
+}
+
+/// Fetches every page of a playlist (or Liked Songs) into one list, used for background
+/// cache refreshes after Spotify reports the playlist changed.
+pub fn fetch_playlist_tracks_all(token: str, playlist_id: str) -> Vec<Track> needs { http.Client } fails { Error } {
+    let out: Vec<Track> = []
+    let offset = 0u64
+    let more = true
+    while more {
+        let page: Result<TrackPage, Error> = try fetch_playlist_tracks_page(token, playlist_id, offset)
+        match page {
+            .Ok(p) => {
+                let count = p.tracks.len()
+                for t in move p.tracks { out.push(t) }
+                offset = p.next_offset
+                more = p.has_more
+                if count == 0u64 { more = false }
+            }
+            .Err(err) => fail err,
+        }
+    }
+    out
 }

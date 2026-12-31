@@ -112,6 +112,22 @@ pub struct SessionPlaylist {
     pub description: str = ""
     pub followers: u64 = 0
     pub image_url: str = ""
+    pub snapshot_id: str = ""
+}
+
+/// On-disk cache of one playlist's metadata and complete track list
+/// (`~/.cache/corti/playlists/<id>.json`). The snapshot lets background sync detect changes
+/// in one metadata request instead of re-downloading every track.
+@derive(std.Json)
+pub struct PlaylistCache {
+    pub id: str = ""
+    pub snapshot_id: str = ""
+    pub track_count: u64 = 0
+    pub description: str = ""
+    pub owner: str = ""
+    pub followers: u64 = 0
+    pub image_url: str = ""
+    pub tracks: Vec<SessionTrack> = []
 }
 
 /// Persisted album search result inside a restored search tab.
@@ -153,6 +169,8 @@ pub struct SessionTab {
     pub track_count: u64 = 0
     pub meta_loaded: bool = false
     pub sort: u64 = 0
+    pub snapshot_id: str = ""
+    pub tracks_complete: bool = false
 }
 
 /// Remembered sort order for one playlist id.
@@ -219,6 +237,10 @@ pub struct OpenTab {
     pub meta_loaded: bool = false
     /// Playlist view sort mode (0 = custom playlist order).
     pub sort: u64 = 0
+    /// Spotify snapshot known to match these tracks ("" when unknown).
+    pub snapshot_id: str = ""
+    /// True once every track page has been loaded (so the list may be cached).
+    pub tracks_complete: bool = false
     pub loading: bool = false
     pub error: str = ""
     /// Progressive playlist loading: true while more pages are being walked.
@@ -573,6 +595,8 @@ pub struct State {
     pub pending_meta: u64 = 0
     /// Number of in-flight playlist track refreshes (sorting by added date).
     pub pending_tracks: u64 = 0
+    /// Playlist ids with a background cache-validation/sync request in flight.
+    pub syncing_playlists: Vec<str> = []
     /// In-flight playlist preview (first four track arts) fetches.
     pub pending_previews: u64 = 0
     /// Playlist cover-collage preview cache (keyed by playlist id).
@@ -1347,7 +1371,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             maybe_restore_session(mut s)
             maybe_continue_queue(mut s, mut cmds)
             if s.oauth_pending { poll_oauth(mut s) }
-            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.update_checking || s.update_installing || s.soloist_downloading || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { poll_search(mut s, mut cmds) }
+            if art_active(s) || s.playlists_loading || any_tab_loading(s) || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 || s.syncing_playlists.len() > 0u64 || s.update_checking || s.update_installing || s.soloist_downloading || s.devices_loading || s.device_transferring || s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { poll_search(mut s, mut cmds) }
             if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
             let now_ns = std.time.wall_ns()
             if s.notice.len() == 0u64 {
@@ -2686,6 +2710,7 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
         }
     }
     if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
+    if s.syncing_playlists.len() > 0u64 { cmds.after(std.time.millis(120), Msg.SearchPoll) }
     if s.update_checking || s.update_installing || s.soloist_downloading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
     if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
     if s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { cmds.after(std.time.millis(150), Msg.SearchPoll) }
@@ -2966,7 +2991,9 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                                     s.tabs[j].owner = info.owner.clone()
                                     s.tabs[j].track_count = info.track_count
                                     s.tabs[j].followers = info.followers
+                                    if info.snapshot_id.len() > 0u64 { s.tabs[j].snapshot_id = info.snapshot_id.clone() }
                                     s.tabs[j].meta_loaded = true
+                                    save_playlist_cache_from_tab(s, j)
                                 }
                             }
                         }
@@ -2985,7 +3012,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         // synthetic first entry whose tracks come from /v1/me/tracks.
                         let list: Vec<spotify.Playlist> = [spotify.Playlist { id: spotify.LIKED_PLAYLIST_ID, name: "Liked Songs", uri: "spotify:collection:tracks", track_count: outcome.liked_total, owner: "You", description: "Your saved tracks" }]
                         for p in outcome.playlists {
-                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative })
+                            list.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative, snapshot_id: p.snapshot_id.clone() })
                         }
                         s.playlists = move list
                         if outcome.user_id.len() > 0u64 { s.user_id = outcome.user_id.clone() }
@@ -3169,6 +3196,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
                 }
                 let first_page = outcome.track_offset == 0u64
+                let load_ok = outcome.error is .None
                 if tab_idx is .Some(ti) {
                     if first_page { s.tabs[ti].loading = false }
                     let keep_loading = false
@@ -3210,15 +3238,100 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                                 if info.description.len() > 0 { s.tabs[ti].description = info.description.clone() }
                                 if info.track_count > 0 { s.tabs[ti].track_count = info.track_count }
                                 if info.followers > 0 { s.tabs[ti].followers = info.followers }
+                                if info.snapshot_id.len() > 0u64 { s.tabs[ti].snapshot_id = info.snapshot_id.clone() }
                                 s.tabs[ti].meta_loaded = true
                             }
                             s.tabs[ti].tracks_next_offset = outcome.tracks_next_offset
                             s.tabs[ti].tracks_loading = outcome.tracks_more
+                            s.tabs[ti].tracks_complete = !outcome.tracks_more
                             keep_loading = outcome.tracks_more
                         }
                     }
                     if keep_loading { request_tab_tracks_chunk(mut s, ti) }
+                    if !keep_loading && load_ok { save_playlist_cache_from_tab(s, ti) }
                     if !keep_loading && s.tabs[ti].needs_refresh { refresh_dirty_playlist_tab(mut s, ti) }
+                }
+                return true
+            }
+            if outcome.kind == 25u64 {
+                let pid = outcome.playlist_id.clone()
+                s.syncing_playlists = without_str(s.syncing_playlists, pid)
+                match outcome.error {
+                    .Some(_) => {}
+                    .None => {
+                        let tab_idx: Option<u64> = .None
+                        for j in 0..s.tabs.len() {
+                            if s.tabs[j].kind == 1u8 && s.tabs[j].key == pid { tab_idx = .Some(j); break }
+                        }
+                        let snapshot = outcome.playlist_snapshot.clone()
+                        let unchanged = outcome.playlist_unchanged
+                        let info_opt = outcome.playlist_info
+                        match tab_idx {
+                            .Some(ti) => {
+                                let before_snapshot = s.tabs[ti].snapshot_id.clone()
+                                if info_opt is .Some(info) {
+                                    if info.description.len() > 0 || s.tabs[ti].description.len() == 0 { s.tabs[ti].description = info.description.clone() }
+                                    if info.owner.len() > 0 { s.tabs[ti].owner = info.owner.clone() }
+                                    if info.image_url.len() > 0 { s.tabs[ti].image_url = info.image_url.clone() }
+                                    if info.followers > 0 { s.tabs[ti].followers = info.followers }
+                                    if info.track_count > 0 { s.tabs[ti].track_count = info.track_count }
+                                    if info.snapshot_id.len() > 0 { s.tabs[ti].snapshot_id = info.snapshot_id.clone() }
+                                    s.tabs[ti].meta_loaded = true
+                                }
+                                if snapshot.len() > 0 && (s.tabs[ti].snapshot_id.len() == 0 || !unchanged) {
+                                    s.tabs[ti].snapshot_id = snapshot.clone()
+                                }
+                                if !unchanged {
+                                    let old = clone_tracks(s.tabs[ti].tracks)
+                                    let fresh = outcome.tracks
+                                    let old_n = old.len()
+                                    let fresh_n = fresh.len()
+                                    let matches = fresh_n >= old_n
+                                    if matches {
+                                        for i in 0..old_n {
+                                            if old[i].uri != fresh[i].uri { matches = false; break }
+                                        }
+                                    }
+                                    let appended = matches && fresh_n > old_n
+                                    let active = match s.active_tab { .Some(a) => a == ti, .None => false }
+                                    if appended && old_n > 0u64 && active {
+                                        let added = fresh_n - old_n
+                                        let title = s.tabs[ti].title.clone()
+                                        s.notice = if added == 1u64 { "1 new song added to ${title}" } else { "${added} new songs added to ${title}" }
+                                    }
+                                    s.tabs[ti].tracks = fresh
+                                    if outcome.liked_total > 0u64 {
+                                        s.tabs[ti].track_count = outcome.liked_total
+                                    } else if s.tabs[ti].track_count == 0u64 {
+                                        s.tabs[ti].track_count = fresh_n
+                                    }
+                                    s.tabs[ti].tracks_complete = true
+                                    s.tabs[ti].tracks_loading = false
+                                    s.tabs[ti].loading = false
+                                    s.tabs[ti].error = ""
+                                    s.tabs[ti].tracks_next_offset = fresh_n
+                                    s.tabs[ti].sorted_sort = 0u64
+                                    s.tabs[ti].sorted_len = 0u64
+                                    s.tabs[ti].sorted_cache = []
+                                    s.tabs[ti].filtered_cache = []
+                                    s.tabs[ti].filtered_filter = ""
+                                    s.tabs[ti].filtered_sort = 0u64
+                                    s.tabs[ti].filtered_len = 0u64
+                                    let synced_count = s.tabs[ti].track_count
+                                    for i in 0..s.playlists.len() {
+                                        if s.playlists[i].id == pid {
+                                            s.playlists[i].track_count = synced_count
+                                            if snapshot.len() > 0 { s.playlists[i].snapshot_id = snapshot.clone() }
+                                        }
+                                    }
+                                }
+                                if !unchanged || s.tabs[ti].snapshot_id != before_snapshot {
+                                    save_playlist_cache_from_tab(s, ti)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                 }
                 return true
             }
@@ -3631,7 +3744,7 @@ priv fn from_session_tracks(list: Vec<SessionTrack>) -> Vec<spotify.Track> {
 priv fn session_playlists(list: Vec<spotify.Playlist>) -> Vec<SessionPlaylist> {
     let out: Vec<SessionPlaylist> = []
     for p in list {
-        out.push(SessionPlaylist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone() })
+        out.push(SessionPlaylist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), snapshot_id: p.snapshot_id.clone() })
     }
     out
 }
@@ -3639,7 +3752,7 @@ priv fn session_playlists(list: Vec<spotify.Playlist>) -> Vec<SessionPlaylist> {
 priv fn from_session_playlists(list: Vec<SessionPlaylist>) -> Vec<spotify.Playlist> {
     let out: Vec<spotify.Playlist> = []
     for p in list {
-        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone() })
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), snapshot_id: p.snapshot_id.clone() })
     }
     out
 }
@@ -3723,7 +3836,7 @@ priv fn remember_playlist_sort(mut s: State, id: str, sort: u64) {
 priv fn session_snapshot(s: State) -> SessionData {
     let tabs: Vec<SessionTab> = []
     for t in s.tabs {
-        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), albums: session_albums(t.albums), artists: session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
+        tabs.push(SessionTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: session_tracks(t.tracks), playlists: session_playlists(t.playlists), albums: session_albums(t.albums), artists: session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort, snapshot_id: t.snapshot_id.clone(), tracks_complete: t.tracks_complete })
     }
     let tab_kind: u8 = match s.tab {
         .Search => 0u8
@@ -3822,7 +3935,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     s.library_tab = if data.tab == 4u8 { 2u64 } else if data.library_tab == 1u64 { 1u64 } else if data.library_tab == 2u64 { 2u64 } else { 0u64 }
     let tabs: Vec<OpenTab> = []
     for t in data.tabs {
-        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), albums: from_session_albums(t.albums), artists: from_session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort })
+        tabs.push(OpenTab { kind: t.kind, key: t.key.clone(), title: t.title.clone(), tracks: from_session_tracks(t.tracks), playlists: from_session_playlists(t.playlists), albums: from_session_albums(t.albums), artists: from_session_artists(t.artists), image_url: t.image_url.clone(), description: t.description.clone(), owner: t.owner.clone(), followers: t.followers, track_count: t.track_count, meta_loaded: t.meta_loaded, sort: t.sort, snapshot_id: t.snapshot_id.clone(), tracks_complete: t.tracks_complete })
     }
     s.tabs = move tabs
     for i in 0..s.tabs.len() {
@@ -5273,7 +5386,7 @@ priv fn refresh_tab_search_hits(mut s: State, tab_idx: u64) {
 priv fn clone_playlists(list: Vec<spotify.Playlist>) -> Vec<spotify.Playlist> {
     let out: Vec<spotify.Playlist> = []
     for p in list {
-        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative })
+        out.push(spotify.Playlist { id: p.id.clone(), name: p.name.clone(), uri: p.uri.clone(), track_count: p.track_count, owner: p.owner.clone(), description: p.description.clone(), followers: p.followers, image_url: p.image_url.clone(), owner_id: p.owner_id.clone(), collaborative: p.collaborative, snapshot_id: p.snapshot_id.clone() })
     }
     out
 }
@@ -5311,8 +5424,138 @@ priv fn close_tab(mut s: State, i: u64) {
     }
 }
 
-/// Opens (or focuses) a playlist as its own titlebar tab and starts loading its first page.
-priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
+/// ~/.cache/corti/playlists/<safe-id>.json
+pub fn playlist_cache_path(id: str) -> str needs { std.sys.Env } {
+    let safe: str = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 {
+            safe.push(id[i..i + 1])
+        } else {
+            safe.push("_")
+        }
+    }
+    let stem = if safe.len() > 0u64 { safe } else { "playlist" }
+    corti_cache_path(std.path.join("playlists", "${stem}.json"))
+}
+
+pub fn load_playlist_cache(id: str) -> Option<PlaylistCache> needs { std.sys.Env, std.sys.Fs } {
+    if id.len() == 0u64 { return .None }
+    let text = std.sys.Fs.read_text(playlist_cache_path(id)) ?? ""
+    if text.len() == 0u64 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let cache: PlaylistCache = std.json.decode_bytes<PlaylistCache>(bytes.view_of()) catch { err => { let _ = err; return .None } }
+    if cache.id.len() > 0u64 && cache.id != id { return .None }
+    .Some(move cache)
+}
+
+pub fn save_playlist_cache(cache: PlaylistCache) needs { std.sys.Env, std.sys.Fs } {
+    if cache.id.len() == 0u64 { return }
+    let path = playlist_cache_path(cache.id)
+    let dir = std.path.parent(path) ?? ""
+    if dir.len() > 0u64 { std.sys.Fs.make_dir_all(dir) catch { err => { let _ = err; return } } }
+    std.sys.write_text(path, std.json.encode(cache)) catch { err => { let _ = err } }
+}
+
+/// Applies a cached playlist to a tab with no tracks yet, showing it immediately.
+priv fn apply_cached_playlist(mut s: State, index: u64, move cache: PlaylistCache) -> bool {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return false }
+    if s.tabs[index].tracks.len() > 0u64 { return false }
+    s.tabs[index].tracks = from_session_tracks(cache.tracks)
+    let loaded = s.tabs[index].tracks.len()
+    // Show the cached count until background sync reports the current one.
+    s.tabs[index].track_count = if cache.track_count > 0u64 { cache.track_count } else { loaded }
+    if s.tabs[index].description.len() == 0u64 { s.tabs[index].description = cache.description.clone() }
+    if s.tabs[index].owner.len() == 0u64 { s.tabs[index].owner = cache.owner.clone() }
+    if s.tabs[index].followers == 0u64 { s.tabs[index].followers = cache.followers }
+    if s.tabs[index].image_url.len() == 0u64 { s.tabs[index].image_url = cache.image_url.clone() }
+    // The cached tracks correspond to the cache's own snapshot, not a newer list snapshot.
+    s.tabs[index].snapshot_id = cache.snapshot_id.clone()
+    s.tabs[index].meta_loaded = true
+    s.tabs[index].loading = false
+    s.tabs[index].error = ""
+    s.tabs[index].tracks_loading = false
+    s.tabs[index].tracks_complete = true
+    s.tabs[index].tracks_next_offset = loaded
+    s.tabs[index].sorted_sort = 0u64
+    s.tabs[index].sorted_len = 0u64
+    s.tabs[index].sorted_cache = []
+    s.tabs[index].filtered_cache = []
+    s.tabs[index].filtered_filter = ""
+    s.tabs[index].filtered_sort = 0u64
+    s.tabs[index].filtered_len = 0u64
+    true
+}
+
+priv fn try_load_cached_playlist(mut s: State, index: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return false }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return false }
+    if s.tabs[index].tracks.len() > 0u64 { return false }
+    match load_playlist_cache(key) {
+        .Some(cache) => apply_cached_playlist(mut s, index, cache),
+        .None => false,
+    }
+}
+
+/// Writes the tab's complete track list to the per-playlist disk cache.
+priv fn save_playlist_cache_from_tab(s: State, index: u64) needs { std.sys.Env, std.sys.Fs } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if !s.tabs[index].tracks_complete { return }
+    let header_count = if s.tabs[index].track_count > 0u64 { s.tabs[index].track_count } else { s.tabs[index].tracks.len() }
+    let cache = PlaylistCache {
+        id: key
+        snapshot_id: s.tabs[index].snapshot_id.clone()
+        track_count: header_count
+        description: s.tabs[index].description.clone()
+        owner: s.tabs[index].owner.clone()
+        followers: s.tabs[index].followers
+        image_url: s.tabs[index].image_url.clone()
+        tracks: session_tracks(s.tabs[index].tracks)
+    }
+    save_playlist_cache(cache)
+}
+
+/// Asks the background worker to validate a playlist against Spotify; the cached tracks
+/// stay visible while that runs, and fresh tracks are downloaded only if it changed.
+priv fn maybe_sync_playlist(mut s: State, index: u64) needs { SearchWorker } {
+    if s.demo || index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if s.tabs[index].loading || s.tabs[index].tracks_loading { return }
+    if str_in(s.syncing_playlists, key) { return }
+    let token = match s.user_token {
+        .Some(tok) => if tok.access_token.len() > 0u64 { tok.access_token.clone() } else { "" }
+        .None => "",
+    }
+    if token.len() == 0u64 { return }
+    let known_snapshot = s.tabs[index].snapshot_id.clone()
+    let known_count = if s.tabs[index].track_count > 0u64 { s.tabs[index].track_count } else { s.tabs[index].tracks.len() }
+    s.syncing_playlists.push(key.clone())
+    SearchWorker.sync_playlist(s.config.to_credentials(), token, key, known_snapshot, known_count)
+}
+
+/// Fetches snapshot metadata once for a freshly opened playlist so its cache can be
+/// validated cheaply next time.
+priv fn request_playlist_snapshot(mut s: State, index: u64) needs { SearchWorker } {
+    if index >= s.tabs.len() || s.tabs[index].kind != 1u8 { return }
+    let key = s.tabs[index].key.clone()
+    if key.len() == 0u64 || is_local_tab_key(key) || key.starts_with("album:") || key.starts_with("artist:") { return }
+    if key == spotify.LIKED_PLAYLIST_ID { return }
+    if s.tabs[index].snapshot_id.len() > 0u64 { return }
+    if s.user_token is .Some(tok) {
+        if tok.access_token.len() > 0u64 {
+            s.pending_meta += 1u64
+            SearchWorker.fetch_playlist_metadata(tok.access_token, key)
+        }
+    }
+}
+
+/// Opens (or focuses) a playlist as its own titlebar tab. Cached tracks appear immediately
+/// and the background worker checks for changes; a cache miss loads progressive pages.
+priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
     if i >= s.playlists.len() { return }
     if s.user_token is .Some(tok) {
         if tok.access_token.len() == 0 { return }
@@ -5327,8 +5570,9 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
         }
         let owner = s.playlists[i].owner.clone()
         let desc = s.playlists[i].description.clone()
+        let snapshot = s.playlists[i].snapshot_id.clone()
+        let existing_tab = existing is .Some(_)
         let target: u64 = 0u64
-        let should_fetch = true
         match existing {
             .Some(ti) => {
                 target = ti
@@ -5338,20 +5582,31 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker } {
                 if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = image_url.clone() }
                 if s.tabs[ti].track_count == 0 { s.tabs[ti].track_count = s.playlists[i].track_count }
                 if s.tabs[ti].followers == 0 { s.tabs[ti].followers = s.playlists[i].followers }
+                if s.tabs[ti].snapshot_id.len() == 0 { s.tabs[ti].snapshot_id = snapshot.clone() }
                 s.tabs[ti].meta_loaded = true
-                if s.tabs[ti].loading || s.tabs[ti].tracks_loading { should_fetch = false }
             }
             .None => {
                 let count = s.playlists[i].track_count
                 let flw = s.playlists[i].followers
                 let saved_sort = playlist_sort_for(s, id)
-                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true, sort: saved_sort, image_url: image_url.clone() })
+                s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner, followers: flw, track_count: count, meta_loaded: true, loading: true, sort: saved_sort, image_url: image_url.clone(), snapshot_id: snapshot.clone() })
                 target = s.tabs.len() - 1
                 s.active_tab = .Some(target)
             }
         }
         s.pending_playlist_id = id
-        if should_fetch { begin_tab_tracks_load(mut s, target, false) } else { refresh_dirty_playlist_tab(mut s, target) }
+        let had_tracks = s.tabs[target].tracks.len() > 0u64 || s.tabs[target].tracks_complete
+        let loaded_cache = try_load_cached_playlist(mut s, target)
+        if s.tabs[target].needs_refresh && !s.tabs[target].loading && !s.tabs[target].tracks_loading {
+            refresh_dirty_playlist_tab(mut s, target)
+        } else if existing_tab && (s.tabs[target].loading || s.tabs[target].tracks_loading) {
+            // Already loading tracks; the in-flight outcome will fill the tab.
+        } else if loaded_cache || had_tracks {
+            maybe_sync_playlist(mut s, target)
+        } else {
+            begin_tab_tracks_load(mut s, target, false)
+            request_playlist_snapshot(mut s, target)
+        }
     }
 }
 
@@ -5398,6 +5653,8 @@ priv fn begin_tab_tracks_load(mut s: State, index: u64, catalog: bool) needs { S
     s.tabs[index].fetch_catalog = catalog
     s.tabs[index].tracks_next_offset = 0
     s.tabs[index].tracks_loading = true
+    s.tabs[index].tracks_complete = false
+    s.tabs[index].snapshot_id = ""
     s.tabs[index].error = ""
     if s.tabs[index].tracks.len() == 0 { s.tabs[index].loading = true }
     request_tab_tracks_chunk(mut s, index)
@@ -5412,7 +5669,9 @@ priv fn request_tab_tracks_refresh(mut s: State, index: u64) needs { SearchWorke
             s.tabs[index].fetch_catalog = false
             s.tabs[index].tracks_next_offset = 0
             s.tabs[index].tracks_loading = true
+            s.tabs[index].tracks_complete = false
             request_tab_tracks_chunk(mut s, index)
+            request_playlist_snapshot(mut s, index)
         }
     }
 }
@@ -5438,8 +5697,11 @@ priv fn refresh_dirty_playlist_tab(mut s: State, index: u64) needs { SearchWorke
     s.tabs[index].fetch_catalog = !can_user
     s.tabs[index].tracks_next_offset = 0u64
     s.tabs[index].tracks_loading = true
+    s.tabs[index].tracks_complete = false
+    s.tabs[index].snapshot_id = ""
     s.tabs[index].error = ""
     request_tab_tracks_chunk(mut s, index)
+    request_playlist_snapshot(mut s, index)
 }
 
 /// Marks any open tab for `playlist_id` dirty after a write; refreshes immediately if active.
@@ -5477,13 +5739,20 @@ priv fn request_tab_meta(mut s: State, index: u64) needs { SearchWorker } {
     }
 }
 
-/// Refreshes metadata for restored playlist tabs saved before descriptions/followers existed.
-priv fn refresh_restored_playlist_meta(mut s: State) needs { SearchWorker } {
+/// Refreshes metadata for restored playlist tabs and runs a background cache check on
+/// every restored playlist so Spotify-side edits (e.g. appended songs) land automatically.
+priv fn refresh_restored_playlist_meta(mut s: State) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
     for i in 0..s.tabs.len() {
         if s.tabs[i].kind == 1u8 {
+            let key = s.tabs[i].key.clone()
+            if s.tabs[i].tracks.len() == 0u64 && key.len() > 0u64 && !is_local_tab_key(key) && !key.starts_with("album:") && !key.starts_with("artist:") {
+                let _ = try_load_cached_playlist(mut s, i)
+            }
             request_tab_meta(mut s, i)
             if (s.tabs[i].sort == 7u64 || s.tabs[i].sort == 8u64) && s.tabs[i].tracks.len() > 0 && tracks_need_added_dates(s.tabs[i].tracks) {
                 request_tab_tracks_refresh(mut s, i)
+            } else if s.tabs[i].tracks.len() > 0u64 || s.tabs[i].tracks_complete {
+                maybe_sync_playlist(mut s, i)
             }
         } else if s.tabs[i].kind == 2u8 && s.tabs[i].albums.len() == 0u64 && s.tabs[i].key.starts_with("artist:") {
             // Restored artist tab saved before its page finished loading: fetch it again.
@@ -5511,7 +5780,7 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
     for j in 0..s.tabs.len() {
         if s.tabs[j].kind == 1u8 && s.tabs[j].key == id { existing = .Some(j); break }
     }
-    let should_fetch = true
+    let existing_tab = existing is .Some(_)
     let target: u64 = 0u64
     match existing {
         .Some(ti) => {
@@ -5522,38 +5791,31 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
             if pl.track_count > 0 { s.tabs[ti].track_count = pl.track_count }
             if pl.followers > 0 { s.tabs[ti].followers = pl.followers }
             if s.tabs[ti].image_url.len() == 0 { s.tabs[ti].image_url = pl.image_url.clone() }
-            if s.tabs[ti].loading || s.tabs[ti].tracks_loading {
-                should_fetch = false
-            } else if s.tabs[ti].tracks.len() > 0 && s.tabs[ti].error.len() == 0 {
-                should_fetch = false
-            } else {
-                s.tabs[ti].loading = true
-                s.tabs[ti].error = ""
-            }
+            if s.tabs[ti].snapshot_id.len() == 0 { s.tabs[ti].snapshot_id = pl.snapshot_id.clone() }
         }
         .None => {
             let saved_sort = playlist_sort_for(s, id)
-            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true, sort: saved_sort, image_url: pl.image_url.clone() })
+            s.tabs.push(OpenTab { kind: 1, key: id.clone(), title: name, description: desc, owner: owner, followers: pl.followers, track_count: pl.track_count, loading: true, sort: saved_sort, image_url: pl.image_url.clone(), snapshot_id: pl.snapshot_id.clone() })
             target = s.tabs.len() - 1
             s.active_tab = .Some(target)
         }
     }
-    if should_fetch {
-        s.pending_playlist_id = id
-        if s.user_token is .Some(tok) {
-            if tok.access_token.len() > 0 {
-                begin_tab_tracks_load(mut s, target, false)
-                session_save(s)
-                return
-            }
-        }
-        begin_tab_tracks_load(mut s, target, true)
-        session_save(s)
-    } else {
+    s.pending_playlist_id = id
+    let had_tracks = s.tabs[target].tracks.len() > 0u64 || s.tabs[target].tracks_complete
+    let loaded_cache = try_load_cached_playlist(mut s, target)
+    if s.tabs[target].needs_refresh && !s.tabs[target].loading && !s.tabs[target].tracks_loading {
         refresh_dirty_playlist_tab(mut s, target)
-        request_tab_meta(mut s, target)
-        session_save(s)
+    } else if existing_tab && (s.tabs[target].loading || s.tabs[target].tracks_loading) {
+        // Already loading tracks; the in-flight outcome will fill the tab.
+    } else if loaded_cache || had_tracks {
+        maybe_sync_playlist(mut s, target)
+    } else if s.user_token is .Some(tok) && tok.access_token.len() > 0u64 {
+        begin_tab_tracks_load(mut s, target, false)
+        request_playlist_snapshot(mut s, target)
+    } else {
+        begin_tab_tracks_load(mut s, target, true)
     }
+    session_save(s)
 }
 
 /// Stable art-cache key for an album cover.

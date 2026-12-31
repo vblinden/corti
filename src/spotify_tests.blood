@@ -208,9 +208,9 @@ test "playlist tracks paginate past 300 tracks" {
     }
 }
 
-test "playlist details fetch description, owner, followers and track total" {
+test "playlist details fetch description, owner, followers, track total and snapshot" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/v1/playlists/p1", 200u16, r#"{"id":"p1","name":"Soft Techno Summer","uri":"spotify:playlist:p1","description":"sunny synths","followers":{"total":4321},"items":{"total":61},"owner":{"display_name":"Emma"}}"#)
+        http.ClientStubCtrl.on_get("/v1/playlists/p1", 200u16, r#"{"id":"p1","name":"Soft Techno Summer","uri":"spotify:playlist:p1","description":"sunny synths","followers":{"total":4321},"items":{"total":61},"owner":{"display_name":"Emma"},"snapshot_id":"snap-1"}"#)
         let p = spotify.fetch_playlist_details("tok", "p1")?
         assert p.id == "p1"
         assert p.name == "Soft Techno Summer"
@@ -218,9 +218,30 @@ test "playlist details fetch description, owner, followers and track total" {
         assert p.owner == "Emma"
         assert p.track_count == 61u64
         assert p.followers == 4321u64
+        assert p.snapshot_id == "snap-1"
         let sent = http.ClientStubCtrl.requests()
         assert sent.len() == 1u64
         assert sent[0].url == "https://api.spotify.com/v1/playlists/p1"
+    }
+}
+
+test "playlist full fetch walks every 100-track page" {
+    provide { http.Client.Stub(.empty()) } {
+        for page_idx in 0..2u64 {
+            let body: str = "{\"items\":["
+            let count = if page_idx == 1u64 { 5u64 } else { 100u64 }
+            for j in 0..count {
+                let idx = page_idx * 100u64 + j
+                if j > 0u64 { body.push(",") }
+                body.push("{\"item\":{\"id\":\"p${idx}\",\"name\":\"Track ${idx}\",\"uri\":\"spotify:track:p${idx}\",\"duration_ms\":1000,\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"Alb\"}}}")
+            }
+            body.push("]}")
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v1/playlists/big/items?limit=100&offset=${page_idx * 100u64}" }, 200u16, body)
+        }
+        let tracks = spotify.fetch_playlist_tracks_all("tok", "big")?
+        assert tracks.len() == 105u64
+        assert tracks[0].id == "p0" && tracks[104].id == "p104"
+        assert http.ClientStubCtrl.request_count() == 2u64
     }
 }
 
