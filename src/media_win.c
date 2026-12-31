@@ -546,11 +546,11 @@ uint64_t corti_win_set_window_icon(uint64_t host, const uint8_t *path, uint64_t 
     int big_h = GetSystemMetrics(SM_CYICON);
     int sm_w = GetSystemMetrics(SM_CXSMICON);
     int sm_h = GetSystemMetrics(SM_CYSMICON);
-    HICON big = (HICON)LoadImageW(NULL, wpath, IMAGE_ICON, big_w, big_h, LR_LOADFROMFILE);
-    HICON small = (HICON)LoadImageW(NULL, wpath, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE);
-    if (!big && !small) return 0u;
-    if (big) (void)SendMessageW((HWND)hwnd, WM_SETICON, (WPARAM)ICON_BIG, (LPARAM)big);
-    if (small) (void)SendMessageW((HWND)hwnd, WM_SETICON, (WPARAM)ICON_SMALL, (LPARAM)small);
+    HICON big_icon = (HICON)LoadImageW(NULL, wpath, IMAGE_ICON, big_w, big_h, LR_LOADFROMFILE);
+    HICON small_icon = (HICON)LoadImageW(NULL, wpath, IMAGE_ICON, sm_w, sm_h, LR_LOADFROMFILE);
+    if (!big_icon && !small_icon) return 0u;
+    if (big_icon) (void)SendMessageW((HWND)hwnd, WM_SETICON, (WPARAM)ICON_BIG, (LPARAM)big_icon);
+    if (small_icon) (void)SendMessageW((HWND)hwnd, WM_SETICON, (WPARAM)ICON_SMALL, (LPARAM)small_icon);
     return 1u;
 }
 
