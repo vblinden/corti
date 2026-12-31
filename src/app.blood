@@ -101,6 +101,18 @@ pub struct SavedRadio {
     pub saved_text: str = ""
 }
 
+/// One playlist, album, or artist the user opened. Persisted in session.json with recent searches.
+/// `kind`: 1 playlist, 2 album, 3 artist.
+@derive(std.Json)
+pub struct RecentOpen {
+    pub kind: u8 = 0
+    pub id: str = ""
+    pub name: str = ""
+    pub uri: str = ""
+    pub image_url: str = ""
+    pub subtitle: str = ""
+}
+
 /// Persisted playlist shape for session restore.
 @derive(std.Json)
 pub struct SessionPlaylist {
@@ -189,6 +201,7 @@ pub struct SessionData {
     pub active_tab: u64 = 0
     pub query: str = ""
     pub recent_searches: Vec<str> = []
+    pub recent_opens: Vec<RecentOpen> = []
     pub tabs: Vec<SessionTab> = []
     pub queue: Vec<SessionTrack> = []
     pub queue_index: u64 = 0
@@ -452,6 +465,8 @@ pub struct State {
     pub query: str = ""
     /// Last ten committed search queries, newest first.
     pub recent_searches: Vec<str> = []
+    /// Recently opened playlists, albums, and artists, newest first. Plays are not recorded.
+    pub recent_opens: Vec<RecentOpen> = []
     pub tracks: Vec<spotify.Track> = []
     pub phase: Phase = .Welcome
     pub account: player.AccountState = .NeedsLogin
@@ -1736,6 +1751,11 @@ priv fn active_art_keep(s: State) -> Vec<str> {
         }
         for ar in s.palette_artists {
             if ar.image_url.len() > 0u64 { keep.push(artist_art_key(ar)) }
+        }
+        if s.palette_query.trim().len() == 0u64 {
+            for item in s.recent_opens {
+                if item.image_url.len() > 0u64 { keep.push(recent_open_art_key(clone_recent_open(item))) }
+            }
         }
         let matches = palette_playlist_matches(s, s.palette_query.trim())
         for k in 0..matches.len() {
@@ -3730,6 +3750,69 @@ priv fn record_recent_search(mut s: State, query: str) {
     s.recent_searches = updated_recent_searches(s.recent_searches, query)
 }
 
+priv fn clone_recent_open(item: RecentOpen) -> RecentOpen {
+    RecentOpen { kind: item.kind, id: item.id.clone(), name: item.name.clone(), uri: item.uri.clone(), image_url: item.image_url.clone(), subtitle: item.subtitle.clone() }
+}
+
+priv fn clone_recent_opens(list: Vec<RecentOpen>) -> Vec<RecentOpen> {
+    let out: Vec<RecentOpen> = []
+    for item in list { out.push(clone_recent_open(item)) }
+    out
+}
+
+priv fn recent_open_valid(item: RecentOpen) -> bool {
+    (item.kind == 1u8 || item.kind == 2u8 || item.kind == 3u8) && item.id.trim().len() > 0u64
+}
+
+/// Returns the recent-open list after adding `item` at the front: same kind and id move
+/// to the front, newest first, capped at 10. Invalid rows are dropped.
+pub fn updated_recent_opens(list: Vec<RecentOpen>, item: RecentOpen) -> Vec<RecentOpen> {
+    let out: Vec<RecentOpen> = []
+    if recent_open_valid(clone_recent_open(item)) { out.push(clone_recent_open(item)) }
+    for old in list {
+        if out.len() >= 10u64 { break }
+        if !recent_open_valid(clone_recent_open(old)) { continue }
+        let dup = for had in out {
+            if had.kind == old.kind && had.id == old.id { break true }
+        } else { false }
+        if !dup { out.push(clone_recent_open(old)) }
+    }
+    out
+}
+
+/// Drops invalid or duplicate rows from a restored recent-open list, keeping newest first.
+pub fn restored_recent_opens(list: Vec<RecentOpen>) -> Vec<RecentOpen> {
+    let out: Vec<RecentOpen> = []
+    for item in list {
+        if out.len() >= 10u64 { break }
+        if !recent_open_valid(clone_recent_open(item)) { continue }
+        let dup = for had in out {
+            if had.kind == item.kind && had.id == item.id { break true }
+        } else { false }
+        if !dup { out.push(clone_recent_open(item)) }
+    }
+    out
+}
+
+/// Remembers a playlist, album, or artist the user opened. Playing a track does not call this.
+priv fn record_recent_open(mut s: State, item: RecentOpen) {
+    if !recent_open_valid(clone_recent_open(item)) { return }
+    s.recent_opens = updated_recent_opens(s.recent_opens, item)
+}
+
+priv fn recent_open_hint(kind: u8) -> str {
+    if kind == 2u8 { return "Album" }
+    if kind == 3u8 { return "Artist" }
+    "Playlist"
+}
+
+priv fn recent_open_art_key(item: RecentOpen) -> str {
+    if item.uri.len() > 0u64 { return item.uri.clone() }
+    if item.kind == 2u8 { return "spotify:album:${item.id}" }
+    if item.kind == 3u8 { return "spotify:artist:${item.id}" }
+    "spotify:playlist:${item.id}"
+}
+
 priv fn session_tracks(list: Vec<spotify.Track>) -> Vec<SessionTrack> {
     let out: Vec<SessionTrack> = []
     for t in list {
@@ -3894,6 +3977,7 @@ priv fn session_snapshot(s: State) -> SessionData {
         active_tab: active
         query: s.query.clone()
         recent_searches: clone_strings(s.recent_searches)
+        recent_opens: clone_recent_opens(s.recent_opens)
         tabs
         queue: session_tracks(s.queue)
         queue_index: s.queue_index
@@ -3945,6 +4029,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     let saved_searches: Vec<str> = []
     for q in data.recent_searches { saved_searches.push(q.clone()) }
     s.recent_searches = move saved_searches
+    s.recent_opens = restored_recent_opens(data.recent_opens)
     s.ui_scale = clamp_scale(data.ui_scale)
     if data.window_w > 0.0 && data.window_h > 0.0 {
         s.window_w = data.window_w
@@ -5589,6 +5674,7 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker, std.sys.Env, s
         let id = s.playlists[i].id.clone()
         let name = s.playlists[i].name.clone()
         let image_url = s.playlists[i].image_url.clone()
+        record_recent_open(mut s, RecentOpen { kind: 1u8, id: id.clone(), name: name.clone(), uri: s.playlists[i].uri.clone(), image_url: image_url.clone(), subtitle: s.playlists[i].owner.clone() })
         s.tab = .Playlists
         s.playlists_error = ""
         let existing: Option<u64> = .None
@@ -5801,6 +5887,7 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
     let owner = pl.owner.clone()
     let desc = pl.description.clone()
     if id.len() == 0 { return }
+    record_recent_open(mut s, RecentOpen { kind: 1u8, id: id.clone(), name: name.clone(), uri: pl.uri.clone(), image_url: pl.image_url.clone(), subtitle: owner.clone() })
     s.tab = .Playlists
     s.playlists_error = ""
     let existing: Option<u64> = .None
@@ -5860,6 +5947,7 @@ priv fn artist_art_key(a: spotify.Artist) -> str {
 /// Opens (or focuses) an album search result as a playlist-like track tab.
 priv fn open_album(mut s: State, album: spotify.Album) needs { SearchWorker } {
     if album.id.len() == 0u64 { return }
+    record_recent_open(mut s, RecentOpen { kind: 2u8, id: album.id.clone(), name: album.name.clone(), uri: album.uri.clone(), image_url: album.image_url.clone(), subtitle: album.artists.clone() })
     let tab_key = "album:${album.id}"
     let existing: Option<u64> = .None
     for j in 0..s.tabs.len() {
@@ -5909,6 +5997,7 @@ priv fn artist_tab_art_key(tab_key: str) -> str {
 /// Opens (or focuses) an artist page tab: header, popular tracks, and albums/singles.
 priv fn open_artist(mut s: State, artist: spotify.Artist) needs { SearchWorker } {
     if artist.id.len() == 0u64 { return }
+    record_recent_open(mut s, RecentOpen { kind: 3u8, id: artist.id.clone(), name: artist.name.clone(), uri: artist.uri.clone(), image_url: artist.image_url.clone(), subtitle: artist.genres.clone() })
     let tab_key = "artist:${artist.id}"
     let existing: Option<u64> = .None
     for j in 0..s.tabs.len() {
@@ -6113,6 +6202,14 @@ pub fn palette_entries(s: State) -> Vec<PaletteEntry> {
         }
     }
     if !has_q {
+        let on = if s.recent_opens.len() > 10u64 { 10u64 } else { s.recent_opens.len() }
+        for r in 0..on {
+            let item = s.recent_opens[r]
+            if recent_open_valid(clone_recent_open(item)) {
+                let label = if item.name.len() > 0u64 { item.name.clone() } else { item.id.clone() }
+                out.push(PaletteEntry { kind: 7, index: r, label, hint: recent_open_hint(item.kind), section: "RECENTLY OPENED" })
+            }
+        }
         let rn = if s.recent_searches.len() > 10u64 { 10u64 } else { s.recent_searches.len() }
         for r in 0..rn {
             out.push(PaletteEntry { kind: 6, index: r, label: s.recent_searches[r].clone(), hint: "Search", section: "RECENT SEARCHES" })
@@ -6175,6 +6272,10 @@ priv fn queue_needed_playlist_previews(mut s: State) -> bool needs { SearchWorke
                 if ensure_playlist_preview(mut s, pl) { requested = true }
             } else if e.kind == 3u8 && e.index < s.palette_playlists.len() {
                 let pl = s.palette_playlists[e.index]
+                if ensure_playlist_preview(mut s, pl) { requested = true }
+            } else if e.kind == 7u8 && e.index < s.recent_opens.len() && s.recent_opens[e.index].kind == 1u8 {
+                let item = s.recent_opens[e.index]
+                let pl = spotify.Playlist { id: item.id.clone(), name: item.name.clone(), uri: item.uri.clone(), image_url: item.image_url.clone() }
                 if ensure_playlist_preview(mut s, pl) { requested = true }
             }
         }
@@ -6248,12 +6349,43 @@ priv fn queue_palette_playlist_art(mut s: State) {
         } else if e.kind == 5u8 && e.index < s.palette_artists.len() {
             let ar = s.palette_artists[e.index]
             if ar.image_url.len() > 0u64 { queue_art_job(mut s, artist_art_key(ar), ar.image_url.clone()) }
+        } else if e.kind == 7u8 && e.index < s.recent_opens.len() {
+            let item = s.recent_opens[e.index]
+            if item.image_url.len() > 0u64 {
+                let akey = recent_open_art_key(clone_recent_open(item))
+                queue_art_job(mut s, akey, item.image_url.clone())
+            }
         }
     }
 }
 
+/// Reopens a playlist, album, or artist from the recent-open list.
+priv fn open_recent_item(mut s: State, item: RecentOpen) needs { SearchWorker, std.sys.Env, std.sys.Fs } {
+    if item.kind == 1u8 {
+        let found: Option<u64> = .None
+        for i in 0..s.playlists.len() {
+            if s.playlists[i].id == item.id { found = .Some(i); break }
+        }
+        match found {
+            .Some(i) => open_playlist(mut s, i)
+            .None => {
+                if item.id != spotify.LIKED_PLAYLIST_ID {
+                    let uri = if item.uri.len() > 0u64 { item.uri.clone() } else { "spotify:playlist:${item.id}" }
+                    open_catalog_playlist(mut s, spotify.Playlist { id: item.id.clone(), name: item.name.clone(), uri, image_url: item.image_url.clone(), owner: item.subtitle.clone() })
+                }
+            }
+        }
+    } else if item.kind == 2u8 {
+        let uri = if item.uri.len() > 0u64 { item.uri.clone() } else { "spotify:album:${item.id}" }
+        open_album(mut s, spotify.Album { id: item.id.clone(), name: item.name.clone(), artists: item.subtitle.clone(), uri, image_url: item.image_url.clone() })
+    } else if item.kind == 3u8 {
+        let uri = if item.uri.len() > 0u64 { item.uri.clone() } else { "spotify:artist:${item.id}" }
+        open_artist(mut s, spotify.Artist { id: item.id.clone(), name: item.name.clone(), uri, image_url: item.image_url.clone(), genres: item.subtitle.clone() })
+    }
+}
+
 priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker } {
-    if kind != 2u8 && kind != 6u8 && s.palette_query.trim().len() > 0u64 {
+    if kind != 2u8 && kind != 6u8 && kind != 7u8 && s.palette_query.trim().len() > 0u64 {
         let searched = s.palette_query.trim().clone()
         record_recent_search(mut s, searched)
     }
@@ -6261,6 +6393,19 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
         if index < s.recent_searches.len() {
             s.palette_query = s.recent_searches[index].clone()
             submit_palette_search(mut s, mut cmds)
+        }
+    } else if kind == 7u8 {
+        if index < s.recent_opens.len() {
+            let item = clone_recent_open(s.recent_opens[index])
+            s.palette_open = false
+            s.palette_results = []
+            s.palette_playlists = []
+            s.palette_albums = []
+            s.palette_artists = []
+            s.palette_searching = false
+            open_recent_item(mut s, item)
+            session_save(s)
+            cmds.after(std.time.millis(80), Msg.SearchPoll)
         }
     } else if kind == 0u8 {
         palette_play_track(mut s, index, mut cmds)
@@ -6588,6 +6733,15 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                                 v.row("recenticon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
                                     v.decorative()
                                     lucide_history(p.muted, 15.0, "i", mut v)
+                                }
+                            } else if e.kind == 7u8 && e.index < s.recent_opens.len() {
+                                let item = s.recent_opens[e.index]
+                                if item.kind == 1u8 {
+                                    let pl = spotify.Playlist { id: item.id.clone(), name: item.name.clone(), uri: item.uri.clone(), image_url: item.image_url.clone() }
+                                    draw_playlist_tile(s, p, pl, "art", 28.0, is_sel, mut v)
+                                } else {
+                                    let akey = recent_open_art_key(clone_recent_open(item))
+                                    cover_art("art", akey, item.id.clone(), 28.0, s.art, item.image_url.len() > 0u64 && str_in(s.art_pending, akey), mut v)
                                 }
                             } else {
                                 v.row("cmdicon", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>

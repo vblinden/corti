@@ -3916,6 +3916,83 @@ test "recent searches stay unique, newest first, and capped at ten" {
     assert list[0] == "query 11" && list[9] == "query 2"
 }
 
+test "recent opens stay unique, newest first, and capped at ten" {
+    let list: Vec<RecentOpen> = []
+    list = updated_recent_opens(list, RecentOpen { kind: 1u8, id: "p1", name: "One" })
+    assert list.len() == 1u64 && list[0].id == "p1"
+    list = updated_recent_opens(list, RecentOpen { kind: 2u8, id: "a1", name: "Album" })
+    assert list.len() == 2u64 && list[0].id == "a1" && list[1].id == "p1"
+    list = updated_recent_opens(list, RecentOpen { kind: 1u8, id: "p1", name: "One again" })
+    assert list.len() == 2u64 && list[0].id == "p1" && list[0].name == "One again" && list[1].id == "a1"
+    list = updated_recent_opens(list, RecentOpen { kind: 3u8, id: "p1", name: "Same id, artist" })
+    assert list.len() == 3u64 && list[0].kind == 3u8
+    for i in 0..12u64 { list = updated_recent_opens(list, RecentOpen { kind: 2u8, id: "alb${i}", name: "A" }) }
+    assert list.len() == 10u64
+    assert list[0].id == "alb11" && list[9].id == "alb2"
+    let restored = restored_recent_opens([
+        RecentOpen { kind: 1u8, id: "p1", name: "One" }
+        RecentOpen { kind: 0u8, id: "bad", name: "Bad" }
+        RecentOpen { kind: 1u8, id: "p1", name: "Dup" }
+        RecentOpen { kind: 2u8, id: "", name: "Empty" }
+    ])
+    assert restored.len() == 1u64 && restored[0].id == "p1" && restored[0].name == "One"
+}
+
+test "opening a playlist, album, or artist records it, and playing a track does not" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let st = ready_state()
+        st.user_token = .Some(spotify.UserToken { access_token: "tok" })
+        st.playlists = [spotify.Playlist { id: "p1", name: "Road trip", uri: "spotify:playlist:p1", image_url: "https://img.example/p.jpg", owner: "me" }]
+        st.tracks = [spotify.Track { id: "t1", name: "Song", artists: "Artist", album: "Album", duration_ms: 1000, uri: "spotify:track:t1", artist_id: "ar1", album_id: "al1" }]
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PlayTrack(0u64), mut cmds)
+        assert st.recent_opens.len() == 0u64
+        open_album(mut st, spotify.Album { id: "al1", name: "Discovery", artists: "Daft Punk", uri: "spotify:album:al1", image_url: "https://img.example/a.jpg" })
+        open_artist(mut st, spotify.Artist { id: "ar1", name: "Daft Punk", uri: "spotify:artist:ar1", image_url: "https://img.example/r.jpg" })
+        let open_cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPlaylist(0u64), mut open_cmds)
+        assert st.recent_opens.len() == 3u64
+        assert st.recent_opens[0].kind == 1u8 && st.recent_opens[0].id == "p1" && st.recent_opens[0].name == "Road trip"
+        assert st.recent_opens[1].kind == 3u8 && st.recent_opens[1].id == "ar1"
+        assert st.recent_opens[2].kind == 2u8 && st.recent_opens[2].id == "al1"
+        open_album(mut st, spotify.Album { id: "al1", name: "Discovery", artists: "Daft Punk", uri: "spotify:album:al1" })
+        assert st.recent_opens.len() == 3u64 && st.recent_opens[0].id == "al1"
+        session_save(st)
+        let restored = State {}
+        session_restore(mut restored)
+        assert restored.recent_opens.len() == 3u64
+        assert restored.recent_opens[0].id == "al1" && restored.recent_opens[1].id == "p1" && restored.recent_opens[2].id == "ar1"
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "empty palette shows recently opened items, then recent searches, and reopens the item" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
+        let st = ready_state()
+        st.recent_searches = ["beach boys"]
+        st.recent_opens = [
+            RecentOpen { kind: 2u8, id: "al1", name: "Discovery", uri: "spotify:album:al1", subtitle: "Daft Punk" }
+            RecentOpen { kind: 3u8, id: "ar1", name: "Daft Punk", uri: "spotify:artist:ar1" }
+        ]
+        update(mut st, move Msg.OpenPalette, mut ui.Cmds.new<Msg>())
+        let entries = palette_entries(st)
+        assert entries.len() > 3u64
+        assert entries[0].kind == 7u8 && entries[0].label == "Discovery" && entries[0].hint == "Album" && entries[0].section == "RECENTLY OPENED"
+        assert entries[1].kind == 7u8 && entries[1].label == "Daft Punk" && entries[1].hint == "Artist"
+        assert entries[2].kind == 6u8 && entries[2].label == "beach boys" && entries[2].section == "RECENT SEARCHES"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PaletteClick(0u64), mut cmds)
+        assert !st.palette_open
+        assert st.tabs.len() == 1u64 && st.tabs[0].key == "album:al1" && st.tabs[0].title == "Discovery"
+        assert st.recent_opens[0].id == "al1"
+        assert recorded(rec).album_track_fetches == 1u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
 test "palette shows recent searches at the top and reruns the selected one" {
     let rec = new_recorder()
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop } {
