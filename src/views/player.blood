@@ -195,8 +195,8 @@ priv fn draw_progress(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// Horizontal volume slider for the now-playing bar: speaker icon + draggable track (click or
-/// drag maps to 0-100 via `VolumeSet`).
+/// Horizontal volume slider for the now-playing bar: clickable speaker icon (mute/unmute) +
+/// draggable track (click or drag maps to 0-100 via `VolumeSet`).
 priv fn volume_control(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
     let vol = if np.volume > 100u64 { 100u64 } else { np.volume }
     let ratio = vol.to_f32() * 0.01
@@ -204,9 +204,24 @@ priv fn volume_control(np: player.NowPlaying, p: Palette, mut v: ui.View<Msg>) {
     let fill_w = width * ratio
     let trackbg_st = v.style(ui.Style { bg: .Some(p.line), corners: .Capsule })
     let fill_st = v.style(ui.Style { bg: .Some(p.accent), corners: .Capsule })
+    let mute_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        corners: .Rounded
+        radius: 6.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
     v.row("volrow", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
         v.decorative()
-        lucide_volume(p.muted, 15.0, vol == 0u64, "vicon", mut v)
+        v.stack("volbtn", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v =>
+            v.button_box("hit", if vol == 0u64 { "Unmute" } else { "Mute" }, .Fill, .Fill, mute_st, Msg.ToggleMute)
+            v.row("vis", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                lucide_volume(p.muted, 15.0, vol == 0u64, "vicon", mut v)
+            }
+        }
         v.stack("vol", ui.Box { w: .Fixed(width), h: .Fixed(20.0) }) { mut v =>
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 match ev.kind {

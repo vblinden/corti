@@ -181,6 +181,7 @@ pub enum Msg {
     PrevTrack
     SeekTo(u64)
     VolumeSet(u64)
+    ToggleMute
     ToggleShuffle
     CycleRepeat
     OpenPalette
@@ -356,6 +357,8 @@ pub struct State {
     pub restore_seek_ms: u64 = 0
     pub restore_volume_pending: bool = false
     pub restore_volume: u64 = 40
+    /// Last non-zero volume, restored when clicking the muted speaker icon.
+    pub unmute_volume: u64 = 40
     /// Throttles periodic Tick session snapshots so big playlists don't stall every second.
     pub session_saved_ns: i64 = 0
     /// True while the playlist scrollbar thumb is being dragged.
@@ -730,9 +733,24 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
         }
         .VolumeSet(v) => {
             let vol = if v > 100u64 { 100u64 } else { v }
+            if vol > 0u64 { s.unmute_volume = vol }
             s.now.volume = vol
             s.restore_volume = vol
             player.Player.set_volume(vol) catch { err => { s.notice = err.message; s.restore_volume_pending = true; return } }
+            s.restore_volume_pending = false
+            session_save(s)
+        }
+        .ToggleMute => {
+            let target = if s.now.volume > 0u64 {
+                s.unmute_volume = s.now.volume
+                0u64
+            } else {
+                let restored = if s.unmute_volume > 0u64 { s.unmute_volume } else { 40u64 }
+                if restored > 100u64 { 100u64 } else { restored }
+            }
+            s.now.volume = target
+            s.restore_volume = target
+            player.Player.set_volume(target) catch { err => { s.notice = err.message; s.restore_volume_pending = true; return } }
             s.restore_volume_pending = false
             session_save(s)
         }

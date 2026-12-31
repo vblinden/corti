@@ -592,6 +592,7 @@ pub fn session_restore(mut s: State) needs { std.sys.Env, std.sys.Fs } {
     let vol = if data.volume > 100u64 { 100u64 } else { data.volume }
     s.now.volume = vol
     s.restore_volume = vol
+    s.unmute_volume = if vol > 0u64 { vol } else { 40u64 }
     s.restore_volume_pending = true
     if data.now_uri.len() > 0 || data.now_name.len() > 0 {
         s.now.uri = data.now_uri.clone()
