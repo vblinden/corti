@@ -393,13 +393,9 @@ priv fn toggle_shuffle(mut s: State) needs { player.Player } {
     }
 }
 
-/// Toggles repeat-all (1) or repeat-one (2); enabling one disables the other.
-priv fn toggle_repeat_mode(mut s: State, which: u8) needs { player.Player } {
-    if s.repeat_mode == which {
-        s.repeat_mode = 0u8
-    } else {
-        s.repeat_mode = which
-    }
+/// Cycles repeat: off -> repeat all -> repeat one -> off.
+priv fn cycle_repeat_mode(mut s: State) needs { player.Player } {
+    s.repeat_mode = if s.repeat_mode == 0u8 { 1u8 } else if s.repeat_mode == 1u8 { 2u8 } else { 0u8 }
     player.Player.set_repeat(s.repeat_mode) catch { err => { s.notice = err.message } }
 }
 

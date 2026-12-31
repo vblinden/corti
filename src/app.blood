@@ -182,8 +182,7 @@ pub enum Msg {
     SeekTo(u64)
     VolumeSet(u64)
     ToggleShuffle
-    ToggleRepeatAll
-    ToggleRepeatOne
+    CycleRepeat
     OpenPalette
     PaletteQueryChanged(str)
     PaletteRun
@@ -742,12 +741,8 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             session_save(s)
             refresh_from_player(mut s)
         }
-        .ToggleRepeatAll => {
-            toggle_repeat_mode(mut s, 1u8)
-            session_save(s)
-        }
-        .ToggleRepeatOne => {
-            toggle_repeat_mode(mut s, 2u8)
+        .CycleRepeat => {
+            cycle_repeat_mode(mut s)
             session_save(s)
         }
         .OpenPalette => {

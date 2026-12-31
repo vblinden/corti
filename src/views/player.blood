@@ -42,8 +42,14 @@ priv fn draw_now_playing(s: State, p: Palette, mut v: ui.View<Msg>) {
                     transport_button(p, "prev", 0u8, "Previous track", move Msg.PrevTrack, false, mut v)
                     transport_button(p, "play", if playing { 2u8 } else { 1u8 }, if playing { "Pause" } else { "Play" }, move Msg.TogglePlay, true, mut v)
                     transport_button(p, "next", 3u8, "Next track", move Msg.NextTrack, false, mut v)
-                    mode_button(p, "repeat", 5u8, s.repeat_mode == 1u8, "Repeat all", move Msg.ToggleRepeatAll, mut v)
-                    mode_button(p, "repeatone", 6u8, s.repeat_mode == 2u8, "Repeat one", move Msg.ToggleRepeatOne, mut v)
+                    let repeat_label = if s.repeat_mode == 1u8 {
+                        "Repeat all"
+                    } else if s.repeat_mode == 2u8 {
+                        "Repeat one"
+                    } else {
+                        "Repeat"
+                    }
+                    mode_button(p, "repeat", if s.repeat_mode == 2u8 { 6u8 } else { 5u8 }, s.repeat_mode != 0u8, repeat_label, move Msg.CycleRepeat, mut v)
                 }
             }
             // Always mounted with the track row: hiding it on a transient duration of 0

@@ -642,7 +642,7 @@ test "shuffle and repeat buttons toggle queue order and playback modes" {
         let controls = ui.key("root").child("shellwrap").child("shell").child("nowwrap").child("nowbar").child("nowrow").child("controls")
         assert w.slab.v.decl.find(controls.child("shuffle").child("hit")) is .Some(_)
         assert w.slab.v.decl.find(controls.child("repeat").child("hit")) is .Some(_)
-        assert w.slab.v.decl.find(controls.child("repeatone").child("hit")) is .Some(_)
+        assert w.slab.v.decl.find(controls.child("repeatone").child("hit")) is .None
         let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("shuffle").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.shuffle
         assert st.queue.len() == 4u64 && st.queue[0].uri == "spotify:track:t2"
@@ -662,9 +662,9 @@ test "shuffle and repeat buttons toggle queue order and playback modes" {
 
         let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeat").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.repeat_mode == 1u8 && recorded(rec).repeat_mode == 1u8
-        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeatone").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeat").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.repeat_mode == 2u8 && recorded(rec).repeat_mode == 2u8
-        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeatone").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
+        let _ = w.input_with(mut st, ui.Input.Activate { id: controls.child("repeat").child("hit") }, draw, |mut s, move msg, move cmds| on_cmds(mut s, move msg, move cmds))
         assert st.repeat_mode == 0u8 && recorded(rec).repeat_mode == 0u8
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
