@@ -233,21 +233,13 @@ jobs:
           sudo ln -sf /usr/bin/clang-19 /usr/bin/clang
           sudo ln -sf /usr/bin/ld.lld-19 /usr/bin/ld.lld
 
-      - name: Install wgpu-native v29 and Clang wrapper
+      - name: Install wgpu-native v29
         run: |
           set -euxo pipefail
-          mkdir -p "$HOME/.local/wgpu-native"
           curl -fsSL -o /tmp/wgpu-native.zip \
             https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
-          unzip -q -o /tmp/wgpu-native.zip -d "$HOME/.local/wgpu-native"
-          cat > "$RUNNER_TEMP/wgpu-clang" <<'SH'
-          #!/bin/sh
-          prefix="$HOME/.local/wgpu-native"
-          exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"
-          SH
-          chmod +x "$RUNNER_TEMP/wgpu-clang"
-          echo "BLOOD_CC=$RUNNER_TEMP/wgpu-clang" >> "$GITHUB_ENV"
-          echo "LD_LIBRARY_PATH=$HOME/.local/wgpu-native/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          sudo unzip -q -o /tmp/wgpu-native.zip -d /usr/local
+          sudo ldconfig
 
       - name: Install Blood
         env:
