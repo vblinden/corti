@@ -15,6 +15,7 @@ priv fn release(version: str, date: str, changes: Vec<str>) -> ChangelogEntry {
 /// Newest first.
 pub fn changelog() -> Vec<ChangelogEntry> {
     [
+        release("0.1.30", "2027-01-02", ["A changelog in Settings shows what changed in each version."])
         release("0.1.29", "2027-01-02", [
             "Song radio stays in the same language, genre and era as the song you started from."
             "Radio stations drop repeat versions, medleys and out-of-season Christmas songs."
