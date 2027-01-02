@@ -11,20 +11,30 @@ priv struct PaletteAction {
     pub hint: str
 }
 
-priv fn open_palette(mut s: State) {
-    s.sort_menu_open = false
-    s.device_menu_open = false
-    s.track_menu_open = false
-    s.palette_open = true
-    s.palette_query = ""
+priv fn reset_palette_preview(mut s: State) {
+    if s.search_is_palette { cancel_catalog_search(mut s) }
     s.palette_results = []
     s.palette_playlists = []
     s.palette_albums = []
     s.palette_artists = []
     s.palette_searching = false
+    s.palette_search_error = ""
     s.palette_search_seq += 1
     s.palette_selected = 0
-    s.search_is_palette = false
+}
+
+priv fn close_palette(mut s: State) {
+    s.palette_open = false
+    s.palette_query = ""
+    reset_palette_preview(mut s)
+}
+
+priv fn open_palette(mut s: State) {
+    close_palette(mut s)
+    s.sort_menu_open = false
+    s.device_menu_open = false
+    s.track_menu_open = false
+    s.palette_open = true
 }
 
 /// Combined, closeness-ranked palette search hits (songs + local/catalogue playlists), top 8.
@@ -77,7 +87,7 @@ priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     let pls = clone_playlists(s.palette_playlists)
     let albs = clone_albums(s.palette_albums)
     let ars = clone_artists(s.palette_artists)
-    s.palette_open = false
+    close_palette(mut s)
     let table = clone_tracks(list)
     s.tracks = clone_tracks(list)
     let tab_idx = ensure_search_tab(mut s, query, move table, move pls, move albs, move ars)
@@ -85,10 +95,7 @@ priv fn palette_play_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     s.tab = .Search
     s.phase = Phase.Results
     s.notice = ""
-    s.queue_playlist_key = ""
-    s.queue_playlist_sort = 0u64
-    s.queue_playlist_filter = ""
-    play_track_list(mut s, list, i, mut cmds)
+    play_track_list(mut s, list, i, QueueSource {}, mut cmds)
 }
 
 /// One selectable row in the command palette. `kind`: 0 song, 1 local playlist, 2 command,
@@ -188,65 +195,40 @@ priv fn dispatch_palette_entry(mut s: State, kind: u8, index: u64, mut cmds: ui.
     } else if kind == 7u8 {
         if index < s.recent_opens.len() {
             let item = clone_recent_open(s.recent_opens[index])
-            s.palette_open = false
-            s.palette_results = []
-            s.palette_playlists = []
-            s.palette_albums = []
-            s.palette_artists = []
-            s.palette_searching = false
+            close_palette(mut s)
             open_recent_item(mut s, item)
             session_save(s)
-            cmds.after(std.time.millis(80), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 80)
         }
     } else if kind == 0u8 {
         palette_play_track(mut s, index, mut cmds)
     } else if kind == 1u8 {
-        s.palette_open = false
-        s.palette_results = []
-        s.palette_playlists = []
-        s.palette_albums = []
-        s.palette_artists = []
-        s.palette_searching = false
+        close_palette(mut s)
         open_playlist(mut s, index)
-        cmds.after(std.time.millis(80), Msg.SearchPoll)
+        schedule_search_poll(mut s, mut cmds, 80)
     } else if kind == 3u8 {
         if index < s.palette_playlists.len() {
             let pl = s.palette_playlists[index].clone()
-            s.palette_open = false
-            s.palette_results = []
-            s.palette_playlists = []
-            s.palette_albums = []
-            s.palette_artists = []
-            s.palette_searching = false
+            close_palette(mut s)
             open_catalog_playlist(mut s, pl)
             session_save(s)
-            cmds.after(std.time.millis(80), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 80)
         }
     } else if kind == 4u8 {
         if index < s.palette_albums.len() {
             let al = s.palette_albums[index].clone()
-            s.palette_open = false
-            s.palette_results = []
-            s.palette_playlists = []
-            s.palette_albums = []
-            s.palette_artists = []
-            s.palette_searching = false
+            close_palette(mut s)
             open_album(mut s, al)
             session_save(s)
-            cmds.after(std.time.millis(80), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 80)
         }
     } else if kind == 5u8 {
         if index < s.palette_artists.len() {
             let ar = s.palette_artists[index].clone()
-            s.palette_open = false
-            s.palette_results = []
-            s.palette_playlists = []
-            s.palette_albums = []
-            s.palette_artists = []
-            s.palette_searching = false
+            close_palette(mut s)
             open_artist(mut s, ar)
             session_save(s)
-            cmds.after(std.time.millis(80), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 80)
         }
     } else {
         run_palette_action(mut s, index, mut cmds)
@@ -264,15 +246,8 @@ priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Sear
     let preview_pls = clone_playlists(s.palette_playlists)
     let preview_albs = clone_albums(s.palette_albums)
     let preview_ars = clone_artists(s.palette_artists)
-    s.palette_open = false
-    s.palette_query = ""
-    s.palette_search_seq += 1
-    s.palette_results = []
-    s.palette_playlists = []
-    s.palette_albums = []
-    s.palette_artists = []
-    s.palette_searching = false
-    s.search_is_palette = false
+    close_palette(mut s)
+    cancel_catalog_search(mut s)
     s.pending_query = q.clone()
     if preview.len() > 0 || preview_pls.len() > 0 || preview_albs.len() > 0 || preview_ars.len() > 0 {
         let table = clone_tracks(preview)
@@ -287,7 +262,7 @@ priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Sear
         s.phase = Phase.Results
         s.notice = ""
         session_save(s)
-        if s.art_pending.len() > 0 { cmds.after(std.time.millis(30), Msg.SearchPoll) }
+        if s.art_pending.len() > 0 { schedule_search_poll(mut s, mut cmds, 30) }
         return
     }
     let existing: Option<u64> = .None
@@ -313,7 +288,7 @@ priv fn submit_palette_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Sear
     s.search_generation = SearchWorker.start(q, s.config.to_credentials())
     s.searching = true
     session_save(s)
-    cmds.after(std.time.millis(30), Msg.SearchPoll)
+    schedule_search_poll(mut s, mut cmds, 30)
 }
 
 /// All palette commands matching `palette_query` (case-insensitive substring of label or hint).
@@ -349,8 +324,7 @@ pub fn palette_actions(s: State) -> Vec<PaletteAction> {
 }
 
 priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, player.Player, SearchWorker, HostOps } {
-    s.palette_open = false
-    s.palette_query = ""
+    close_palette(mut s)
     match code {
         0u64 => s.tab = .Search
         1u64 => {
@@ -385,7 +359,7 @@ priv fn run_palette_action(mut s: State, code: u64, mut cmds: ui.Cmds<Msg>) need
         12u64 => enter_settings(mut s)
         10u64 => {
             check_for_updates(mut s, true)
-            cmds.after(std.time.millis(150), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 150)
         }
         11u64 => install_update(mut s, mut cmds)
         9u64 => {
@@ -480,8 +454,12 @@ priv fn draw_palette(s: State, p: Palette, mut v: ui.View<Msg>) {
                     v.text("label", "Searching Spotify…", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
                 }
             }
+            if has_query && s.palette_search_error.len() > 0u64 {
+                let error_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.danger), pad: ui.Insets.xy(10.0, 6.0) })
+                v.text("search_error", s.palette_search_error, error_st)
+            }
             v.stack("palettebody", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                if entries.len() == 0 && !(has_query && s.palette_searching) {
+                if entries.len() == 0 && !(has_query && (s.palette_searching || s.palette_search_error.len() > 0u64)) {
                     v.row("emptyrow", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets { left: 10.0, right: 10.0, top: 14.0, bottom: 14.0 } }) { mut v =>
                         v.text("empty", "No matching songs, playlists or commands", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.muted) }))
                     }

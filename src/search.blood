@@ -1,6 +1,24 @@
 /// Catalogue search, result ranking, and search-tab creation.
 namespace corti
 
+/// The worker only publishes its latest catalogue search.
+priv fn cancel_catalog_search(mut s: State) {
+    if !s.searching { return }
+    if s.search_is_palette {
+        s.palette_searching = false
+    } else {
+        for i in 0..s.tabs.len() {
+            if s.tabs[i].kind == 0u8 && s.tabs[i].key == s.pending_query && s.tabs[i].loading {
+                s.tabs[i].loading = false
+                s.tabs[i].error = "Search was replaced. Search again to load results."
+            }
+        }
+        if s.notice == "Searching…" { s.notice = "" }
+    }
+    s.searching = false
+    s.search_is_palette = false
+}
+
 /// Kicks off a background search and returns immediately — the token fetch and paged
 /// HTTP now happen on the worker task, never on the UI thread. `SearchPoll` (and the
 /// 1-second tick as backstop) collects the outcome.
@@ -20,6 +38,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
         s.phase = if s.account is .Connecting { .Loading } else { .SignIn }
         return
     }
+    cancel_catalog_search(mut s)
     record_recent_search(mut s, q)
     s.search_filter = 0u8
     s.tab = .Search
@@ -29,7 +48,7 @@ priv fn search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker } {
     s.search_generation = generation
     s.searching = true
     s.notice = "Searching…"
-    cmds.after(std.time.millis(30), Msg.SearchPoll)
+    schedule_search_poll(mut s, mut cmds, 30)
 }
 
 /// Closeness score of one candidate text field against the lowercase query.

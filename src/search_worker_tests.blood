@@ -119,6 +119,77 @@ test "live search worker serves repeated searches from its cache" {
     }
 }
 
+test "starting a search preserves completed playlist and update work" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (tx, rx) = make_search_channels()
+        let (bg_tx, bg_rx) = make_search_channels()
+        let (upd_tx, upd_rx) = make_search_channels()
+        let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
+        let slot = slot_of(inner)
+        std.sync.Shared.with_mutex<SearchSlot, ()>(slot, |mut s: SearchSlot| -> () {
+            s.outcomes.push_back(SearchOutcome { kind: 3, playlist_id: "p1" })
+            s.outcomes.push_back(SearchOutcome { kind: 18 })
+            s.search_cache.push(CachedSearch { query: "daft punk" })
+        })
+        std.sync.Shared.release_mutex(move slot)
+        provide { SearchWorker.Live(inner) } {
+            let creds = spotify.Credentials { client_id: "id", client_secret: "secret" }
+            SearchWorker.start("uncached", creds)
+            let gen = SearchWorker.start("daft punk", creds)
+            assert SearchWorker.poll() is .Some(page) && page.kind == 3u64 && page.playlist_id == "p1"
+            assert SearchWorker.poll() is .Some(update) && update.kind == 18u64
+            assert SearchWorker.poll() is .Some(search) && search.kind == 0u64 && search.generation == gen
+            assert SearchWorker.poll() is .None
+            SearchWorker.close()
+        }
+        std.sync.Channel.release(move rx)
+        std.sync.Channel.release(move bg_rx)
+        std.sync.Channel.release(move upd_rx)
+        std.sync.Shared.release_with(move inner) { move v =>
+            std.sync.Sink.release(move v.tx)
+            std.sync.Sink.release(move v.bg_tx)
+            std.sync.Sink.release(move v.upd_tx)
+            std.sync.Sink.release(move v.art_tx)
+            std.sync.Shared.release_mutex(move v.slot)
+        }
+    }
+}
+
+test "saturated or closed worker channels settle rejected jobs" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (tx, rx) = make_search_channels()
+        let (bg_tx, bg_rx) = make_search_channels()
+        let (upd_tx, upd_rx) = make_search_channels()
+        let inner = make_search_inner_with_updates(move tx, move bg_tx, move upd_tx)
+        provide { SearchWorker.Live(inner) } {
+            let creds = spotify.Credentials { client_id: "id", client_secret: "secret" }
+            for i in 0..256u64 {
+                let _ = i
+                SearchWorker.warm_token(creds)
+            }
+            SearchWorker.fetch_playlist_tracks("tok", "p1", 100u64)
+            let gen = SearchWorker.start("daft punk", creds)
+            assert !SearchWorker.is_running()
+            assert SearchWorker.poll() is .Some(page) && page.kind == 3u64 && page.playlist_id == "p1" && page.track_offset == 100u64 && page.error is .Some(.WorkerUnavailable { .. })
+            assert SearchWorker.poll() is .Some(search) && search.kind == 0u64 && search.generation == gen && search.error is .Some(.WorkerUnavailable { .. })
+            SearchWorker.close()
+            SearchWorker.install_update("url", "root")
+            assert SearchWorker.poll() is .Some(update) && update.kind == 18u64 && update.update_error.len() > 0u64
+            assert SearchWorker.poll() is .None
+        }
+        std.sync.Channel.release(move rx)
+        std.sync.Channel.release(move bg_rx)
+        std.sync.Channel.release(move upd_rx)
+        std.sync.Shared.release_with(move inner) { move v =>
+            std.sync.Sink.release(move v.tx)
+            std.sync.Sink.release(move v.bg_tx)
+            std.sync.Sink.release(move v.upd_tx)
+            std.sync.Sink.release(move v.art_tx)
+            std.sync.Shared.release_mutex(move v.slot)
+        }
+    }
+}
+
 test "background worker playlist sync skips tracks when the snapshot matches" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         http.ClientStubCtrl.on_get("/v1/playlists/p1", 200u16, r#"{"id":"p1","name":"Focus","uri":"spotify:playlist:p1","description":"Deep work","followers":{"total":12},"items":{"total":2},"owner":{"display_name":"Emma"},"snapshot_id":"s1"}"#)

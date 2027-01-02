@@ -43,6 +43,7 @@ pub enum Error {
     Request
     Api { status: u16, message: str }
     Decode
+    WorkerUnavailable { message: str }
 }
 
 pub fn Error.message(e: Error) -> str {
@@ -55,6 +56,7 @@ pub fn Error.message(e: Error) -> str {
             "Spotify answered with error $status."
         }
         .Decode => "Spotify sent a response Corti could not read."
+        .WorkerUnavailable { message } => message.clone()
     }
 }
 

@@ -130,7 +130,7 @@ priv fn start_track_radio(mut s: State, tr: spotify.Track, mut cmds: ui.Cmds<Msg
     s.radio_pending.push(RadioPending { key: key.clone(), kind: 0, seed_track: .Some(clone_track(tr)), play: true })
     let token = radio_user_token(s)
     SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 0u64, key, tr.artist_id, tr.name, tr.artists, "")
-    cmds.after(std.time.millis(150), Msg.SearchPoll)
+    schedule_search_poll(mut s, mut cmds, 150)
 }
 
 /// Starts an artist radio tab from an artist page tab and immediately plays it.
@@ -174,7 +174,7 @@ priv fn start_artist_radio_for(mut s: State, artist_id: str, name: str, mut cmds
     s.radio_pending.push(RadioPending { key: key.clone(), kind: 1, seed_track: .None, play: true })
     let token = radio_user_token(s)
     SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 1u64, key, artist_id, name, name, "")
-    cmds.after(std.time.millis(150), Msg.SearchPoll)
+    schedule_search_poll(mut s, mut cmds, 150)
 }
 
 /// When the queue is close to ending, asks for similar songs and extends it.
@@ -202,7 +202,7 @@ priv fn maybe_continue_queue(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Searc
     s.radio_pending.push(RadioPending { key: key.clone(), kind: 2, seed_track: .None, play: false })
     let token = radio_user_token(s)
     SearchWorker.radio(s.config.to_ai_config(), s.config.to_credentials(), token, 2u64, key, seed_id, seed_name, seed_artist, context)
-    cmds.after(std.time.millis(150), Msg.SearchPoll)
+    schedule_search_poll(mut s, mut cmds, 150)
 }
 
 /// Applies a finished radio outcome: fills and plays its tab, or appends to the queue.
@@ -308,10 +308,7 @@ priv fn apply_radio_outcome(mut s: State, move outcome: SearchOutcome, mut cmds:
         s.active_tab = .Some(ti)
         if pending.play {
             let list = clone_tracks(s.tabs[ti].tracks)
-            s.queue_playlist_key = key.clone()
-            s.queue_playlist_sort = 0u64
-            s.queue_playlist_filter = ""
-            play_track_list(mut s, list, 0u64, mut cmds)
+            play_track_list(mut s, list, 0u64, QueueSource { key: key.clone() }, mut cmds)
         }
     }
 }

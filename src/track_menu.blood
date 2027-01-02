@@ -18,10 +18,10 @@ priv fn track_menu_go_artist(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Searc
         let artist_name = first_artist_name(tr.artists)
         open_artist(mut s, spotify.Artist { id: tr.artist_id.clone(), name: artist_name, uri: "spotify:artist:${tr.artist_id}", image_url: "", followers: 0u64, genres: "" })
         session_save(s)
-        cmds.after(std.time.millis(80), Msg.SearchPoll)
+        schedule_search_poll(mut s, mut cmds, 80)
     } else if tr.artists.len() > 0u64 {
         SearchWorker.resolve_artist(s.config.to_credentials(), first_artist_name(tr.artists))
-        cmds.after(std.time.millis(120), Msg.SearchPoll)
+        schedule_search_poll(mut s, mut cmds, 120)
     } else {
         s.notice = "No artist information for this song."
     }
@@ -55,10 +55,10 @@ priv fn track_menu_go_album(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Search
     if tr.album_id.len() > 0u64 {
         open_album(mut s, spotify.Album { id: tr.album_id.clone(), name: tr.album.clone(), artists: tr.artists.clone(), uri: "spotify:album:${tr.album_id}", track_count: 0u64, release_date: "", album_type: "", image_url: "" })
         session_save(s)
-        cmds.after(std.time.millis(80), Msg.SearchPoll)
+        schedule_search_poll(mut s, mut cmds, 80)
     } else if tr.album.len() > 0u64 {
         SearchWorker.resolve_album(s.config.to_credentials(), tr.album, tr.artists)
-        cmds.after(std.time.millis(120), Msg.SearchPoll)
+        schedule_search_poll(mut s, mut cmds, 120)
     } else {
         s.notice = "No album information for this song."
     }
@@ -85,7 +85,7 @@ priv fn track_menu_like(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWork
             } else {
                 SearchWorker.add_to_liked(token, tid)
             }
-            cmds.after(std.time.millis(120), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 120)
         }
     }
 }
@@ -109,7 +109,7 @@ priv fn track_menu_add_playlist(mut s: State, index: u64, mut cmds: ui.Cmds<Msg>
         } else {
             let token = match s.user_token { .Some(t) => t.access_token.clone(), .None => "" }
             SearchWorker.add_to_playlist(token, pl_id, uri)
-            cmds.after(std.time.millis(120), Msg.SearchPoll)
+            schedule_search_poll(mut s, mut cmds, 120)
         }
     }
 }

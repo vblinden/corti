@@ -184,13 +184,6 @@ pub fn filter_tracks(list: Vec<spotify.Track>, query: str) -> Vec<spotify.Track>
     out
 }
 
-priv fn any_tab_loading(s: State) -> bool {
-    for t in s.tabs {
-        if t.loading { return true }
-    }
-    false
-}
-
 priv fn close_tab(mut s: State, i: u64) {
     if i >= s.tabs.len() { return }
     let _removed = s.tabs.try_remove(i)
@@ -355,8 +348,8 @@ priv fn open_playlist(mut s: State, i: u64) needs { SearchWorker, std.sys.Env, s
         let loaded_cache = try_load_cached_playlist(mut s, target)
         if s.tabs[target].needs_refresh && !s.tabs[target].loading && !s.tabs[target].tracks_loading {
             refresh_dirty_playlist_tab(mut s, target)
-        } else if existing_tab && (s.tabs[target].loading || s.tabs[target].tracks_loading) {
-            // Already loading tracks; the in-flight outcome will fill the tab.
+        } else if existing_tab && keep_loading_playlist(mut s, target) {
+            // The current or retried page will fill the tab.
         } else if loaded_cache || had_tracks {
             maybe_sync_playlist(mut s, target)
         } else {
@@ -401,6 +394,14 @@ priv fn request_tab_tracks_chunk(mut s: State, index: u64) needs { SearchWorker 
             s.tabs[index].loading = false
         }
     }
+}
+
+priv fn keep_loading_playlist(mut s: State, index: u64) -> bool needs { SearchWorker } {
+    if s.tabs[index].loading || s.tabs[index].tracks_loading { return true }
+    if s.tabs[index].tracks_complete || s.tabs[index].tracks_next_offset == 0u64 { return false }
+    s.tabs[index].tracks_loading = true
+    request_tab_tracks_chunk(mut s, index)
+    true
 }
 
 /// Starts (or restarts) progressive page loading for a playlist tab from offset 0.
@@ -562,8 +563,8 @@ priv fn open_catalog_playlist(mut s: State, pl: spotify.Playlist) needs { Search
     let loaded_cache = try_load_cached_playlist(mut s, target)
     if s.tabs[target].needs_refresh && !s.tabs[target].loading && !s.tabs[target].tracks_loading {
         refresh_dirty_playlist_tab(mut s, target)
-    } else if existing_tab && (s.tabs[target].loading || s.tabs[target].tracks_loading) {
-        // Already loading tracks; the in-flight outcome will fill the tab.
+    } else if existing_tab && keep_loading_playlist(mut s, target) {
+        // The current or retried page will fill the tab.
     } else if loaded_cache || had_tracks {
         maybe_sync_playlist(mut s, target)
     } else if s.user_token is .Some(tok) && tok.access_token.len() > 0u64 {

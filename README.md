@@ -26,6 +26,13 @@ Corti is a lightweight, fast native Spotify client for macOS (primary), Linux, a
   <img src="assets/screenshots/playlist.png" width="32%" alt="Playlist view with now playing">
 </p>
 
+## Building from source
+
+Corti is pinned to [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
+On Apple silicon, use Apple Clang 17+ (Xcode 26+) or upstream Clang 18+.
+From the repository root, run `blood test` and `blood build`.
+The release workflow documents the Windows and Linux build dependencies.
+
 ## Windows
 
 Download `Corti-windows-x64.zip` from GitHub Releases, extract it, and run `corti.exe`.

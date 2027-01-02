@@ -483,7 +483,7 @@ test "typing a query and pressing Enter searches Spotify" {
     std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
-test "a stopped empty snapshot clears the finished queue" {
+test "a stopped empty snapshot preserves the queue until the engine reports completion" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("HOME", "/home/tester")
         let st = ready_state()
@@ -492,11 +492,161 @@ test "a stopped empty snapshot clears the finished queue" {
         st.now = player.NowPlaying { state: .Playing, name: "One", artist: "A", album: "X", uri: "spotify:track:t1", duration_ms: 1000 }
         apply_snapshot(mut st, player.Snapshot { account: .Ready, now: st.now.clone() })
         assert st.queue.len() == 1u64
-        // Queue ended (engine cleared the track and playback stopped): drop the queue.
-        apply_snapshot(mut st, player.Snapshot { account: .Ready })
+        apply_snapshot(mut st, player.snapshot_from_status(engine.Status { auth: "connecting", playback: "stopped", queue_active: true }))
+        apply_snapshot(mut st, player.snapshot_from_status(engine.Status { auth: "ready", playback: "stopped", queue_active: true }))
+        assert st.queue.len() == 1u64
+        apply_snapshot(mut st, player.snapshot_from_status(engine.Status { auth: "ready", playback: "stopped", queue_finished: true }))
         assert st.queue.len() == 0u64
         assert st.queue_index == 0u64
     }
+}
+
+test "a rejected play request preserves the current track and queue" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        let old = spotify.Track { id: "old", name: "Old", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:old" }
+        let next = spotify.Track { id: "new", name: "New", artists: "C", album: "D", duration_ms: 1000, uri: "spotify:track:new" }
+        st.now = player.NowPlaying { state: .Playing, uri: old.uri.clone(), name: old.name.clone() }
+        st.queue = [old.clone()]
+        st.queue_original = [old.clone()]
+        st.queue_playlist_key = "original-playlist"
+        st.queue_playlist_sort = 2u64
+        st.queue_playlist_filter = "old"
+        st.shuffle = true
+        st.shuffle_nonce = 12u64
+        st.tracks = [next]
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.fail = true })
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.PlayTrack(0u64), mut cmds)
+        assert st.notice == "Player engine is not running."
+        assert st.now.uri == old.uri && st.now.state is .Playing
+        assert st.queue.len() == 1u64 && st.queue[0].uri == old.uri
+        assert st.queue_original.len() == 1u64 && st.queue_original[0].uri == old.uri
+        assert st.queue_playlist_key == "original-playlist"
+        assert st.queue_playlist_sort == 2u64 && st.queue_playlist_filter == "old"
+        assert st.shuffle_nonce == 12u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "an unfinished search keeps one short poll scheduled" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        st.query = "daft"
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.Search, mut cmds)
+        assert st.search_poll_pending
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.searching
+        assert st.search_poll_pending
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () { r.search_ready = true })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.searching
+        assert !st.search_poll_pending
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "a rejected palette search reports an error and can be retried" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        let first = st.palette_search_seq
+        update(mut st, move Msg.PaletteSearch(first), mut cmds)
+        assert st.palette_searching
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { generation: r.search_gen, error: .Some(spotify.Error.WorkerUnavailable { message: "Corti is busy. Please try again." }) })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.palette_searching
+        assert st.palette_search_error == "Corti is busy. Please try again."
+        update(mut st, move Msg.PaletteQueryChanged("daft punk"), mut cmds)
+        assert st.palette_search_error == ""
+        let retry = st.palette_search_seq
+        update(mut st, move Msg.PaletteSearch(retry), mut cmds)
+        assert st.palette_searching
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "late palette results are discarded after editing or reopening the palette" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        update(mut st, move Msg.PaletteSearch(st.palette_search_seq), mut cmds)
+        let old_gen = st.search_generation
+        let track = spotify.Track { id: "old", name: "Old result", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:old" }
+        update(mut st, move Msg.PaletteQueryChanged("beach"), mut cmds)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { generation: old_gen, tracks: [track.clone()] })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.palette_results.len() == 0u64 && st.palette_query == "beach"
+
+        update(mut st, move Msg.PaletteSearch(st.palette_search_seq), mut cmds)
+        let closed_gen = st.search_generation
+        update(mut st, move Msg.PaletteClose, mut cmds)
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        st.notice = "Keep this notice"
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { generation: closed_gen, error: .Some(spotify.Error.WorkerUnavailable { message: "Old error" }) })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.phase is .Ready
+        assert st.notice == "Keep this notice" && st.palette_search_error == ""
+        assert st.tabs.len() == 0u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "a regular search supersedes a palette search and fills the search tab" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        update(mut st, move Msg.PaletteSearch(st.palette_search_seq), mut cmds)
+        st.query = "beach"
+        update(mut st, move Msg.Search, mut cmds)
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.search_tracks = [spotify.Track { id: "t1", name: "In My Room", artists: "The Beach Boys", album: "Surfer Girl", duration_ms: 1000, uri: "spotify:track:t1" }]
+            r.search_ready = true
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert st.tabs.len() == 1u64 && st.tabs[0].key == "beach"
+        assert st.tabs[0].tracks.len() == 1u64
+        assert !st.palette_searching && st.palette_results.len() == 0u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "a superseded results tab does not keep spinning" {
+    let rec = new_recorder()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Random.Fixed, RecordingPlayer(rec), RecordingSearchWorker(rec), MediaControl.Noop, HostOps.Noop } {
+        let st = ready_state()
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        update(mut st, move Msg.PaletteQueryChanged("daft"), mut cmds)
+        update(mut st, move Msg.PaletteRun, mut cmds)
+        assert st.tabs.len() == 1u64 && st.tabs[0].loading
+        let old_gen = st.search_generation
+        update(mut st, move Msg.OpenPalette, mut cmds)
+        assert st.tabs[0].loading && st.searching
+        update(mut st, move Msg.PaletteQueryChanged("beach"), mut cmds)
+        update(mut st, move Msg.PaletteSearch(st.palette_search_seq), mut cmds)
+        assert st.search_generation != old_gen && st.palette_searching
+        assert !st.tabs[0].loading && st.tabs[0].error.len() > 0u64
+    }
+    std.sync.Shared.release_mutex<Recorder>(move rec)
 }
 
 test "Cmd+K and Cmd+F open the command palette focused on its search field" {
@@ -2622,6 +2772,20 @@ test "playlist tracks load progressively in 100-track pages" {
         let r1 = recorded(rec)
         assert r1.playlist_track_offsets.len() == 2u64 && r1.playlist_track_offsets[1] == 100u64
 
+        std.sync.Shared.with_mutex<Recorder, ()>(rec, |mut r: Recorder| -> () {
+            r.one_outcome = .Some(SearchOutcome { kind: 3, playlist_id: "big", track_offset: 100u64, error: .Some(spotify.Error.WorkerUnavailable { message: "Corti is busy. Please try again." }) })
+        })
+        update(mut st, move Msg.SearchPoll, mut cmds)
+        assert !st.tabs[0].tracks_loading
+        assert st.pending_tracks == 0u64
+        assert st.tabs[0].tracks.len() == 100u64
+        assert st.notice == "Corti is busy. Please try again."
+        update(mut st, move Msg.OpenPlaylist(0u64), mut cmds)
+        assert st.tabs[0].tracks_loading
+        assert st.pending_tracks == 1u64
+        let retried = recorded(rec)
+        assert retried.playlist_track_offsets.len() == 3u64 && retried.playlist_track_offsets[2] == 100u64
+
         let page1: Vec<spotify.Track> = []
         for i in 100..200u64 {
             page1.push(spotify.Track { id: "t${i}", name: "Track ${i}", artists: "A", album: "B", duration_ms: 1000, uri: "spotify:track:t${i}" })
@@ -2633,7 +2797,7 @@ test "playlist tracks load progressively in 100-track pages" {
         assert st.tabs[0].tracks.len() == 200u64
         assert st.tabs[0].tracks_loading
         let r2 = recorded(rec)
-        assert r2.playlist_track_offsets.len() == 3u64 && r2.playlist_track_offsets[2] == 200u64
+        assert r2.playlist_track_offsets.len() == 4u64 && r2.playlist_track_offsets[3] == 200u64
 
         let page2: Vec<spotify.Track> = []
         for i in 200..230u64 {

@@ -34,7 +34,7 @@ pub fn main() -> u8 {
             let update_task = fork { update_worker_loop(upd_rx, inner.share()) }
             let art_task = fork { art_worker_loop(art_rx, inner.share(), cache_dir) }
             let engine_task = fork { engine.engine_loop(engine_rx, cell.share(), engine_rt.share()) }
-            provide { player.Player.Engine(cell, engine_rt), SearchWorker.Live(inner) } {
+            provide { std.os.Libc, player.Player.Engine(cell, engine_rt), SearchWorker.Live(inner) } {
                 let runner = ui.app.Runner.open<Win, Msg>()
                 defer runner.close()
                 let state = boot()

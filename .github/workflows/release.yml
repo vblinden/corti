@@ -8,10 +8,16 @@ on:
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.30"
+
 jobs:
   macos:
     name: macOS release
     runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -20,7 +26,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, lint, and test
@@ -83,22 +90,19 @@ jobs:
           hdiutil create -volname "Corti" -srcfolder dist/dmg -ov -format UDZO dist/Corti.dmg
           ls -lh dist/Corti.dmg
 
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/Corti.app.zip dist/Corti.dmg --clobber
-          else
-            gh release create "$TAG" dist/Corti.app.zip dist/Corti.dmg --title "Corti $TAG" --generate-notes
-          fi
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-release
+          path: |
+            dist/Corti.app.zip
+            dist/Corti.dmg
+          if-no-files-found: error
+          compression-level: 0
 
   windows:
     name: Windows release
     runs-on: windows-2025
-    needs: macos
     timeout-minutes: 60
     defaults:
       run:
@@ -169,8 +173,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
-          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile $installer
-          pwsh -File $installer -Version latest
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $installer
+          pwsh -File $installer -Version $env:BLOOD_VERSION
           $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
           $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $env:PATH = "$bloodBin;$env:PATH"
@@ -205,18 +209,17 @@ jobs:
           Copy-Item packaging\windows\Install-Corti.cmd dist\Install-Corti.cmd
           Compress-Archive -Path dist\corti.exe,dist\Corti.ico,dist\Install-Corti.cmd -DestinationPath dist\Corti-windows-x64.zip -Force
 
-      - name: Publish Windows release asset
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          gh release upload "$env:TAG" dist\Corti-windows-x64.zip --clobber
+      - name: Upload Windows release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release
+          path: dist/Corti-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
 
   linux:
     name: Linux x64 release
     runs-on: ubuntu-24.04
-    needs: macos
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -249,7 +252,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, lint, and test
@@ -270,10 +274,46 @@ jobs:
           strip dist/corti || true
           tar -czf dist/Corti-linux-x64.tar.gz -C dist corti
 
-      - name: Publish Linux release asset
+      - name: Upload Linux release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-release
+          path: dist/Corti-linux-x64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub release
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" dist/Corti-linux-x64.tar.gz --clobber
+          ls -lh dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/Corti.app.zip \
+              dist/Corti.dmg \
+              dist/Corti-windows-x64.zip \
+              dist/Corti-linux-x64.tar.gz \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/Corti.app.zip \
+              dist/Corti.dmg \
+              dist/Corti-windows-x64.zip \
+              dist/Corti-linux-x64.tar.gz \
+              --title "Corti $TAG" \
+              --generate-notes
+          fi

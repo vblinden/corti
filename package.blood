@@ -5,6 +5,7 @@
 Package {
     name: "corti"
     version: "0.1.27"
+    toolchain: "0.0.30"
     entry: "corti.main"
     src: "src"
     // What the app itself touches: network (Spotify Web API), processes (osascript),

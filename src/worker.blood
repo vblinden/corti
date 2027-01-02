@@ -1,12 +1,13 @@
 /// Apply finished background-worker outcomes on the UI thread.
 namespace corti
 
-/// Takes the worker's next outcome if it has landed: artwork outcomes queue decoded pixels
-/// for texture upload (by `main` between turns) and clear their pending mark; search
-/// outcomes apply unless superseded by a newer search. Re-arms the short poll timer while
-/// anything is in flight. A non-blocking shared-slot read, so this never stalls the UI turn.
-/// Drains up to 32 finished worker outcomes per turn (artwork results arrive one per
-/// image) and re-arms the timer while anything is still in flight.
+priv fn schedule_search_poll(mut s: State, mut cmds: ui.Cmds<Msg>, delay_ms: i64) {
+    if s.search_poll_pending { return }
+    s.search_poll_pending = true
+    cmds.after(std.time.millis(delay_ms), Msg.SearchPoll)
+}
+
+/// Drains up to 32 finished worker outcomes per turn and re-arms at most one short poll.
 priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, std.sys.Env, std.sys.Fs, std.sys.Clock, player.Player } {
     let processed = 0u64
     let more = true
@@ -17,11 +18,15 @@ priv fn poll_search(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorker, 
             more = false
         }
     }
-    if s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 { cmds.after(std.time.millis(100), Msg.SearchPoll) }
-    if s.syncing_playlists.len() > 0u64 { cmds.after(std.time.millis(120), Msg.SearchPoll) }
-    if s.update_checking || s.update_installing || s.soloist_downloading { cmds.after(std.time.millis(150), Msg.SearchPoll) }
-    if s.devices_loading || s.device_transferring { cmds.after(std.time.millis(120), Msg.SearchPoll) }
-    if s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending { cmds.after(std.time.millis(150), Msg.SearchPoll) }
+    if processed == 32u64 {
+        schedule_search_poll(mut s, mut cmds, 30)
+    } else if s.searching || s.pending_meta > 0 || s.pending_tracks > 0 || s.pending_previews > 0 {
+        schedule_search_poll(mut s, mut cmds, 100)
+    } else if s.syncing_playlists.len() > 0u64 || s.devices_loading || s.device_transferring {
+        schedule_search_poll(mut s, mut cmds, 120)
+    } else if s.update_checking || s.update_installing || s.soloist_downloading || s.for_you_loading || s.for_you_ai_loading || s.radio_pending.len() > 0u64 || s.radio_continue_pending {
+        schedule_search_poll(mut s, mut cmds, 150)
+    }
 }
 
 /// Processes one worker outcome (if any) and reports whether one was consumed.
@@ -430,7 +435,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                             .Some(a) => {
                                 open_artist(mut s, a)
                                 session_save(s)
-                                cmds.after(std.time.millis(80), Msg.SearchPoll)
+                                schedule_search_poll(mut s, mut cmds, 80)
                             }
                             .None => { s.notice = "Could not find that artist." }
                         }
@@ -456,7 +461,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                             .Some(al) => {
                                 open_album(mut s, al)
                                 session_save(s)
-                                cmds.after(std.time.millis(80), Msg.SearchPoll)
+                                schedule_search_poll(mut s, mut cmds, 80)
                             }
                             .None => { s.notice = "Could not find that album." }
                         }
@@ -511,7 +516,11 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                     match outcome.error {
                         .Some(err) => {
                             s.tabs[ti].tracks_loading = false
-                            if first_page { s.tabs[ti].error = spotify.Error.message(err) }
+                            if first_page {
+                                s.tabs[ti].error = spotify.Error.message(err)
+                            } else {
+                                s.notice = spotify.Error.message(err)
+                            }
                         }
                         .None => {
                             s.tabs[ti].error = ""
@@ -565,7 +574,9 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 let pid = outcome.playlist_id.clone()
                 s.syncing_playlists = without_str(s.syncing_playlists, pid)
                 match outcome.error {
-                    .Some(_) => {}
+                    .Some(err) => {
+                        if err is .WorkerUnavailable { .. } { s.notice = spotify.Error.message(err) }
+                    }
                     .None => {
                         let tab_idx: Option<u64> = .None
                         for j in 0..s.tabs.len() {
@@ -643,7 +654,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 }
                 return true
             }
-            if outcome.generation != s.search_generation {
+            if !s.searching || outcome.generation != s.search_generation {
                 return true
             }
             // Songs arrive first; show them immediately while playlists/albums/artists load.
@@ -690,9 +701,11 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
             s.searching = false
             match outcome.error {
                 .Some(err) => {
-                    s.notice = ""
                     if s.search_is_palette {
                         s.search_is_palette = false
+                        if s.palette_open && s.palette_searching {
+                            s.palette_search_error = spotify.Error.message(err)
+                        }
                         s.palette_searching = false
                         s.palette_results = []
                         s.palette_playlists = []
@@ -700,6 +713,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                         s.palette_artists = []
                         return true
                     }
+                    s.notice = ""
                     let msg = spotify.Error.message(err)
                     let q = s.pending_query.clone()
                     for j in 0..s.tabs.len() {
@@ -724,6 +738,7 @@ priv fn poll_search_step(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool needs { S
                 s.search_is_palette = false
                 s.palette_searching = false
                 if s.palette_open {
+                    s.palette_search_error = ""
                     s.palette_results = clone_tracks(found)
                     s.palette_playlists = clone_playlists(found_pls)
                     s.palette_albums = clone_albums(found_albums)

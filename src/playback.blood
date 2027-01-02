@@ -78,7 +78,7 @@ fn apply_snapshot(mut s: State, move snap: player.Snapshot) needs { std.sys.Env,
             }
         }
     }
-    if s.account is .Ready && s.queue.len() > 0 && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
+    if s.account is .Ready && s.queue.len() > 0 && s.now.queue_finished && s.now.state is .Stopped && s.now.uri.len() == 0 && !s.restore_paused_ready {
         s.queue = []
         s.queue_index = 0
         s.queue_original = []
@@ -399,24 +399,24 @@ priv fn cycle_repeat_mode(mut s: State) needs { player.Player } {
     player.Player.set_repeat(s.repeat_mode) catch { err => { s.notice = err.message } }
 }
 
+priv struct QueueSource {
+    pub key: str = ""
+    pub sort: u64 = 0
+    pub filter: str = ""
+}
+
 /// Sends `list` as the play queue with `i` selected, then refreshes the snapshot.
-priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
+priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, source: QueueSource, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     if i >= list.len() { return }
-    // Optimistic now-playing: the clicked row's metadata shows immediately, so the card and
-    // its progress line never blank out between the click and the engine's first event.
     let picked = list[i]
-    let playback_list = if s.shuffle {
-        s.queue_original = clone_tracks(list)
-        s.shuffle_nonce += 1u64
-        let seed = shuffle_seed(list, s.shuffle_nonce)
-        shuffled_queue(list, i, seed)
-    } else {
-        s.queue_original = []
-        clone_tracks(list)
-    }
+    let nonce = if s.shuffle { s.shuffle_nonce + 1u64 } else { s.shuffle_nonce }
+    let playback_list = if s.shuffle { shuffled_queue(list, i, shuffle_seed(list, nonce)) } else { clone_tracks(list) }
     let start_index = if s.shuffle { 0u64 } else { i }
     let uris: Vec<str> = []
     for t in playback_list { uris.push(t.uri.clone()) }
+    player.Player.play_tracks(uris, start_index) catch { err => { s.notice = err.message; return } }
+
+    // Keep the clicked row's metadata visible while waiting for the engine's first event.
     s.now = player.NowPlaying {
         state: .Playing
         name: picked.name.clone()
@@ -429,9 +429,13 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
         queue_pos: start_index
         queue_active: true
     }
-    player.Player.play_tracks(uris, start_index) catch { err => { s.notice = err.message; return } }
     player.Player.set_repeat(s.repeat_mode) catch { err => { let _ = err } }
     cancel_queue_radios(mut s)
+    s.shuffle_nonce = nonce
+    s.queue_original = if s.shuffle { clone_tracks(list) } else { [] }
+    s.queue_playlist_key = source.key.clone()
+    s.queue_playlist_sort = source.sort
+    s.queue_playlist_filter = source.filter.clone()
     s.queue = move playback_list
     s.queue_index = start_index
     s.restore_paused_ready = false
@@ -446,10 +450,7 @@ priv fn play_track_list(mut s: State, list: Vec<spotify.Track>, i: u64, mut cmds
 /// Sends the whole result list as the play queue with `i` selected, then refreshes the snapshot.
 priv fn play_index(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
     let list = s.tracks.clone()
-    s.queue_playlist_key = ""
-    s.queue_playlist_sort = 0u64
-    s.queue_playlist_filter = ""
-    play_track_list(mut s, list, i, mut cmds)
+    play_track_list(mut s, list, i, QueueSource {}, mut cmds)
 }
 
 priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
@@ -467,11 +468,8 @@ priv fn play_tab_track(mut s: State, tab: u64, i: u64, mut cmds: ui.Cmds<Msg>) n
         let filtered = sorted_tracks(clone_tracks(s.tabs[tab].tracks), sort)
         if filtering { filter_tracks(filtered, s.tabs[tab].filter) } else { filtered }
     }
-    if i >= list.len() { return }
-    s.queue_playlist_key = s.tabs[tab].key.clone()
-    s.queue_playlist_sort = sort
-    s.queue_playlist_filter = s.tabs[tab].filter.clone()
-    play_track_list(mut s, list, i, mut cmds)
+    let source = QueueSource { key: s.tabs[tab].key.clone(), sort, filter: s.tabs[tab].filter.clone() }
+    play_track_list(mut s, list, i, source, mut cmds)
 }
 
 priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { player.Player, std.sys.Env, std.sys.Fs } {
@@ -480,8 +478,5 @@ priv fn play_history_track(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs {
     for h in s.history {
         list.push(spotify.Track { id: h.uri.clone(), name: h.name.clone(), artists: h.artists.clone(), album: h.album.clone(), duration_ms: h.duration_ms, uri: h.uri.clone(), art_url: h.art_url.clone(), artist_id: h.artist_id.clone(), album_id: h.album_id.clone() })
     }
-    s.queue_playlist_key = ""
-    s.queue_playlist_sort = 0u64
-    s.queue_playlist_filter = ""
-    play_track_list(mut s, list, i, mut cmds)
+    play_track_list(mut s, list, i, QueueSource {}, mut cmds)
 }

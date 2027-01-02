@@ -26,6 +26,8 @@ pub struct NowPlaying {
     pub queue_pos: u64 = 0
     /// True while the engine is playing from Corti's own play queue.
     pub queue_active: bool = false
+    /// True when the engine ended Corti's queue, not merely when playback is stopped.
+    pub queue_finished: bool = false
 }
 
 /// One reading of the player: account state, any error, and what is playing.
@@ -123,6 +125,7 @@ pub fn snapshot_from_status(move st: corti.engine.Status) -> Snapshot {
             is_active: st.is_active
             queue_pos: st.queue_pos
             queue_active: st.queue_active
+            queue_finished: st.queue_finished
         }
     }
 }
@@ -136,7 +139,7 @@ priv fn cfg_of(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>) -> co
 /// The real player: the built-in Blood Soloist driver. Settings live in the shared cell (not
 /// app state, whose type must stay droppable for the UI scene); the onboarding wizard reaches
 /// them through `Player.reconfigure`.
-pub layer Player.Engine(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>, rt: std.sync.Shared<corti.engine.EngineRuntime>): Player needs { std.sys.Host, std.sys.Env, std.sys.Fs, http.HostLookup } {
+pub layer Player.Engine(cell: std.sync.Shared<std.sync.Mutex<corti.engine.Config>>, rt: std.sync.Shared<corti.engine.EngineRuntime>): Player needs { std.sys.Host, std.sys.Env, std.sys.Fs, std.os.Libc, http.HostLookup } {
     fn snapshot() -> Snapshot fails { PlayerError } {
         let st = corti.engine.status(rt)
         snapshot_from_status(move st)

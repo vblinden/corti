@@ -300,5 +300,5 @@ priv fn install_update(mut s: State, mut cmds: ui.Cmds<Msg>) needs { SearchWorke
     s.update_error = ""
     s.notice = "Downloading update…"
     SearchWorker.install_update(s.update_url, update_dir())
-    cmds.after(std.time.millis(150), Msg.SearchPoll)
+    schedule_search_poll(mut s, mut cmds, 150)
 }
