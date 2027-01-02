@@ -4,7 +4,7 @@
 /// Built with Blood and its native UI package (`pkg/ui`). See README.md for setup.
 Package {
     name: "corti"
-    version: "0.1.27"
+    version: "0.1.28"
     toolchain: "0.0.30"
     entry: "corti.main"
     src: "src"
