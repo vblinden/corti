@@ -1,0 +1,86 @@
+/// Keeps radio search results honest: Spotify's search is fuzzy, so every hit is checked against
+/// the artist that was asked for, and re-releases of one song are collapsed.
+namespace corti
+
+/// Lowercased name without the accents a model or Spotify may or may not include.
+priv fn radio_fold(s: str) -> str {
+    std.text.lower(s.trim())
+        .replace("á", "a").replace("Á", "a")
+        .replace("é", "e").replace("É", "e")
+        .replace("í", "i").replace("Í", "i")
+        .replace("ó", "o").replace("Ó", "o")
+        .replace("ú", "u").replace("Ú", "u")
+        .replace("ü", "u").replace("Ü", "u")
+        .replace("ñ", "n").replace("Ñ", "n")
+}
+
+/// True when `name` is one of the credited artists, not merely part of another artist's name.
+pub fn radio_by_artist(t: spotify.Track, name: str) -> bool {
+    let wanted = radio_fold(name)
+    if wanted.len() == 0u64 { return false }
+    ", ${radio_fold(t.artists)}, ".contains(", ${wanted}, ")
+}
+
+/// A song's identity across albums and edits: "No Limit - Radio Edit" is "no limit".
+pub fn radio_title_key(title: str) -> str {
+    let out = radio_fold(title)
+    for marker in [" - ", " ("] {
+        let cut = out.find(marker) catch { std.NotFound { .. } => 0u64 }
+        if cut > 0u64 { out = out[0u64..cut].clone() }
+    }
+    out
+}
+
+priv fn radio_is_holiday(text: str) -> bool {
+    let t = radio_fold(text)
+    t.contains("christmas") || t.contains("navidad") || t.contains("xmas") || t.contains("jingle bells")
+}
+
+/// Megamixes, medleys and (unless the seed is a holiday song) Christmas tracks.
+priv fn radio_is_filler(t: spotify.Track, holiday_ok: bool) -> bool {
+    let title = radio_fold(t.name)
+    if title.contains("megamix") || title.contains("mega mix") || title.replace(" / ", "").len() + 6u64 <= title.len() { return true }
+    !holiday_ok && (radio_is_holiday(t.name) || radio_is_holiday(t.album))
+}
+
+/// Tracks grouped by the artist they were requested for, so interleaving alternates artists.
+pub struct RadioStation {
+    pub artists: Vec<str> = []
+    pub buckets: Vec<Vec<spotify.Track>> = []
+    pub songs: Vec<str> = []
+    pub holiday_ok: bool = false
+}
+
+/// Marks a song as already on the station (the seed, which the UI puts first itself).
+pub fn RadioStation.exclude(mut station: RadioStation, artist: str, title: str) {
+    station.holiday_ok = radio_is_holiday(title)
+    station.songs.push("${radio_fold(artist)}|${radio_title_key(title)}")
+}
+
+/// Adds the tracks actually by `artist`, up to `cap` for that artist and `limit` from this list.
+pub fn RadioStation.add(mut station: RadioStation, artist: str, list: Vec<spotify.Track>, limit: u64, cap: u64) {
+    let key = radio_fold(artist)
+    let added = 0u64
+    for t in list {
+        if added >= limit { break }
+        if !radio_by_artist(t, artist) || radio_is_filler(t, station.holiday_ok) { continue }
+        let song = "${key}|${radio_title_key(t.name)}"
+        if station.songs.contains(song) { continue }
+        let found: Option<u64> = .None
+        for i in 0..station.artists.len() {
+            if station.artists[i] == key { found = .Some(i); break }
+        }
+        let index = match found {
+            .Some(i) => i,
+            .None => {
+                station.artists.push(key.clone())
+                station.buckets.push([])
+                station.buckets.len() - 1u64
+            }
+        }
+        if station.buckets[index].len() >= cap { break }
+        station.buckets[index].push(radio_clone_track(t))
+        station.songs.push(song)
+        added += 1u64
+    }
+}

@@ -1088,7 +1088,11 @@ priv fn fallback_radio_plan(cmd: SearchCmd) -> ai.RadioPlan {
     ai.RadioPlan { artists, queries }
 }
 
-priv fn radio_prompt_for(kind: u64, seed_name: str, seed_artist: str, context: str) -> str {
+priv fn radio_prompt_for(cmd: SearchCmd, known: str) -> str {
+    let kind = cmd.radio_kind
+    let seed_name = cmd.seed_name
+    let seed_artist = cmd.seed_artist
+    let context = cmd.radio_context
     let out: str = ""
     if kind == 0u64 {
         out.push("Plan a song radio that keeps the sound of this seed track:\n- Seed track: ${seed_name} | ${seed_artist}\n")
@@ -1101,38 +1105,47 @@ priv fn radio_prompt_for(kind: u64, seed_name: str, seed_artist: str, context: s
         out.push("\nRecent tracks:\n")
         out.push(context)
     }
-    out.push("\nPick similar artists and a few mood, genre or era search queries.\n")
+    if known.len() > 0u64 {
+        out.push("\nSongs in Spotify by the seed artist (title | album):\n")
+        out.push(known)
+    }
+    out.push("\nPick artists and songs from the same scene.\n")
     out
 }
 
-/// Resolves an AI radio plan (or deterministic fallback) into interleaved Spotify tracks.
-/// The seed artist's top tracks and every planned artist/mood search go out together in one
-/// parallel batch instead of one request per bucket.
+/// Resolves an AI radio plan (or deterministic fallback) into tracks alternating between
+/// artists. The seed artist's top tracks and every planned song and artist search go out in one
+/// parallel batch; a failed search is skipped unless nothing at all came back.
 priv fn build_radio_tracks(token: str, cmd: SearchCmd, plan: ai.RadioPlan) -> Result<Vec<spotify.Track>, spotify.Error> needs { http.Client } {
     let seed_artist = radio_first_artist(cmd.seed_artist)
     let use_seed_top = (cmd.radio_kind == 0u64 || cmd.radio_kind == 1u64) && seed_artist.len() > 0u64
     let search_queries: Vec<str> = []
+    // The artist each search was made for; empty for a plain fallback query.
+    let wanted: Vec<str> = []
+    for p in plan.picks {
+        let title = p.title.replace("\"", "")
+        let artist = p.artist.replace("\"", "")
+        search_queries.push("track:\"${title}\" artist:\"${artist}\"")
+        wanted.push(artist.clone())
+    }
+    let pick_count = search_queries.len()
     let used_artists: Vec<str> = []
     if seed_artist.len() > 0u64 { used_artists.push(std.text.lower(seed_artist)) }
-    let artist_count = 0u64
     for a in plan.artists {
-        if artist_count >= 8u64 { break }
+        if used_artists.len() >= 9u64 { break }
         let name = a.trim()
         if name.len() == 0u64 { continue }
         let lower = std.text.lower(name)
-        let dup: bool = for seen in used_artists { if seen == lower { break true } } else { false }
-        if dup { continue }
+        if used_artists.contains(lower) { continue }
         used_artists.push(lower)
         search_queries.push("artist:\"${name}\"")
-        artist_count += 1u64
+        wanted.push(name.clone())
     }
-    let query_count = 0u64
     for q in plan.queries {
-        if query_count >= 6u64 { break }
         let query = q.trim()
         if query.len() == 0u64 { continue }
         search_queries.push(query.clone())
-        query_count += 1u64
+        wanted.push("")
     }
     let top_artist_id = if use_seed_top { cmd.seed_id.clone() } else { "" }
     let batch_res: Result<spotify.RadioBatch, spotify.Error> = try spotify.radio_batch(token, top_artist_id, search_queries)
@@ -1140,7 +1153,10 @@ priv fn build_radio_tracks(token: str, cmd: SearchCmd, plan: ai.RadioPlan) -> Re
         .Ok(b) => b,
         .Err(err) => return .Err(err),
     }
-    let buckets: Vec<Vec<spotify.Track>> = []
+    let station = RadioStation {}
+    if cmd.radio_kind == 0u64 { station.exclude(seed_artist, cmd.seed_name) }
+    let per_artist = 8u64
+    let failed: Option<spotify.Error> = .None
     if use_seed_top {
         let top: Result<Vec<spotify.Track>, spotify.Error> = match batch.top {
             .Some(list) => if list.len() > 0u64 { .Ok(list) } else { fetch_radio_seed_fallback(token, seed_artist) },
@@ -1148,22 +1164,52 @@ priv fn build_radio_tracks(token: str, cmd: SearchCmd, plan: ai.RadioPlan) -> Re
         }
         match top {
             .Ok(list) => {
-                let b = radio_cap_tracks(list, 12u64)
-                if b.len() > 0u64 { buckets.push(move b) }
+                let cap = if cmd.radio_kind == 1u64 { 12u64 } else { per_artist }
+                station.add(seed_artist, list, cap, cap)
             }
-            .Err(err) => return .Err(err),
+            .Err(err) => { failed = .Some(err) }
         }
     }
+    // Picks come first in the batch, so each artist's bucket leads with its chosen songs.
+    let plain: Vec<Vec<spotify.Track>> = []
+    let index = 0u64
     for res in move batch.searches {
         match res {
             .Ok(list) => {
-                let b = radio_cap_tracks(list, 10u64)
-                if b.len() > 0u64 { buckets.push(move b) }
+                if wanted[index].len() == 0u64 {
+                    plain.push(radio_cap_tracks(list, 10u64))
+                } else {
+                    let limit = if index < pick_count { 1u64 } else { per_artist }
+                    station.add(wanted[index], list, limit, per_artist)
+                }
             }
-            .Err(err) => return .Err(err),
+            .Err(err) => { failed = .Some(err) }
+        }
+        index += 1u64
+    }
+    let buckets: Vec<Vec<spotify.Track>> = []
+    for b in station.buckets { buckets.push(radio_cap_tracks(b, per_artist * 2u64)) }
+    for b in move plain { buckets.push(b) }
+    let tracks = interleave_radio_tracks(buckets, 50u64)
+    if tracks.len() == 0u64 {
+        if failed is .Some(err) { return .Err(err) }
+    }
+    .Ok(move tracks)
+}
+
+/// "title | album" lines for the seed artist, so the model can tell which scene they belong to
+/// instead of guessing from a name. Best effort: empty when Spotify cannot be asked.
+priv fn radio_seed_context(token: str, seed_artist: str) -> str needs { http.Client } {
+    let artist = radio_first_artist(seed_artist)
+    let out: str = ""
+    if artist.len() == 0u64 { return out }
+    let found = fetch_radio_seed_fallback(token, artist)
+    if found is .Ok(list) {
+        for t in list {
+            if radio_by_artist(t, artist) { out.push("${t.name} | ${t.album}\n") }
         }
     }
-    .Ok(interleave_radio_tracks(buckets, 50u64))
+    out
 }
 
 /// Search fallback for seed artists whose top-tracks endpoint is unavailable.
@@ -1177,11 +1223,30 @@ priv fn fetch_radio_seed_fallback(token: str, seed_artist: str) -> Result<Vec<sp
 /// resolves its artists and queries through Spotify search.
 priv fn run_radio_job(cmd: SearchCmd, inner: std.sync.Shared<SearchInner>) -> SearchOutcome needs { http.Client, std.sys.Clock } {
     let cfg = ai.Config { api_key: cmd.ai_api_key.clone(), base_url: cmd.ai_base_url.clone(), model: cmd.ai_model.clone() }
-    let prompt = radio_prompt_for(cmd.radio_kind, cmd.seed_name, cmd.seed_artist, cmd.radio_context)
     let provider = ai.PROVIDER_OPENCODE.clone()
     let model = ai.Config.normalized(cfg).model.clone()
     let purpose: str = if cmd.radio_kind == 2u64 { "Continue playing" } else { "Radio" }
     let ai_attempted = cfg.is_configured()
+    let using_user = cmd.token.len() > 0u64
+    let access = cmd.token.clone()
+    if access.len() == 0u64 {
+        let fresh_res: Result<spotify.Token, spotify.Error> = try spotify.fetch_token(cmd.creds)
+        match fresh_res {
+            .Ok(t) => { access = t.access_token.clone() }
+            .Err(err) => return SearchOutcome { kind: 23u64, generation: cmd.generation, radio_key: cmd.radio_key.clone(), radio_kind: cmd.radio_kind, error: .Some(err), ai_purpose: purpose.clone() },
+        }
+    }
+    let known = ""
+    if ai_attempted {
+        // A saved user token is often expired; the app token can always read the catalogue.
+        let context_token = access.clone()
+        if using_user {
+            let app_res: Result<spotify.Token, spotify.Error> = try spotify.fetch_token(cmd.creds)
+            if app_res is .Ok(t) { context_token = t.access_token.clone() }
+        }
+        known = radio_seed_context(context_token, cmd.seed_artist)
+    }
+    let prompt = radio_prompt_for(cmd, known)
     let ai_error = ""
     let plan: ai.RadioPlan = if ai_attempted {
         let res: Result<ai.RadioPlan, ai.Error> = try ai.radio_plan(cfg, prompt)
@@ -1206,15 +1271,6 @@ priv fn run_radio_job(cmd: SearchCmd, inner: std.sync.Shared<SearchInner>) -> Se
     let list = plan.list_cost_usd
     let allow_ok = plan.allowance_available
     let allow = plan.allowance_usd
-    let using_user = cmd.token.len() > 0u64
-    let access = cmd.token.clone()
-    if access.len() == 0u64 {
-        let fresh_res: Result<spotify.Token, spotify.Error> = try spotify.fetch_token(cmd.creds)
-        match fresh_res {
-            .Ok(t) => { access = t.access_token.clone() }
-            .Err(err) => return SearchOutcome { kind: 23u64, generation: cmd.generation, radio_key: cmd.radio_key.clone(), radio_kind: cmd.radio_kind, error: .Some(err), ai_provider: provider, ai_model: model, ai_purpose: purpose.clone(), ai_attempted, ai_error: ai_error.clone(), ai_prompt_tokens: pt, ai_completion_tokens: ct, ai_total_tokens: tt, ai_cost_available: cost_ok, ai_cost_usd: cost, ai_cost_estimated: cost_est, ai_billing_source: billing, ai_list_cost_available: list_ok, ai_list_cost_usd: list, ai_allowance_available: allow_ok, ai_allowance_usd: allow },
-        }
-    }
     let refreshed: Option<spotify.UserToken> = .None
     let result: Result<Vec<spotify.Track>, spotify.Error> = build_radio_tracks(access, cmd, plan)
     let unauthorized = match result {

@@ -112,7 +112,7 @@ priv fn start_track_radio(mut s: State, tr: spotify.Track, mut cmds: ui.Cmds<Msg
     if tr.name.len() == 0u64 && tr.uri.len() == 0u64 { return }
     let key = next_radio_key(mut s, "radio:track:")
     let title = "${truncate(tr.name.trim(), 28)} Radio"
-    let desc = "Song radio based on ${tr.artists}."
+    let desc = "Song radio based on ${tr.name.trim()} by ${tr.artists}."
     s.tabs.push(OpenTab {
         kind: 1
         key: key.clone()

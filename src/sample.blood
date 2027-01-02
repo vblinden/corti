@@ -134,12 +134,12 @@ pub fn sample_state(mode: str) -> State {
     for t in s.tracks { demoTracks.push(t.clone()) }
     s.tabs = [
         OpenTab { kind: 0, key: "daft punk", title: "daft punk", tracks: demoTracks }
-        OpenTab { kind: 1, key: "radio:demo-1", title: "One More Time Radio", description: "Song radio based on Daft Punk.", owner: "Corti Radio", track_count: 5, meta_loaded: true, tracks: sample_clone_tracks(s.tracks) }
+        OpenTab { kind: 1, key: "radio:demo-1", title: "One More Time Radio", description: "Song radio based on One More Time by Daft Punk.", owner: "Corti Radio", track_count: 5, meta_loaded: true, tracks: sample_clone_tracks(s.tracks) }
         OpenTab { kind: 0, key: "session", title: "Session" }
     ]
     s.active_tab = .Some(0u64)
     s.ai_history = sample_ai_history()
-    s.radios = [SavedRadio { key: "radio:demo-1", title: "One More Time Radio", description: "Song radio based on Daft Punk.", kind: 0, tracks: sample_session_tracks(s.tracks), saved_ns: 0, saved_text: "2026-12-31 07:43" }]
+    s.radios = [SavedRadio { key: "radio:demo-1", title: "One More Time Radio", description: "Song radio based on One More Time by Daft Punk.", kind: 0, tracks: sample_session_tracks(s.tracks), saved_ns: 0, saved_text: "2026-12-31 07:43" }]
     if mode == "radio" {
         s.active_tab = .Some(1u64)
     } else if mode == "radios" {

@@ -112,14 +112,14 @@ test "AI curate asks for longer mixes and caps each at fifty tracks" {
     }
 }
 
-test "AI radio plan suggests artists and queries with caps and dedupe" {
+test "AI radio plan suggests artists and songs with caps and dedupe" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
-        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"artists\":[\"A\",\"a\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\",\"H\",\"I\"],\"queries\":[\"late night\",\"Late Night\",\"q2\",\"q3\",\"q4\",\"q5\",\"q6\",\"q7\"]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#)
+        http.ClientStubCtrl.on_post("/inference/openai/v1/chat/completions", 200u16, r#"{"choices":[{"message":{"content":"{\"artists\":[\"A\",\"a\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\",\"H\",\"I\"],\"tracks\":[{\"artist\":\"A\",\"title\":\"One\"},{\"artist\":\"\",\"title\":\"No artist\"},{\"artist\":\"B\",\"title\":\"Two\"}]}"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#)
         let plan = ai.radio_plan(ai.Config { api_key: "oc_sk_test" }, "Plan a song radio around Daft Punk")?
         assert plan.artists.len() == 8u64
         assert plan.artists[0] == "A" && plan.artists[1] == "B" && plan.artists[7] == "H"
-        assert plan.queries.len() == 6u64
-        assert plan.queries[0] == "late night" && plan.queries[1] == "q2" && plan.queries[5] == "q6"
+        assert plan.picks.len() == 2u64
+        assert plan.picks[0].title == "One" && plan.picks[1].artist == "B"
         assert plan.prompt_tokens == 100u64
         assert plan.completion_tokens == 20u64
         assert plan.total_tokens == 120u64

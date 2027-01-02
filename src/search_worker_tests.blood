@@ -741,3 +741,20 @@ test "artwork fetches write the disk cache and later hit it without network" {
         assert http.ClientStubCtrl.request_count() == 1u64
     }
 }
+
+test "radio keeps only the requested artist and one copy of each song" {
+    let list: Vec<spotify.Track> = [
+        spotify.Track { id: "t1", name: "Banana", artists: "Garibaldi", album: "A", duration_ms: 1000, uri: "spotify:track:t1" }
+        spotify.Track { id: "t2", name: "Estos Celos", artists: "Mariachi Garibaldi", album: "B", duration_ms: 1000, uri: "spotify:track:t2" }
+        spotify.Track { id: "t3", name: "La Ventanita", artists: "Garibaldi", album: "C", duration_ms: 1000, uri: "spotify:track:t3" }
+        spotify.Track { id: "t4", name: "La Ventanita - Radio Edit", artists: "Garibaldi", album: "D", duration_ms: 1000, uri: "spotify:track:t4" }
+        spotify.Track { id: "t6", name: "Noche De Paz", artists: "Garibaldi", album: "A Tropical Christmas", duration_ms: 1000, uri: "spotify:track:t6" }
+        spotify.Track { id: "t7", name: "Mega Mix Pácatelas", artists: "Garibaldi", album: "F", duration_ms: 1000, uri: "spotify:track:t7" }
+    ]
+    let station = RadioStation {}
+    station.exclude("Garibaldi", "Banana")
+    station.add("Garibaldi", list, 8u64, 8u64)
+    assert station.buckets.len() == 1u64
+    assert station.buckets[0].len() == 1u64 && station.buckets[0][0].id == "t3"
+    assert radio_by_artist(spotify.Track { id: "t5", name: "Song", artists: "Caló, Fey", album: "E", duration_ms: 1000, uri: "spotify:track:t5" }, "calo")
+}
