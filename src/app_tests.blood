@@ -3383,6 +3383,17 @@ test "settings shows version, update status and manual check controls" {
         assert w2.slab.v.decl.find(ai.child("providerrow").child("provider")) is .Some(_)
         assert w2.slab.v.decl.find(ai.child("keyrow").child("control").child("aikeyfield").child("ai_oc_key")) is .Some(_)
         assert w2.slab.v.decl.find(ai.child("actions").child("saveai").child("hit")) is .Some(_)
+        // The Changelog section lists releases.
+        update(mut st, move Msg.SettingsTab(3u64), mut tab_cmds)
+        assert st.settings_tab == 3u64
+        let w3 = ui.Scene.open<Msg>(1024u64, 1000.0, 700.0)
+        w3.prefer(.Instant)
+        let sh3 = ui.FakeShell {}
+        let text3 = ui.OutlineText {}
+        let _ = w3.step_with(st, mut sh3, text3, draw)
+        let log = ui.key("root").child("shellwrap").child("shell").child("settings").child("settingsscroll").child("settingsbody").child("release_0")
+        assert w3.slab.v.decl.find(log.child("body").child("head").child("version")) is .Some(_)
+        assert w3.slab.v.decl.find(log.child("body").child("change_0")) is .Some(_)
         // Manual check via the explicit message increments the worker request count.
         st.settings_tab = 0u64
         st.update_version = ""
@@ -4832,4 +4843,10 @@ test "coverless playlist header reuses the first-four-tracks collage" {
         assert w.slab.v.decl.find(tab_cover.child("r1").child("c3")) is .Some(_)
     }
     std.sync.Shared.release_mutex<Recorder>(move rec)
+}
+
+test "changelog has an entry for the running version, newest first" {
+    let entries = changelog()
+    assert entries[0].version == APP_VERSION
+    for e in entries { assert e.changes.len() > 0u64 }
 }

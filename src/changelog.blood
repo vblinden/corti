@@ -1,0 +1,90 @@
+/// Release notes shown in Settings. Add an entry at the top for every release, written for
+/// someone using the app. A test fails when `APP_VERSION` has no entry here.
+namespace corti
+
+pub struct ChangelogEntry {
+    pub version: str
+    pub date: str
+    pub changes: Vec<str>
+}
+
+priv fn release(version: str, date: str, changes: Vec<str>) -> ChangelogEntry {
+    ChangelogEntry { version: version.clone(), date: date.clone(), changes: changes.clone() }
+}
+
+/// Newest first.
+pub fn changelog() -> Vec<ChangelogEntry> {
+    [
+        release("0.1.29", "2027-01-02", [
+            "Song radio stays in the same language, genre and era as the song you started from."
+            "Radio stations drop repeat versions, medleys and out-of-season Christmas songs."
+            "A radio's description names the song as well as the artist."
+        ])
+        release("0.1.28", "2027-01-02", [
+            "Fixed late search results appearing in the command palette and spinners that never stopped."
+            "A rejected play request keeps the current track and queue."
+            "Playlists that stall while loading are retried."
+        ])
+        release("0.1.27", "2026-12-31", ["Click the volume icon to mute and unmute."])
+        release("0.1.26", "2026-12-31", ["Clearer repeat icons, and the progress bar no longer overshoots."])
+        release("0.1.25", "2026-12-31", ["Moved the repeat-one digit to the corner of its icon."])
+        release("0.1.24", "2026-12-31", ["One repeat button cycles through all, one and off."])
+        release("0.1.23", "2026-12-31", ["Shuffle, repeat all and repeat one."])
+        release("0.1.22", "2026-12-31", ["Fixed the Windows build."])
+        release("0.1.21", "2026-12-31", ["Fixed the Windows build."])
+        release("0.1.20", "2026-12-31", [
+            "Windows: no more console window, and better integration with the system."
+            "Long descriptions wrap at two thirds of the window."
+        ])
+        release("0.1.19", "2026-12-31", [
+            "The empty command palette shows recently opened playlists, albums and artists."
+        ])
+        release("0.1.18", "2026-12-31", ["Search results are cached and can be filtered by category."])
+        release("0.1.17", "2026-12-31", ["Playlists are cached and synced in the background."])
+        release("0.1.16", "2026-12-31", ["Faster search, artwork and playback."])
+        release("0.1.15", "2026-12-31", ["Fixed the Linux build."])
+        release("0.1.14", "2026-12-31", ["Linux version, with media key controls."])
+        release("0.1.13", "2026-12-30", ["Radio and playlist flyouts in the song menu."])
+        release("0.1.12", "2026-12-30", [
+            "Song radio, artist radio, and similar songs when your queue ends."
+        ])
+        release("0.1.11", "2026-12-30", [
+            "Player and API key settings, with keys hidden by default."
+            "The Soloist player is downloaded and updated automatically."
+        ])
+        release("0.1.10", "2026-12-30", ["macOS disk image download."])
+        release("0.1.9", "2026-12-30", ["A player that failed to start can be retried."])
+        release("0.1.8", "2026-12-30", [
+            "Updates install without freezing the app."
+            "Refreshed the setup screens."
+        ])
+        release("0.1.7", "2026-12-30", [
+            "Windows version, with media key controls."
+            "New app icon."
+        ])
+        release("0.1.6", "2026-12-30", [
+            "Your Library with Playlists and For You tabs."
+            "Song menu to open the artist or album, like a song or add it to a playlist."
+            "Recent searches in the command palette, and quicker search results."
+        ])
+        release("0.1.5", "2026-12-29", [
+            "Artist pages, and albums and artists in search."
+            "Filter the songs in a playlist."
+        ])
+        release("0.1.4", "2026-12-29", [
+            "For You mixes, with optional AI curation."
+            "Large playlists load completely and scroll smoothly."
+            "Click to select a song, double-click to play it."
+        ])
+        release("0.1.3", "2026-12-29", [
+            "Spotify Connect device picker."
+            "Green app icon."
+        ])
+        release("0.1.2", "2026-12-29", ["Spotify green colour theme."])
+        release("0.1.1", "2026-12-29", [
+            "Settings page with update checks."
+            "Expired Spotify sign-ins refresh themselves."
+        ])
+        release("0.1.0", "2026-12-29", ["First release."])
+    ]
+}

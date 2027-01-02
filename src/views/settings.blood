@@ -423,19 +423,42 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
                 lucide_sparkles(if ai_active { p.text } else { p.muted }, 16.0, "i", mut v)
                 v.text("label", "AI", if ai_active { nav_active_tx_st } else { nav_tx_st })
             }
+            let log_active = s.settings_tab == 3u64
+            v.row("nav_changelog", ui.Box { style: if log_active { nav_active_st } else { nav_st }, w: .Fill, h: .Fixed(36.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.SettingsTab(3u64))
+                lucide_history(if log_active { p.text } else { p.muted }, 16.0, "i", mut v)
+                v.text("label", "Changelog", if log_active { nav_active_tx_st } else { nav_tx_st })
+            }
         }
         // Main content pane
         v.scroll("settingsscroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.col("settingsbody", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .Start, gap: 14.0, pad: ui.Insets { left: 26.0, right: 26.0, top: 26.0, bottom: 24.0 } }) { mut v =>
                 let is_ai = s.settings_tab == 1u64
                 let is_player = s.settings_tab == 2u64
+                let is_log = s.settings_tab == 3u64
                 v.col("settingsheader", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                    let page_title = if is_ai { "AI" } else if is_player { "Player & API keys" } else { "Settings" }
-                    let page_sub = if is_ai { "Optional AI for For You mixes, radio and queue continuation" } else if is_player { "Soloist player, build expiry and Spotify API credentials" } else { "General preferences and app updates" }
+                    let page_title = if is_log { "Changelog" } else if is_ai { "AI" } else if is_player { "Player & API keys" } else { "Settings" }
+                    let page_sub = if is_log { "What changed in each version of Corti" } else if is_ai { "Optional AI for For You mixes, radio and queue continuation" } else if is_player { "Soloist player, build expiry and Spotify API credentials" } else { "General preferences and app updates" }
                     v.text("title", page_title, title_st)
                     v.text("subtitle", page_sub, subtitle_st)
                 }
-                if is_ai {
+                if is_log {
+                    let entries = changelog()
+                    for i in 0..entries.len() {
+                        v.col("release_${i}", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
+                            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 18.0, right: 18.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+                                v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                    let installed = if entries[i].version == APP_VERSION { " - installed" } else { "" }
+                                    v.text("version", "Version ${entries[i].version}${installed}", section_st)
+                                    v.text("date", entries[i].date, row_desc_st)
+                                }
+                                for j in 0..entries[i].changes.len() {
+                                    v.text_box("change_${j}", "- ${entries[i].changes[j]}", .Fill, .Hug, row_desc_st)
+                                }
+                            }
+                        }
+                    }
+                } else if is_ai {
                     v.text("section", "AI & radio", section_st)
                     v.col("aicard", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }) { mut v =>
                         let configured = s.config.to_ai_config().is_configured()

@@ -487,7 +487,7 @@ pub struct State {
     pub show_ai_key: bool = false
     /// Recent AI curation calls (newest first, persisted).
     pub ai_history: Vec<AiCall> = []
-    /// Active Settings section: 0 = General, 1 = AI, 2 = Player & API keys.
+    /// Active Settings section: 0 = General, 1 = AI, 2 = Player & API keys, 3 = Changelog.
     pub settings_tab: u64 = 0
     /// Open playlist tab to restore when leaving Settings (else History).
     pub settings_return_playlist: Option<u64> = .None
@@ -869,7 +869,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .TabSettings => toggle_settings(mut s)
-        .SettingsTab(tab) => { s.settings_tab = if tab == 1u64 { 1u64 } else if tab == 2u64 { 2u64 } else { 0u64 } }
+        .SettingsTab(tab) => { s.settings_tab = if tab <= 3u64 { tab } else { 0u64 } }
         .TabHistory => {
             s.sort_menu_open = false
             if s.tab is .History && s.active_tab is .None {
